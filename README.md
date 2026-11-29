@@ -169,7 +169,7 @@ cp .env.example .env
 
 ### 本机 JAR 部署
 
-本机需要 Java 17、Maven 3.9+、Node.js 22，以及已启动的 MySQL 8、Redis 和 RabbitMQ。数据库、Redis 和 RabbitMQ 可以运行在本机，也可以连接已有实例。
+直接从 [GitHub Releases](https://github.com/Sakurasign/llm-gateway/releases/latest) 下载 `sakura-gateway-0.2.0.jar`。JAR 已包含控制台，运行需要 Java 17，以及已启动的 MySQL 8、Redis 和 RabbitMQ。从源码构建时还需要 Maven 3.9+ 和 Node.js 22。
 
 1. 在 MySQL 创建 `gateway` 数据库并导入初始表结构（首次部署执行）：
 
@@ -187,16 +187,13 @@ cp .env.example .env
    | `RABBIT_HOST` / `RABBIT_PORT` / `RABBIT_USER` | `127.0.0.1` / `5672` / `gateway` |
    | `SERVER_PORT` | `18081` |
 
-3. 在仓库根目录构建并启动网关：
+3. 将下载的 JAR 放到 `.env` 所在目录后启动。
 
    ```bash
-   npm --prefix gateway-console ci
-   npm --prefix gateway-console run build
-   mvn package
-   java -jar gateway-server/target/gateway-server-0.2.0.jar "--spring.config.import=file:./.env[.properties]" --server.address=127.0.0.1
+   java -jar sakura-gateway-0.2.0.jar "--spring.config.import=file:./.env[.properties]" --server.address=127.0.0.1
    ```
 
-   路径为 `gateway-server/target/gateway-server-0.2.0.jar` 的产物含控制台。默认访问 `http://localhost:18081`，使用 `.env` 中的管理员登录。需要本地模拟上游时可按[运行手册](RUNBOOK.md#三部署与验证)启动 Mock JAR。
+   打开 `http://127.0.0.1:18081/`，使用 `.env` 中的管理员登录。需要从源码构建时，在仓库根目录依次运行 `npm --prefix gateway-console ci`、`npm --prefix gateway-console run build` 和 `mvn package`，然后把启动命令中的 JAR 路径替换为 `gateway-server/target/gateway-server-0.2.0.jar`。Mock 上游的启动方式见[运行手册](RUNBOOK.md#三部署与验证)。
 
 ### Docker Compose 部署
 
@@ -292,15 +289,21 @@ cd gateway-console && npm run build
 - `application.yml` 配置的旧密钥和通用模型路由继续使用原有方式。
 - WorkBuddy 凭证迁移时先停用旧程序的刷新和签到，再导入账号。保活与积分刷新自动运行，签到由 `GATEWAY_WORKBUDDY_CHECKIN=true` 启用。
 
-- 使用绑定账号池分组的网关密钥时，当前账号额度耗尽或限流，且响应还未开始输出，网关会尝试分组内下一个配置了同一模型的可用账号。
-- 「定时唤醒」可为指定 Codex 账号和模型配置定时请求，也可手动运行。唤醒请求会消耗该账号的模型额度。
+### 独立账号池
+
+在「账号池」创建分组，把同一用途的账号放进分组，再在「密钥管理」将客户端使用的网关密钥绑定到该分组。比如用网关写代码时，当前账号限流或额度耗尽，只要本次响应还未开始输出，网关就会尝试分组内支持同一模型的备用账号。客户端可以继续使用原来的网关密钥。
+
+### 定时唤醒
+
+打开「账号池 → 定时唤醒」，选择 Codex 账号和模型，配置每天、每周、固定间隔、额度重置后或网关启动时执行，也可以手动运行。每次唤醒会发出一条模型请求并消耗账号额度。定时任务使用 UTC+8。
+
+以 5 小时额度窗口为例，如果账号以首次请求开启窗口，可以安排 05:00 唤醒，08:00 开始工作时继续使用同一窗口。如果 10:00 按上游规则重置，可以接着用下一轮。下午 13:30 开工时，也可以安排另一个账号在 10:30 唤醒，窗口可能在 15:30 重置。实际额度与重置时间以账号页面为准。
 
 ### Codex 桌面切号
 
-在运行 Codex 桌面版的同一台电脑、同一系统用户下运行樱花网关。启动前设置 `GATEWAY_CODEX_DESKTOP_ENABLED=true`，用 `http://127.0.0.1:18081/` 打开「网关配置 → Codex 切号」。Codex 使用自定义目录时，可设置 `GATEWAY_CODEX_HOME` 指向该目录。
-
-从「账号池」或「Codex 切号」添加 ChatGPT 账号，生成并复制授权链接，在所选浏览器完成授权后粘贴回调地址。两页共用账号，早先导入的账号缺少桌面登录凭据时，可从卡片重新授权。使用 Codex 默认的 `file` 存储，完全退出 Codex 后点击「切换」，然后重新打开客户端。切换会把当前模型提供方改回官方 OpenAI。
-
+1. 在 Codex 所在电脑，以同一个系统用户运行本机 JAR。启动前在 `.env` 设置 `GATEWAY_CODEX_DESKTOP_ENABLED=true`。如果 Codex 使用了自定义目录，再设置 `GATEWAY_CODEX_HOME`。Codex 需使用 `file` 凭据存储。
+2. 用 `http://127.0.0.1:18081/` 打开「网关配置 → Codex 切号」。账号列表与「账号池」共用。如果还没添加账号，生成授权链接，在浏览器登录后把回调地址粘贴回控制台。旧账号提示缺少桌面凭据时，可从账号卡片重新授权。
+3. 保存工作并完全退出 Codex，在账号卡片上点击「切换」，然后重新打开 Codex。切换会将当前模型提供方设回官方 OpenAI。页面可查看账号额度和重置次数，使用重置次数前会再次确认。
 
 ## 已知限制
 

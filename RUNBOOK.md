@@ -38,6 +38,8 @@
 | `MYSQL_PASS` | ✅ | MySQL 密码 |
 | `RABBIT_PASS` | ✅ | RabbitMQ 密码 |
 | `DEMO_API_KEY` | ⬜ | 演示客户端 Key，留空禁用。本地联调可用 `openssl rand -hex 32` 生成 |
+| `GATEWAY_CODEX_DESKTOP_ENABLED` | ⬜ | 本机 JAR 的 Codex 桌面切号开关，默认 `false` |
+| `GATEWAY_CODEX_HOME` | ⬜ | 本机 JAR 使用的 Codex 目录，默认读取 `CODEX_HOME`，未设置时使用当前系统用户的 `.codex` |
 
 可选：`SERVER_PORT`（默认 18081）、`REDIS_HOST/PORT`、`MYSQL_HOST/PORT/USER`、`RABBIT_HOST/USER`。
 
