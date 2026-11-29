@@ -66,8 +66,8 @@ export DEMO_API_KEY="$(openssl rand -hex 32)"
 按 README 构建 JAR 后，可在两个终端分别运行以下命令，供本地联调和故障切换验证。Compose 已包含这两个服务。
 
 ```bash
-java -jar mock-upstream/target/mock-upstream-0.1.0-SNAPSHOT.jar --server.address=127.0.0.1 --server.port=9000
-java -jar mock-upstream/target/mock-upstream-0.1.0-SNAPSHOT.jar --server.address=127.0.0.1 --server.port=9001
+java -jar mock-upstream/target/mock-upstream-0.2.0.jar --server.address=127.0.0.1 --server.port=9000
+java -jar mock-upstream/target/mock-upstream-0.2.0.jar --server.address=127.0.0.1 --server.port=9001
 ```
 
 使用以下接口示例前，在启动配置和调用端设置相同的 `DEMO_API_KEY`。以下 Bash 示例使用默认端口。

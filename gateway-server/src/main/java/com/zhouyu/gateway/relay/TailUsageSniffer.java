@@ -37,6 +37,9 @@ public final class TailUsageSniffer {
     private boolean inputIncludesCache;
     private long firstOutputAt;
     private String upstreamEndpoint;
+    private String reportedModel;
+
+    public String reportedModel() { return reportedModel; }
 
     public void upstreamEndpoint(String path) { upstreamEndpoint = path.split("\\?", 2)[0].replaceFirst("^https?://[^/]+", ""); }
     public String upstreamEndpoint() { return upstreamEndpoint; }
@@ -99,6 +102,8 @@ public final class TailUsageSniffer {
         if (!line.startsWith("data:")) return;
         try {
             JsonNode event = mapper.readTree(line.substring(5));
+            captureModel(event);
+            captureModel(event.path("message"));
             JsonNode response = event.path("response");
             if (response.isObject()) parseResponse(response);
             parseUsage(event.path("message").path("usage"));
@@ -109,11 +114,17 @@ public final class TailUsageSniffer {
 
     private void parseResponse(JsonNode response) {
         if (!response.path("object").asText().equals("response")) return;
+        captureModel(response);
         if (response.hasNonNull("id")) responseId = response.get("id").asText();
         if (response.hasNonNull("status")) responseStatus = response.get("status").asText();
         JsonNode usage = response.path("usage");
         parseUsage(usage);
         if (usage.isObject()) inputIncludesCache = true;
+    }
+
+    private void captureModel(JsonNode event) {
+        JsonNode model = event.path("model");
+        if (model.isTextual() && !model.textValue().isBlank()) reportedModel = model.textValue();
     }
 
     public String responseId() { return responseId; }
@@ -188,6 +199,7 @@ public final class TailUsageSniffer {
     public void parseWhole(byte[] body) {
         try {
             JsonNode root = mapper.readTree(body);
+            captureModel(root);
 
             if (root.path("object").asText().equals("response")) {
                 parseResponse(root);

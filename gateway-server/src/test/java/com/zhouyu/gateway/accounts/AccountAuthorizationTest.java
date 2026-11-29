@@ -31,7 +31,7 @@ class AccountAuthorizationTest {
         });
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenReturn("""
-                {"access_token":"fake-access","refresh_token":"fake-refresh","expires_in":3600,
+                {"access_token":"fake-access","refresh_token":"fake-refresh","id_token":"fixture-id","expires_in":3600,
                  "chatgpt_account_id":"fake-workspace","chatgpt_user_id":"fake-user"}
                 """, """
                 {"access_token":"new-access","expires_in":3600}
@@ -48,6 +48,7 @@ class AccountAuthorizationTest {
         assertThat(requests).isEmpty();
         var result = authorization.finishCodex(state, callback);
         assertThat(result.id()).isEqualTo(42L);
+        assertThat(result.registration().credential().path("id_token").asText()).isEqualTo("fixture-id");
         assertThat(result.registration().credential().path("chatgpt_account_id").asText()).isEqualTo("fake-workspace");
         assertThatThrownBy(() -> authorization.finishCodex(state, callback)).isInstanceOf(ResponseStatusException.class);
         assertThat(requests).hasSize(1);
@@ -165,6 +166,32 @@ class AccountAuthorizationTest {
         assertThat(partial.subscriptionStartedAt()).isNull();
         assertThat(partial.subscriptionExpiresAt()).isNull();
         assertThat(partial.windows()).containsExactly(new CodexAccountStatus.Window(3600, 0.0, null));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void newlyIssuedResetCreditsAreVisibleWhenUsageSummaryStillSaysZero() throws Exception {
+        HttpClient client = mock(HttpClient.class);
+        when(client.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenAnswer(call -> {
+            HttpRequest request = call.getArgument(0);
+            HttpResponse<String> reply = mock(HttpResponse.class);
+            when(reply.statusCode()).thenReturn(200);
+            String body = switch (request.uri().getPath()) {
+                case "/backend-api/wham/usage" -> "{\"rate_limit_reset_credits\":{\"available_count\":0}}";
+                case "/backend-api/wham/rate-limit-reset-credits" -> """
+                        {"items":[{"creditId":"new-1","resetType":"codex_rate_limits","status":"available","expiresAt":"2099-01-01T00:00:00Z"}]}
+                        """;
+                default -> "{}";
+            };
+            when(reply.body()).thenReturn(body);
+            return reply;
+        });
+        var authorization = new AccountAuthorization(mapper, client);
+        var token = mapper.createObjectNode().put("codex_oauth", true).put("access_token", "fixture-token")
+                .put("chatgpt_account_id", "fixture-account");
+        var credits = authorization.codexStatus(token, null).resetCredits();
+        assertThat(credits.availableCount()).isEqualTo(1);
+        assertThat(credits.options()).extracting(CodexAccountStatus.ResetCredit::id).containsExactly("new-1");
     }
 
     @Test

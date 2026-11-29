@@ -124,7 +124,7 @@ reserve(est) ──▶ 上游调用 ──▶ settle(actual)
 
 - Prometheus 指标（QPS、TTFT、附加延迟分位、熔断状态、成本）
 - 路由决策可回放：每条请求记录候选、过滤原因、选中、重试
-- 管理控制台：概览 / 账号管理 / 密钥管理 / 通用渠道 / 使用记录
+- 管理控制台：概览 / 账号池 / Codex 切号 / 密钥管理 / 通用渠道 / 使用记录
 - **明暗主题切换**
 
 ## 架构
@@ -193,10 +193,10 @@ cp .env.example .env
    npm --prefix gateway-console ci
    npm --prefix gateway-console run build
    mvn package
-   java -jar gateway-server/target/gateway-server-0.1.0-SNAPSHOT.jar "--spring.config.import=file:./.env[.properties]" --server.address=127.0.0.1
+   java -jar gateway-server/target/gateway-server-0.2.0.jar "--spring.config.import=file:./.env[.properties]" --server.address=127.0.0.1
    ```
 
-   路径为 `gateway-server/target/gateway-server-0.1.0-SNAPSHOT.jar` 的产物含控制台。默认访问 `http://localhost:18081`，使用 `.env` 中的管理员登录。需要本地模拟上游时可按[运行手册](RUNBOOK.md#三部署与验证)启动 Mock JAR。
+   路径为 `gateway-server/target/gateway-server-0.2.0.jar` 的产物含控制台。默认访问 `http://localhost:18081`，使用 `.env` 中的管理员登录。需要本地模拟上游时可按[运行手册](RUNBOOK.md#三部署与验证)启动 Mock JAR。
 
 ### Docker Compose 部署
 
@@ -284,13 +284,23 @@ cd gateway-console && npm run build
 
 - Docker Compose 构建会将管理台打包进 Gateway，默认从 `http://127.0.0.1:18081/` 打开。本地开发可在 `gateway-console` 下运行 `npm ci` 和 `npm run dev`。
 - 启动时首次导入 `application.yml` 的渠道和模型绑定。之后从 MySQL 装载，控制台修改或导入 YAML 后立即发布新版本。YAML 导入按渠道 ID 和模型绑定合并，文件中省略的记录会保留。
-- 「账号管理」支持浏览器授权和导入 Sub2API 账号 JSON。「添加账号」选择 WorkBuddy 后也可导入凭证 JSON。列表和编辑页显示授权到期时间。Sub2API 导入支持 OpenAI OAuth 账号及其中的具体模型映射。
+- 「账号池」支持浏览器授权和导入 Sub2API 账号 JSON。「添加账号」选择 WorkBuddy 后也可导入凭证 JSON。列表和编辑页显示授权到期时间。Sub2API 导入支持 OpenAI OAuth 账号及其中的具体模型映射。
 - Codex 登录后把浏览器 `http://localhost:1455/auth/callback?...` 的完整地址粘贴回管理台。已有账号可从「更多 → 重新授权」更新凭证。
 - 在「编辑账号」设置模型映射。WorkBuddy 上游模型 ID 带站点前缀，如 `cn:auto`。选择「保存并创建密钥」可直接为当前账号创建密钥。
 - 「密钥管理」按平台分组。密钥可以访问该分组内启用账号的模型。旧密钥编辑保存后切换至分组。点「导入 CC Switch」并选择默认模型，可把网关地址和密钥一起导入 Codex 供应商。
 - 密钥编辑可配置来源 IP 的允许和拒绝名单，支持 IPv4、IPv6 和 CIDR。以网关直接连接的客户端地址为准。经反向代理访问时，该地址是代理地址。
 - `application.yml` 配置的旧密钥和通用模型路由继续使用原有方式。
 - WorkBuddy 凭证迁移时先停用旧程序的刷新和签到，再导入账号。保活与积分刷新自动运行，签到由 `GATEWAY_WORKBUDDY_CHECKIN=true` 启用。
+
+- 使用绑定账号池分组的网关密钥时，当前账号额度耗尽或限流，且响应还未开始输出，网关会尝试分组内下一个配置了同一模型的可用账号。
+- 「定时唤醒」可为指定 Codex 账号和模型配置定时请求，也可手动运行。唤醒请求会消耗该账号的模型额度。
+
+### Codex 桌面切号
+
+在运行 Codex 桌面版的同一台电脑、同一系统用户下运行樱花网关。启动前设置 `GATEWAY_CODEX_DESKTOP_ENABLED=true`，用 `http://127.0.0.1:18081/` 打开「网关配置 → Codex 切号」。Codex 使用自定义目录时，可设置 `GATEWAY_CODEX_HOME` 指向该目录。
+
+从「账号池」或「Codex 切号」添加 ChatGPT 账号，生成并复制授权链接，在所选浏览器完成授权后粘贴回调地址。两页共用账号，早先导入的账号缺少桌面登录凭据时，可从卡片重新授权。使用 Codex 默认的 `file` 存储，完全退出 Codex 后点击「切换」，然后重新打开客户端。切换会把当前模型提供方改回官方 OpenAI。
+
 
 ## 已知限制
 

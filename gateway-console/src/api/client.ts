@@ -1,6 +1,7 @@
 import type { AccountProxy, AccountProxyInput,
   ChannelInfo,
   CodexAccountStatus,
+  CodexDesktopAccount,
   CodexWakeupInput,
   CodexWakeupOverview,
   AccountUsageStats,
@@ -145,6 +146,9 @@ export const api = {
     `/admin/api/v1/accounts/wakeups${id ? `/${id}` : ''}`, body(id ? 'PUT' : 'POST', input)),
   runCodexWakeup: (id: string) => request<{ ok: boolean }>(`/admin/api/v1/accounts/wakeups/${id}/run`, body('POST')),
   deleteCodexWakeup: (id: string) => request<{ ok: boolean }>(`/admin/api/v1/accounts/wakeups/${id}`, body('DELETE')),
+  codexDesktopAccounts: () => request<DataList<CodexDesktopAccount>>('/admin/api/v1/codex-desktop/accounts'),
+  switchCodexDesktop: (accountId: number) => request<{ accountId: number }>(
+    '/admin/api/v1/codex-desktop/switch', body('POST', { accountId })),
   codexStatus: (id: number) => request<CodexAccountStatus>(`/admin/api/v1/accounts/${id}/codex-status`),
   resetCodexQuota: (id: number, creditId: string) => request<{ windowsReset: number }>(`/admin/api/v1/accounts/${id}/codex-status/reset`, body('POST', { creditId })),
   accountCredits: (id: number) => request<{ available: boolean; credits?: number }>(`/admin/api/v1/accounts/${id}/credits`, body('POST')),

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { DataBoard, Document, Key, Menu, Moon, SetUp, Grid, Sunny, SwitchButton, User } from '@element-plus/icons-vue'
+import { DataBoard, Document, Key, Menu, Moon, SetUp, Grid, Sunny, Switch, SwitchButton, User } from '@element-plus/icons-vue'
 import { clearToken } from './api/client'
 import { useTheme } from './composables/useTheme'
 
@@ -11,7 +11,8 @@ const { isDark, toggle } = useTheme()
 const groups = [
   { label: '工作台', links: [{ path: '/dashboard', label: '运行概览', icon: DataBoard }] },
   { label: '网关配置', links: [
-    { path: '/accounts', label: '账号管理', icon: User },
+    { path: '/accounts', label: '账号池', icon: User },
+    { path: '/account-switch', label: 'Codex 切号', icon: Switch },
     { path: '/groups', label: '分组管理', icon: Grid },
     { path: '/ips', label: 'IP 管理', icon: SetUp }
   ] },

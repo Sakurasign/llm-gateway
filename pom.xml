@@ -13,7 +13,7 @@
 
   <groupId>com.zhouyu</groupId>
   <artifactId>llm-gateway</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.2.0</version>
   <packaging>pom</packaging>
   <name>llm-gateway</name>
   <description>LLM multi-model access gateway</description>

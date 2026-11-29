@@ -76,19 +76,25 @@ public class CostCalculator {
                           int outputTokens,
                           int cachedTokens,
                           MultimodalUsage mm) {
+        return calculate(rule, inputTokens, outputTokens, cachedTokens, 0, mm);
+    }
+
+    public Cost calculate(PriceRule rule, int uncachedInputTokens, int outputTokens, int cachedTokens,
+                          int cacheCreationTokens, MultimodalUsage mm) {
         if (rule == null) {
             return new Cost(0L, null);
         }
-        PriceRule.Tier tier = rule.selectTier(inputTokens);
+        PriceRule.Tier tier = rule.selectTier(uncachedInputTokens + cachedTokens + cacheCreationTokens);
         if (tier == null) {
             return new Cost(0L, null);
         }
 
-        BigDecimal input = nz(tier.inputPerMillion()).multiply(BigDecimal.valueOf(inputTokens));
+        BigDecimal input = nz(tier.inputPerMillion()).multiply(BigDecimal.valueOf(uncachedInputTokens));
         BigDecimal output = nz(tier.outputPerMillion()).multiply(BigDecimal.valueOf(outputTokens));
         BigDecimal cacheRead = nz(tier.cacheReadPerMillion()).multiply(BigDecimal.valueOf(cachedTokens));
 
-        BigDecimal sum = input.add(output).add(cacheRead);
+        BigDecimal cacheWrite = nz(tier.cacheWritePerMillion()).multiply(BigDecimal.valueOf(cacheCreationTokens));
+        BigDecimal sum = input.add(output).add(cacheRead).add(cacheWrite);
         BigDecimal usd = sum.divide(ONE_MILLION, 12, RoundingMode.HALF_UP);
 
         // 多模态部分（已是绝对值 USD，不再除以 1M）

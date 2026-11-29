@@ -386,7 +386,10 @@ onMounted(load)
 
 <template>
   <section class="workspace-page" aria-labelledby="accounts-heading">
-    <div class="page-heading"><h1 id="accounts-heading">账号管理</h1></div>
+    <div class="page-heading"><div>
+      <h1 id="accounts-heading">账号池</h1>
+      <p>使用网关密钥接入。同一分组内，账号额度耗尽时自动尝试下一个可用账号。</p>
+    </div></div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" class="page-error" />
     <div class="panel">
       <div class="account-toolbar">

@@ -229,6 +229,14 @@ export interface UpstreamAccount {
   mappedModels: number
 }
 
+export interface CodexDesktopAccount {
+  id: number
+  name: string
+  plan: string | null
+  active: boolean
+  desktopReady: boolean
+}
+
 export interface CodexQuotaWindow {
   durationSeconds: number
   usedPercent: number | null

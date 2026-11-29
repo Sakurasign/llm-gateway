@@ -25,21 +25,33 @@ public record CodexAccountStatus(String planType, Long subscriptionStartedAt, Lo
     }
 
     static ResetCredits resetCredits(JsonNode details, int summaryCount, String error, long now) {
-        int count = details.path("available_count").asInt(summaryCount);
+        int count = details.path("available_count").asInt(details.path("availableCount").asInt(-1));
         var credits = new ArrayList<ResetCredit>();
-        JsonNode items = details.isArray() ? details : details.path("credits");
-        if (count != 0 && details.path("is_supported_by_plan").asBoolean(true) && items.isArray()) {
+        JsonNode items = details;
+        if (!items.isArray()) {
+            for (String key : List.of("credits", "rate_limit_reset_credits", "items", "data")) {
+                if (details.path(key).isArray()) {
+                    items = details.path(key);
+                    break;
+                }
+            }
+        }
+        if (!details.path("is_supported_by_plan").asBoolean(true)) return new ResetCredits(0, List.of(), error);
+        if (items.isArray()) {
             for (JsonNode item : items) {
-                String id = item.path("id").asText(item.path("credit_id").asText(""));
-                Long expiresAt = firstDate(item, "expires_at");
-                if (id.isBlank() || expiresAt == null || expiresAt <= now
-                        || !"available".equals(item.path("status").asText("available"))) continue;
+                String id = item.path("id").asText(item.path("credit_id").asText(item.path("creditId").asText("")));
+                Long expiresAt = firstDate(item, "expires_at", "expiresAt");
+                String resetType = item.path("reset_type").asText(item.path("resetType").asText(""));
+                if ((!resetType.isBlank() && !"codex_rate_limits".equalsIgnoreCase(resetType))
+                        || id.isBlank() || expiresAt == null || expiresAt <= now
+                        || !"available".equalsIgnoreCase(item.path("status").asText("available"))) continue;
                 String label = item.path("title").asText("");
                 credits.add(new ResetCredit(id, label.isBlank() ? "额度重置券" : label,
                         item.path("description").asText(null), expiresAt));
             }
+            count = Math.max(count, credits.size());
         }
-        if (count < 0 && items.isArray()) count = credits.size();
+        if (count < 0) count = summaryCount;
         return new ResetCredits(count < 0 ? null : count, List.copyOf(credits), error);
     }
 

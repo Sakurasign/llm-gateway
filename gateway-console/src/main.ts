@@ -14,6 +14,7 @@ import Dashboard from './views/Dashboard.vue'
 import Groups from './views/Groups.vue'
 import IpManagement from './views/IpManagement.vue'
 import Accounts from './views/Accounts.vue'
+import AccountSwitch from './views/AccountSwitch.vue'
 import Models from './views/Models.vue'
 import Logs from './views/Logs.vue'
 import Keys from './views/Keys.vue'
@@ -27,6 +28,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/groups', component: Groups },
   { path: '/ips', component: IpManagement },
   { path: '/accounts', component: Accounts },
+  { path: '/account-switch', component: AccountSwitch },
   { path: '/models', component: Models },
   { path: '/logs', component: Logs },
   { path: '/keys', component: Keys },

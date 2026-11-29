@@ -290,11 +290,11 @@ public class ResponsesController {
         }
         if (candidates.isEmpty()) return Mono.error(new GatewayException(ErrorCode.MODEL_NOT_FOUND));
         List<RouteTable.Candidate> available = candidates;
-        boolean onlySubscription = candidates.stream().allMatch(c -> c.channel().protocol() == Protocol.CODEX_SUBSCRIPTION);
         int maxTokens = chat ? body.path("max_completion_tokens").asInt(body.path("max_tokens").asInt(4096))
                 : body.path("max_output_tokens").asInt(4096);
-        long reserve = onlySubscription ? 0 : costs.estimateReserveMicro(pricing.ruleFor(model), Math.max(1, raw.length / 3),
-                Math.max(1, maxTokens));
+        long reserve = candidates.stream().mapToLong(candidate -> costs.estimateReserveMicro(
+                pricing.ruleFor(candidate.route().upstreamModel(), model), Math.max(1, raw.length / 3), Math.max(1, maxTokens)))
+                .max().orElse(0);
         Mono<Void> checkSpend = key.spendLimits().enabled() ? auth.checkSpend(key) : Mono.empty();
         return checkSpend.then(Mono.defer(() -> quota.reserve(key.tenantId(), key.id(), id, reserve))).flatMap(result -> {
             if (result == QuotaService.ReserveResult.INSUFFICIENT) return Mono.error(new GatewayException(ErrorCode.INSUFFICIENT_QUOTA));
@@ -379,12 +379,15 @@ public class ResponsesController {
                 else if (channel.protocol() != Protocol.CODEX_SUBSCRIPTION && channel.protocol() != Protocol.WORKBUDDY) {
                     breaker.recordFailure(channel.id(), route.upstreamModel());
                 }
-                var cost = channel.protocol() == Protocol.CODEX_SUBSCRIPTION ? null
-                        : costs.calculate(pricing.ruleFor(call.model()), meter.inputTokens(), meter.outputTokens(), meter.cachedTokens());
+                var reportedPrice = pricing.ruleFor(meter.reportedModel());
+                var priceRule = reportedPrice == null ? pricing.ruleFor(route.upstreamModel(), call.model()) : reportedPrice;
+                String billedUpstream = reportedPrice == null ? route.upstreamModel() : meter.reportedModel();
+                var cost = status == 200 ? costs.calculate(priceRule, meter.uncachedInputTokens(), meter.outputTokens(),
+                        meter.cachedTokens(), meter.cacheCreationTokens(), CostCalculator.MultimodalUsage.none()) : null;
                 long price = cost == null ? 0 : cost.microUsd();
                 return quota.settle(call.key().tenantId(), call.id(), price, meter.usageSource())
                         .onErrorResume(error -> Mono.empty()).then(Mono.fromRunnable(() -> usage.publish(new UsageEvent(
-                                call.id(), call.key().tenantId(), call.key().id(), call.model(), route.upstreamModel(), channel.id(), channel.name(),
+                                call.id(), call.key().tenantId(), call.key().id(), call.model(), billedUpstream, channel.id(), channel.name(),
                                 call.ingress().name(), channel.protocol().name(), call.stream(), status, status == 200 ? null : "upstream_error",
                                 meter.inputTokens(), meter.outputTokens(), meter.cachedTokens(), meter.reasoningTokens(), meter.usageSource(), price,
                                 call.stream() ? meter.ttftMs(call.start()) : 0,

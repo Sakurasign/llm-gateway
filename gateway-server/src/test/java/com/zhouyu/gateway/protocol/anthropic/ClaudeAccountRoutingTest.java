@@ -88,8 +88,7 @@ class ClaudeAccountRoutingTest {
         when(quota.settle(eq(1L), anyString(), anyLong(), anyString())).thenReturn(Mono.just(1L));
         when(quota.release(eq(1L), anyString())).thenReturn(Mono.just(1L));
         var pricing = mock(PricingService.class);
-        var costs = mock(CostCalculator.class);
-        when(costs.calculate(isNull(), anyInt(), anyInt(), anyInt(), any())).thenReturn(new CostCalculator.Cost(0, null));
+        var costs = new CostCalculator();
         var breaker = new CircuitBreaker();
         var dynamic = mock(DynamicWeightManager.class);
         var resolver = new RouteResolver(new SmoothWeightedRoundRobin(), breaker, new ChannelGates(), dynamic);

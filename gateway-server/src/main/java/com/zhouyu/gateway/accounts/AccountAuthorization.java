@@ -265,20 +265,17 @@ public class AccountAuthorization {
         } catch (org.springframework.web.server.ResponseStatusException e) {
             usageError = e.getReason();
         }
-        int count = usage.path("rate_limit_reset_credits").path("available_count").asInt(-1);
-        var resetCredits = readCodexResetCredits(token, proxy, count);
+        var resetCredits = readCodexResetCredits(token, proxy, usage.path("rate_limit_reset_credits").path("available_count").asInt(-1));
         return CodexAccountStatus.from(subscription, usage, resetCredits, subscriptionError, usageError, Instant.now().getEpochSecond());
     }
 
     private CodexAccountStatus.ResetCredits readCodexResetCredits(ObjectNode token, AccountProxy proxy, int count) {
         JsonNode details = mapper.missingNode();
         String error = null;
-        if (count != 0) {
-            try {
-                details = codexStatusRequest(CODEX_RESET_CREDITS, token, proxy, true);
-            } catch (org.springframework.web.server.ResponseStatusException e) {
-                error = e.getReason();
-            }
+        try {
+            details = codexStatusRequest(CODEX_RESET_CREDITS, token, proxy, true);
+        } catch (org.springframework.web.server.ResponseStatusException e) {
+            error = e.getReason();
         }
         return CodexAccountStatus.resetCredits(details, count, error, Instant.now().getEpochSecond());
     }

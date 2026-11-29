@@ -213,10 +213,10 @@ public class AnthropicController {
         }
 
         // 按真实定价估算预扣额：输入按实际 token 估、输出按 max_tokens 上限，含 1.2 安全系数
-        PriceRule priceRule = pricing.ruleFor(virtualModel);
         int estInput = estimateInputTokens(body);
         int maxTokens = estimateMaxTokens(body);
-        long estimateMicro = costCalculator.estimateReserveMicro(priceRule, estInput, maxTokens);
+        long estimateMicro = candidates.stream().mapToLong(candidate -> costCalculator.estimateReserveMicro(
+                pricing.ruleFor(candidate.route().upstreamModel(), virtualModel), estInput, maxTokens)).max().orElse(0);
 
         // 会话标识在入口处解析一次，贯穿整条链路（重试时不再变化）
         long start = System.currentTimeMillis();
@@ -427,10 +427,11 @@ public class AnthropicController {
         long elapsed = System.currentTimeMillis() - start;
 
         // 按真实定价算成本（含渠道倍率、分组折扣；缓存 token 按 cacheRead 价）
-        PriceRule rule = pricing.ruleFor(virtualModel);
+        PriceRule rule = pricing.ruleFor(decision.selected().route().upstreamModel(), virtualModel);
         // 多模态用量从请求体提取（上游不返回图片张数/音频时长）
         CostCalculator.MultimodalUsage mm = multimodalExtractor.extract(requestBody);
-        CostCalculator.Cost cost = costCalculator.calculate(rule, in, out, cached, mm);
+        CostCalculator.Cost cost = costCalculator.calculate(rule, meter.uncachedInputTokens(), out, cached,
+                meter.cacheCreationTokens(), mm);
         long actualMicro = cost.microUsd();
 
         quota.settle(key.tenantId(), requestId, actualMicro, meter.usageSource())

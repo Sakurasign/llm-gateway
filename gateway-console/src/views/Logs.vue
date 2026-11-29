@@ -221,7 +221,12 @@ onMounted(() => {
       </template>
     </el-table-column>
     <el-table-column label="费用" min-width="105">
-      <template #default="{ row }"><div class="usage-cost">{{ fmtCost(row.cost_micro) }}</div><div v-if="row.account_id != null" class="account-cost" title="账号侧估算成本（按渠道倍率，未计分组折扣）">A {{ row.account_cost_micro == null ? '—' : fmtCost(row.account_cost_micro) }}</div><small v-if="row.usage_source === 'ESTIMATED' && row.cost_micro > 0" class="dim">估算</small></template>
+      <template #default="{ row }">
+        <div v-if="row.cost_micro !== 0 || row.account_cost_micro != null || row.status_code >= 400" class="usage-cost">{{ fmtCost(row.cost_micro) }}</div>
+        <div v-else class="dim" title="模型无可用价格，或这条记录生成时未计算费用">未计价</div>
+        <div v-if="row.account_id != null && row.account_cost_micro != null" class="account-cost" title="账号侧估算成本（按渠道倍率，未计分组折扣）">A {{ fmtCost(row.account_cost_micro) }}</div>
+        <small v-if="row.usage_source === 'ESTIMATED' && row.cost_micro > 0" class="dim">估算</small>
+      </template>
     </el-table-column>
     <el-table-column label="延迟" min-width="140">
       <template #default="{ row }">

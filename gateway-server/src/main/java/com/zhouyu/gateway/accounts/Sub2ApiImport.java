@@ -81,6 +81,7 @@ final class Sub2ApiImport {
         if (!client.matches("[a-zA-Z0-9_-]{3,160}")) throw AccountPool.problem(HttpStatus.BAD_REQUEST, "OAuth client_id 无效");
         ObjectNode token = mapper.createObjectNode().put("source", origin).put("codex_oauth", true).put("access_token", access)
                 .put("refresh_token", refresh).put("client_id", client).put("chatgpt_account_id", workspace).put("chatgpt_user_id", user).put("expires_at", expires);
+        if (!text(source, "id_token").isEmpty()) token.put("id_token", text(source, "id_token"));
         String stableId = (SOURCE.equals(origin) ? "sub2:" : "codex:") + RouteTable.sha256(client + "\n" + workspace + "\n" + user);
         return new AccountPool.Registration(AccountPool.CODEX, stableId,
                 first(name, text(source, "email"), text(idClaims, "email"), "ChatGPT 账号"), "chatgpt", access.isEmpty() ? 0 : expires, token);

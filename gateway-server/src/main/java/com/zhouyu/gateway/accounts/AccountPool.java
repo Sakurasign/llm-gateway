@@ -42,6 +42,7 @@ public class AccountPool {
     private final GatewayProperties config;
     private final AccountAuthorization authorization;
     private final AccountProxies proxies;
+    private CodexDesktopAccounts desktop;
     private final int defaultConcurrency;
     private final boolean checkInEnabled;
     private final AsyncLoadingCache<Long, List<CodexAccountStatus.Window>> codexWindows = Caffeine.newBuilder()
@@ -63,6 +64,9 @@ public class AccountPool {
         this.defaultConcurrency = Math.max(1, maxInflight);
         this.checkInEnabled = checkInEnabled;
     }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    void setDesktopAccounts(CodexDesktopAccounts desktop) { this.desktop = desktop; }
 
     @Bean
     @org.springframework.core.annotation.Order(0)
@@ -146,6 +150,10 @@ public class AccountPool {
     }
 
     public long save(Registration account) {
+        if (CODEX.equals(account.provider()) && "chatgpt".equals(account.realm())) {
+            Long existing = findCodex(account.externalId(), account.credential());
+            if (existing != null) return saveCodex(existing, account);
+        }
         byte[] encrypted = cipher.encrypt(account.credential().toString(), scope(account.provider(), account.externalId()));
         jdbc.update("""
                 INSERT INTO gateway_upstream_account(provider,external_id,name,realm,credential,expires_at)
@@ -186,6 +194,69 @@ public class AccountPool {
         return save(registration);
     }
 
+    private Long findCodex(String externalId, ObjectNode credential) {
+        String workspace = credential.path("chatgpt_account_id").asText();
+        String user = credential.path("chatgpt_user_id").asText();
+        for (Account row : codexAccounts()) {
+            if (row.externalId().equals(externalId)) return row.id();
+            if (!workspace.isBlank() && !user.isBlank()) {
+                var saved = secret(row);
+                if (workspace.equals(saved.path("chatgpt_account_id").asText())
+                        && user.equals(saved.path("chatgpt_user_id").asText())) return row.id();
+            }
+        }
+        return null;
+    }
+
+    private List<Account> codexAccounts() {
+        return jdbc.query("SELECT * FROM gateway_upstream_account WHERE provider=? AND realm<>'api' ORDER BY id", this::read, CODEX);
+    }
+
+    void importDesktop(String externalId, String name, ObjectNode credential) {
+        Long id = findCodex(externalId, credential);
+        var registration = new Registration(CODEX, externalId, name, "chatgpt", credential.path("expires_at").asLong(), credential);
+        if (id == null) {
+            save(registration);
+            return;
+        }
+        synchronized (lock(id)) {
+            var row = byId(id);
+            if (!desktop.ready(secret(row)) && desktop.ready(credential)) storeCredential(row, credential, registration.expiresAt());
+        }
+    }
+
+    List<CodexDesktopAccounts.Summary> desktopAccounts() {
+        return codexAccounts().stream().map(row -> {
+            var token = secret(row);
+            return new CodexDesktopAccounts.Summary(row.id(), row.name(), desktop.plan(token),
+                    desktop.activeToken(token, token.path("desktop_applied").asBoolean()) != null, desktop.ready(token));
+        }).toList();
+    }
+
+    synchronized void applyDesktop(long id) {
+        for (var account : desktopAccounts()) {
+            if (account.active() && account.id() != id) {
+                synchronized (lock(account.id())) {
+                    var row = byId(account.id());
+                    syncDesktop(row, secret(row));
+                }
+            }
+        }
+        synchronized (lock(id)) {
+            var row = byId(id);
+            requireCodexSubscription(row);
+            var token = validCredential(row);
+            desktop.apply(token);
+            storeCredential(row, token.put("desktop_applied", true), token.path("expires_at").asLong(row.expiresAt()));
+        }
+    }
+
+    private static void requireCodexSubscription(Account account) {
+        if (!CODEX.equals(account.provider()) || "api".equals(account.realm())) {
+            throw problem(HttpStatus.BAD_REQUEST, "请选择 ChatGPT 订阅账号");
+        }
+    }
+
     long saveCodex(Long id, Registration next) {
         if (id == null) return save(next);
         synchronized (lock(id)) {
@@ -200,9 +271,14 @@ public class AccountPool {
                     }
                 }
             }
+            var updated = next.credential();
+            if (!updated.hasNonNull("id_token") && old.hasNonNull("id_token")) updated.set("id_token", old.get("id_token"));
+            if (old.path("desktop_applied").asBoolean() && old.path("refresh_token").equals(updated.path("refresh_token"))) {
+                updated.put("desktop_applied", true);
+            }
             jdbc.update("""
                     UPDATE gateway_upstream_account SET credential=?, expires_at=?, enabled=1, last_error=NULL, cooldown_until=0 WHERE id=?
-                    """, cipher.encrypt(next.credential().toString(), scope(account.provider(), account.externalId())), next.expiresAt(), id);
+                    """, cipher.encrypt(updated.toString(), scope(account.provider(), account.externalId())), next.expiresAt(), id);
             return id;
         }
     }
@@ -436,7 +512,7 @@ public class AccountPool {
     public int resetCodexQuota(long id, String creditId) {
         synchronized (lock(id)) {
             var account = byId(id);
-            if (!CODEX.equals(account.provider())) throw problem(HttpStatus.BAD_REQUEST, "请选择 ChatGPT 订阅账号");
+            requireCodexSubscription(account);
             int windows = authorization.resetCodexQuota(validCredential(account), proxies.connection(account.proxyId()), creditId);
             if (windows > 0) codexWindows.synchronous().invalidate(id);
             return windows;
@@ -610,15 +686,23 @@ public class AccountPool {
     private ObjectNode validCredential(Account a) {
         ObjectNode data = secret(a);
         if ("api".equals(a.realm())) return data;
-        if (CODEX.equals(a.provider())) AccountAuthorization.requireCodex(data);
         long now = Instant.now().getEpochSecond();
+        if (CODEX.equals(a.provider())) {
+            AccountAuthorization.requireCodex(data);
+            ObjectNode active = syncDesktop(a, data);
+            if (active != null) {
+                if (active.path("expires_at").asLong(a.expiresAt()) <= now) {
+                    throw problem(HttpStatus.CONFLICT, "请打开 Codex 刷新当前登录后重试");
+                }
+                return active;
+            }
+        }
         if (a.expiresAt() <= now + 60 && data.path("earliest_refresh_at").asLong() <= now) {
             if (data.path("refresh_token").asText().isBlank() && a.expiresAt() > now) return data;
             try {
                 data = authorization.refresh(a.provider(), a.realm(), data, proxies.connection(a.proxyId()));
                 long expiry = data.path("expires_at").asLong(now + 3600);
-                jdbc.update("UPDATE gateway_upstream_account SET credential=?, expires_at=?, last_error=NULL WHERE id=?",
-                        cipher.encrypt(data.toString(), scope(a.provider(), a.externalId())), expiry, a.id());
+                storeCredential(a, data, expiry);
             } catch (ResponseStatusException e) {
                 if (e.getStatusCode().value() == 401) {
                     jdbc.update("UPDATE gateway_upstream_account SET enabled=0,last_error='reauthorization_required' WHERE id=?", a.id());
@@ -629,6 +713,18 @@ public class AccountPool {
             throw problem(HttpStatus.SERVICE_UNAVAILABLE, "刷新窗口尚未开放");
         }
         return data;
+    }
+
+    private ObjectNode syncDesktop(Account account, ObjectNode saved) {
+        if (desktop == null || !saved.path("desktop_applied").asBoolean()) return null;
+        var active = desktop.activeToken(saved, true);
+        if (active != null && !active.equals(saved)) storeCredential(account, active, active.path("expires_at").asLong(account.expiresAt()));
+        return active;
+    }
+
+    private void storeCredential(Account account, ObjectNode token, long expiry) {
+        jdbc.update("UPDATE gateway_upstream_account SET credential=?, expires_at=?, last_error=NULL WHERE id=?",
+                cipher.encrypt(token.toString(), scope(account.provider(), account.externalId())), expiry, account.id());
     }
 
     private ObjectNode secret(Account a) {
