@@ -70,6 +70,7 @@ jobs:
           export ADMIN_USERNAME=ci-admin
           export ADMIN_PASSWORD="$(openssl rand -hex 24)"
           export ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
+          printf '::add-mask::%s\n' "$MYSQL_ROOT_PASSWORD" "$RABBIT_PASS" "$ADMIN_PASSWORD" "$ADMIN_JWT_SECRET"
           docker compose up -d --build --wait --wait-timeout 180
           curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 3 --max-time 5 \
             http://127.0.0.1:18081/actuator/health
@@ -82,3 +83,9 @@ jobs:
             head -c 500 /tmp/gateway-console.html
             exit 1
           fi
+
+      - name: Diagnose the gateway container
+        if: failure()
+        run: |
+          docker inspect lg-gateway --format '{{json .State}}' || true
+          docker logs --timestamps --tail 100 lg-gateway || true
