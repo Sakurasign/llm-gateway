@@ -367,7 +367,8 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 		"--disable-popup-blocking",
 		"--window-size=1280,900",
 	}
-	if opts.Headless || isBrowserHeadlessForced() {
+	isHeadless := opts.Headless || isBrowserHeadlessForced()
+	if isHeadless {
 		args = append(args, "--headless=new", "--disable-gpu")
 	}
 	// Only enabled via server-side container configuration (never from HTTP input) for Docker Chromium.
@@ -422,12 +423,14 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 	}
 	_ = sess.Call(ctx, "Network.enable", nil, nil)
 	_ = sess.Call(ctx, "Runtime.enable", nil, nil)
-	_ = sess.Call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
-		"width":             1280,
-		"height":            900,
-		"deviceScaleFactor": 1,
-		"mobile":            false,
-	}, nil)
+	if isHeadless {
+		_ = sess.Call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
+			"width":             1280,
+			"height":            900,
+			"deviceScaleFactor": 1,
+			"mobile":            false,
+		}, nil)
+	}
 	return sess, nil
 }
 

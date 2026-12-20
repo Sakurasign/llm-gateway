@@ -7,6 +7,7 @@ import {
   api,
   consoleSession,
   type CodexJobSnapshot,
+  type CodexTOTPPreview,
   type GPTVaultAccount,
   type GPTVaultSecret
 } from '../api/client'
@@ -23,6 +24,40 @@ const headlessOnly = computed(() => Boolean(consoleSession?.value?.browser_headl
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 let unmounted = false
 let accountsReqSeq = 0
+
+// Instant 2FA code lookup bar (no email required: paste any Base32 / 2fa.live URL / otpauth URI)
+const quickSecret = ref('')
+const quickLoading = ref(false)
+const quickResult = ref<CodexTOTPPreview>()
+
+async function fetchQuickTOTP(silent = false) {
+  const raw = quickSecret.value.trim()
+  if (!raw) {
+    if (!silent) ElMessage.warning('请先粘贴 2FA 密钥或 https://2fa.live/tok/... 链接')
+    return
+  }
+  if (!silent) quickLoading.value = true
+  try {
+    const res = await api.previewCodexTOTP(raw)
+    if (unmounted) return
+    quickResult.value = res
+    remaining.value = res.remaining_seconds || remaining.value
+  } catch (e) {
+    if (!unmounted && !silent) {
+      quickResult.value = undefined
+      ElMessage.error((e as Error).message)
+    }
+  } finally {
+    if (!silent) quickLoading.value = false
+  }
+}
+
+function saveQuickToCard() {
+  if (!quickResult.value?.secret) return
+  addTab.value = 'single'
+  addForm.value = { email: '', totp_secret: quickResult.value.secret, password: '', note: '' }
+  addDialog.value = true
+}
 
 // Filtered authenticator cards
 const filteredAccounts = computed(() => {
@@ -489,6 +524,9 @@ onMounted(() => {
     } else {
       remaining.value = 30
       void loadAccounts()
+      if (quickResult.value && quickSecret.value.trim()) {
+        void fetchQuickTOTP(true)
+      }
       if (secretDialog.value && secretAccountId !== null && !secretRefreshing) {
         const id = secretAccountId
         const seq = secretReqSeq
@@ -535,6 +573,41 @@ onUnmounted(() => {
         <el-button :icon="Refresh" :loading="loading" @click="loadAccounts">刷新</el-button>
       </div>
     </div>
+
+    <!-- Instant 2FA Code Lookup Bar (paste any 2FA secret directly to get live 6-digit code) -->
+    <section class="console-card quick-totp-card">
+      <div class="quick-totp-row">
+        <el-input
+          v-model="quickSecret"
+          placeholder="直接粘贴 2FA 密钥（支持纯 Base32、https://2fa.live/tok/... 或 otpauth://）立刻获取 6 位验证码"
+          aria-label="快捷输入 2FA 密钥"
+          clearable
+          autocomplete="off"
+          @keyup.enter="fetchQuickTOTP(false)"
+          @clear="quickResult = undefined"
+        />
+        <el-button type="primary" :icon="Key" :loading="quickLoading" @click="fetchQuickTOTP(false)">获取验证码</el-button>
+      </div>
+      <div v-if="quickResult" class="quick-totp-result">
+        <button
+          type="button"
+          class="otp-button"
+          title="点击复制 6 位验证码"
+          @click="copyText(quickResult.code, '验证码')"
+        >
+          <span class="otp-digits" :class="{ urgent: countdownUrgent }">{{ formatCode(quickResult.code) }}</span>
+          <span class="otp-copy-hint">点击复制 · {{ remaining }}s</span>
+        </button>
+        <div class="quick-totp-meta">
+          <code class="secret-value">{{ quickResult.secret }}</code>
+          <div class="header-actions">
+            <el-button size="small" :icon="CopyDocument" @click="copyText(quickResult.code, '验证码')">复制验证码</el-button>
+            <el-button size="small" :icon="CopyDocument" @click="copyText(quickResult.secret, '2FA 密钥')">复制密钥</el-button>
+            <el-button size="small" type="primary" plain :icon="Plus" @click="saveQuickToCard">保存到卡片</el-button>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <!-- Active 2FA Rotation Progress Banner (only visible while rotating or right after rotation) -->
     <section v-if="activeJob" class="console-card job-card" aria-live="polite">
@@ -753,6 +826,13 @@ onUnmounted(() => {
           </div>
           <div v-if="parsePreview" style="margin-top: 10px">
             <p class="dim" style="margin: 0 0 6px">已识别 {{ parsePreview.accounts.length }} 个，忽略 {{ parsePreview.skipped }} 行。</p>
+            <el-table v-if="parsePreview.accounts.length" :data="parsePreview.accounts" size="small" style="margin-bottom: 8px">
+              <el-table-column prop="email" label="邮箱" min-width="180" show-overflow-tooltip />
+              <el-table-column label="密码" width="70">
+                <template #default="{ row }">{{ row.has_password ? '已识别' : '无' }}</template>
+              </el-table-column>
+              <el-table-column prop="totp_secret" label="2FA 密钥" min-width="120" show-overflow-tooltip />
+            </el-table>
             <el-alert v-if="parsePreview.issues?.length" type="warning" :closable="false" :title="parsePreview.issues.join('；')" />
           </div>
         </el-tab-pane>
@@ -817,6 +897,35 @@ onUnmounted(() => {
 .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .inline-row { display: flex; gap: 8px; align-items: center; }
 
+.quick-totp-card {
+  padding: 14px 16px;
+  margin-bottom: 14px;
+}
+.quick-totp-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.quick-totp-row :deep(.el-input) {
+  flex: 1 1 280px;
+}
+.quick-totp-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+.quick-totp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
 .filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .search-input { width: min(320px, 100%); }
 .countdown-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--el-fill-color-light); font-size: 13px; color: var(--el-text-color-secondary); }

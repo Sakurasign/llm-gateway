@@ -98,6 +98,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/totp-preview", s.requireAdmin(s.handleCodexTOTPPreview))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/parse", s.requireAdmin(s.handleParseCodexAccounts))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/export", s.requireAdmin(s.handleExportStoredCodexAccounts))
+	mux.HandleFunc("POST /admin/api/v1/codex-tools/convert", s.requireAdmin(s.handleConvertCodexConfig))
 	mux.HandleFunc("GET /admin/api/v1/codex-tools/integrations", s.requireAdmin(s.handleGetCodexIntegrations))
 	mux.HandleFunc("PUT /admin/api/v1/codex-tools/integrations", s.requireAdmin(s.handleSaveCodexIntegrations))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/jobs/{id}/upload", s.requireAdmin(s.handleUploadCodexJob))

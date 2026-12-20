@@ -8,6 +8,7 @@ import {
   api,
   consoleSession,
   type CodexAccountResult,
+  type CodexConvertResult,
   type CodexJobSnapshot,
   type CodexTOTPPreview,
   type SubscriptionPool
@@ -25,12 +26,20 @@ let unmounted = false
 const showLiveScreen = ref(false)
 const uploadingTarget = ref<string>('')
 
-// Tab 3: Ported from lytxsy/gpt-token-extractor (CPA / Sub2API direct push + Mail API auto OTP)
+// Tab 3: Direct push (CPA / Sub2API / Cockpit) + Mail API auto OTP
 const intLoading = ref(false)
 const intSaving = ref(false)
 const cpaForm = ref({ base_url: '', management_key: '', has_key: false, enabled: false })
 const sub2Form = ref({ base_url: '', admin_email: '', admin_password: '', has_password: false, enabled: false })
+const cockpitForm = ref({ base_url: '', api_key: '', has_key: false, include_sensitive: false, enabled: false })
 const mailForm = ref({ base_url: '', admin_key: '', has_key: false, domains_text: '', enabled: false })
+
+// Tab 2: Three-way config converter (Cockpit <-> Sub2API <-> CPA <-> auth.json)
+const convertInput = ref('')
+const convertTarget = ref<'sub2api' | 'cockpit' | 'cpa' | 'auth_json'>('sub2api')
+const convertIncludeSensitive = ref(false)
+const converting = ref(false)
+const convertResult = ref<CodexConvertResult>()
 
 // Unified Tab 1: Single-login Extract Sub2API / Cockpit Tools Config & Optional 2FA Rotation
 const inputMode = ref<'single' | 'batch'>('single')
@@ -150,6 +159,13 @@ async function loadIntegrations() {
       has_password: cfg.sub2api.has_admin_password,
       enabled: cfg.sub2api.enabled
     }
+    cockpitForm.value = {
+      base_url: cfg.cockpit?.base_url || '',
+      api_key: '',
+      has_key: Boolean(cfg.cockpit?.has_api_key),
+      include_sensitive: Boolean(cfg.cockpit?.include_sensitive),
+      enabled: Boolean(cfg.cockpit?.enabled)
+    }
     mailForm.value = {
       base_url: cfg.mail.base_url || '',
       admin_key: '',
@@ -164,7 +180,7 @@ async function loadIntegrations() {
   }
 }
 
-async function saveIntegration(kind: 'cpa' | 'sub2api' | 'mail') {
+async function saveIntegration(kind: 'cpa' | 'sub2api' | 'cockpit' | 'mail') {
   intSaving.value = true
   try {
     const payload: Parameters<typeof api.saveCodexIntegrations>[0] = {}
@@ -180,6 +196,13 @@ async function saveIntegration(kind: 'cpa' | 'sub2api' | 'mail') {
         admin_email: sub2Form.value.admin_email.trim(),
         admin_password: sub2Form.value.admin_password || undefined,
         enabled: sub2Form.value.enabled
+      }
+    } else if (kind === 'cockpit') {
+      payload.cockpit = {
+        base_url: cockpitForm.value.base_url.trim(),
+        api_key: cockpitForm.value.api_key || undefined,
+        include_sensitive: cockpitForm.value.include_sensitive,
+        enabled: cockpitForm.value.enabled
       }
     } else {
       const domains = mailForm.value.domains_text
@@ -199,6 +222,8 @@ async function saveIntegration(kind: 'cpa' | 'sub2api' | 'mail') {
     cpaForm.value.management_key = ''
     sub2Form.value.has_password = cfg.sub2api.has_admin_password
     sub2Form.value.admin_password = ''
+    cockpitForm.value.has_key = Boolean(cfg.cockpit?.has_api_key)
+    cockpitForm.value.api_key = ''
     mailForm.value.has_key = cfg.mail.has_admin_key
     mailForm.value.admin_key = ''
     ElMessage.success('配置已加密保存')
@@ -209,13 +234,13 @@ async function saveIntegration(kind: 'cpa' | 'sub2api' | 'mail') {
   }
 }
 
-async function uploadJobToTarget(target: 'cpa' | 'sub2api', email = '') {
+async function uploadJobToTarget(target: 'cpa' | 'sub2api' | 'cockpit', email = '') {
   if (!activeJob.value || uploadingTarget.value) return
   const key = `${target}:${email || 'all'}`
   uploadingTarget.value = key
   try {
     const res = await api.uploadCodexJob(activeJob.value.id, target, email)
-    const label = target === 'cpa' ? 'CPA' : 'Sub2API'
+    const label = target === 'cpa' ? 'CPA' : target === 'cockpit' ? 'Cockpit' : 'Sub2API'
     if (res.failed === 0) {
       ElMessage.success(`已成功推送 ${res.success} 个账号到 ${label}`)
     } else {
@@ -229,13 +254,13 @@ async function uploadJobToTarget(target: 'cpa' | 'sub2api', email = '') {
   }
 }
 
-async function uploadAllStoredToTarget(target: 'cpa' | 'sub2api') {
+async function uploadAllStoredToTarget(target: 'cpa' | 'sub2api' | 'cockpit') {
   if (uploadingTarget.value) return
   const key = `stored:${target}`
   uploadingTarget.value = key
   try {
     const res = await api.uploadStoredCodexAccounts(target)
-    const label = target === 'cpa' ? 'CPA' : 'Sub2API'
+    const label = target === 'cpa' ? 'CPA' : target === 'cockpit' ? 'Cockpit' : 'Sub2API'
     if (res.failed === 0) {
       ElMessage.success(`已成功推送本网关全部 ${res.success} 个账号到 ${label}`)
     } else {
@@ -246,6 +271,66 @@ async function uploadAllStoredToTarget(target: 'cpa' | 'sub2api') {
     ElMessage.error((e as Error).message)
   } finally {
     uploadingTarget.value = ''
+  }
+}
+
+const formatDisplayNames: Record<string, string> = {
+  sub2api: 'Sub2API',
+  cockpit: 'Cockpit Tools',
+  cpa: 'CPA',
+  auth_json: 'Codex auth.json'
+}
+
+async function readConvertFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (files.length === 0) return
+  try {
+    if (files.length === 1) {
+      if (files[0].size > 5 * 1024 * 1024) {
+        ElMessage.error('单个文件不能超过 5 MB')
+        return
+      }
+      convertInput.value = await files[0].text()
+    } else {
+      const merged: unknown[] = []
+      for (const f of files) {
+        if (f.size > 5 * 1024 * 1024) continue
+        const parsed = JSON.parse((await f.text()).replace(/^\uFEFF/, ''))
+        if (Array.isArray(parsed)) merged.push(...parsed)
+        else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).accounts)) {
+          merged.push(...((parsed as Record<string, unknown>).accounts as unknown[]))
+        } else {
+          merged.push(parsed)
+        }
+      }
+      convertInput.value = JSON.stringify(merged, null, 2)
+      ElMessage.success(`已合并 ${files.length} 个配置文件，点击「立即转换」即可输出目标格式`)
+    }
+    convertResult.value = undefined
+  } catch (e) {
+    ElMessage.error(`读取配置文件失败：${(e as Error).message}`)
+  }
+}
+
+async function runConvertConfig() {
+  if (!convertInput.value.trim() || converting.value) {
+    ElMessage.warning('请先上传或粘贴 Cockpit / Sub2API / CPA 配置文件 JSON')
+    return
+  }
+  converting.value = true
+  try {
+    const res = await api.convertCodexConfig(convertInput.value, convertTarget.value, convertIncludeSensitive.value)
+    if (unmounted) return
+    convertResult.value = res
+    const srcLabel = formatDisplayNames[res.source_format] || res.source_format
+    const dstLabel = formatDisplayNames[res.target_format] || res.target_format
+    ElMessage.success(`已识别为 ${srcLabel}，成功转换为 ${dstLabel}（共 ${res.count} 个账号）`)
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    converting.value = false
   }
 }
 
@@ -739,8 +824,77 @@ onUnmounted(() => {
         </section>
       </el-tab-pane>
 
-      <!-- Tab 2: Export Existing Sakura Accounts & Import Sub2/Cockpit JSON -->
-      <el-tab-pane label="Sub2 / Cockpit JSON 互导" name="transfer">
+      <!-- Tab 2: Three-Way Format Converter + Export/Import -->
+      <el-tab-pane label="Sub2 / Cockpit / CPA 互转与互导" name="transfer">
+        <section class="console-card tool-card" style="margin-bottom: 16px">
+          <h3>Cockpit / Sub2API / CPA 配置文件互转</h3>
+          <p class="dim">自动识别输入的 <strong>Cockpit Tools</strong>、<strong>Sub2API（sub2api-data v1）</strong>、<strong>CPA（codex-邮箱-plus.json）</strong> 或 <strong>Codex auth.json</strong>，一键无损互转（支持一次多选多个 CPA JSON 合并转换）。</p>
+          <div class="transfer-grid">
+            <div>
+              <el-form label-position="top" @submit.prevent="runConvertConfig">
+                <el-form-item label="选择源配置文件（可多选 .json）或直接粘贴">
+                  <input type="file" accept=".json,application/json" multiple aria-label="选择要互转的 JSON 文件" class="file-input" @change="readConvertFiles" />
+                  <el-input
+                    v-model="convertInput"
+                    type="textarea"
+                    :rows="7"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="粘贴 Cockpit Tools、Sub2API 或 CPA 导出的 JSON 内容..."
+                  />
+                </el-form-item>
+                <el-form-item label="转换为目标格式">
+                  <el-radio-group v-model="convertTarget" aria-label="转换目标格式">
+                    <el-radio-button value="sub2api">Sub2API</el-radio-button>
+                    <el-radio-button value="cockpit">Cockpit Tools</el-radio-button>
+                    <el-radio-button value="cpa">CPA JSON</el-radio-button>
+                    <el-radio-button value="auth_json">Codex auth.json</el-radio-button>
+                  </el-radio-group>
+                </el-form-item>
+                <el-checkbox v-if="convertTarget === 'cockpit'" v-model="convertIncludeSensitive" style="margin-bottom: 10px">
+                  保留源文件中的密码与 2FA 密钥备注（如有）
+                </el-checkbox>
+                <div>
+                  <el-button type="primary" :loading="converting" :disabled="!convertInput.trim()" @click="runConvertConfig">立即互转</el-button>
+                  <el-button v-if="convertInput" @click="convertInput = ''; convertResult = undefined">清空</el-button>
+                </div>
+              </el-form>
+            </div>
+
+            <div>
+              <div v-if="convertResult" class="export-block">
+                <div class="export-head">
+                  <div>
+                    <strong>{{ formatDisplayNames[convertResult.source_format] || convertResult.source_format }} → {{ formatDisplayNames[convertResult.target_format] || convertResult.target_format }}</strong>
+                    <div class="dim">已转换 {{ convertResult.count }} 个账号 · {{ convertResult.filename }}</div>
+                  </div>
+                  <div class="export-actions">
+                    <el-button size="small" type="primary" :icon="CopyDocument" @click="copyText(convertResult.json, '转换结果 JSON')">复制 JSON</el-button>
+                    <el-button size="small" :icon="Download" @click="downloadJson(convertResult.json, convertResult.filename)">下载文件</el-button>
+                  </div>
+                </div>
+                <el-input :model-value="convertResult.json" type="textarea" :rows="9" readonly class="mono-textarea" />
+                <div v-if="convertResult.files && convertResult.files.length > 1" style="margin-top: 10px">
+                  <div class="dim" style="margin-bottom: 6px">逐个下载 CPA 单账号文件：</div>
+                  <div class="export-actions">
+                    <el-button
+                      v-for="f in convertResult.files"
+                      :key="f.filename"
+                      size="small"
+                      plain
+                      :icon="Download"
+                      @click="downloadJson(f.json, f.filename)"
+                    >{{ f.filename }}</el-button>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="export-block dim" style="padding: 28px 16px; text-align: center">
+                在左侧粘贴或上传任意 Cockpit / Sub2API / CPA 配置文件，选择目标格式后点击「立即互转」，转换结果会显示在这里。
+              </div>
+            </div>
+          </div>
+        </section>
+
         <div class="transfer-grid">
           <section class="console-card tool-card">
             <h3>从 Sakura 导出已有 GPT 账号</h3>
@@ -839,29 +993,48 @@ onUnmounted(() => {
               </div>
             </el-form>
           </section>
-        </div>
+          <section class="console-card tool-card" v-loading="intLoading">
+            <h3>Cockpit Tools 一键上传配置</h3>
+            <p class="dim">可推送 Cockpit Tools 标准 JSON 数组到自建 Cockpit 接收端/Webhook；若使用本地桌面版 Cockpit Tools，也可直接点下方按钮一键导出全站配置拖入导入。</p>
+            <el-form label-position="top" @submit.prevent="saveIntegration('cockpit')">
+              <el-form-item label="Cockpit 接收地址（HTTP/Webhook URL）">
+                <el-input v-model="cockpitForm.base_url" placeholder="http://127.0.0.1:xxxx/import 或自定义接收地址" autocomplete="off" />
+              </el-form-item>
+              <el-form-item :label="cockpitForm.has_key ? 'API Key / Bearer Token（已加密保存，留空保持不变）' : 'API Key / Bearer Token（可选）'">
+                <el-input v-model="cockpitForm.api_key" type="password" show-password autocomplete="new-password" placeholder="可选，将作为 Authorization: Bearer 发送" />
+              </el-form-item>
+              <div class="option-panel" style="margin: 0 0 12px">
+                <el-checkbox v-model="cockpitForm.include_sensitive">推送时附带密码与 2FA 密钥备注（如有）</el-checkbox>
+                <el-checkbox v-model="cockpitForm.enabled">提取成功后自动上传到 Cockpit</el-checkbox>
+              </div>
+              <div class="export-actions">
+                <el-button type="primary" native-type="submit" :loading="intSaving">保存 Cockpit 配置</el-button>
+                <el-button :loading="uploadingTarget === 'stored:cockpit'" @click="uploadAllStoredToTarget('cockpit')">一键推送全站到 Cockpit</el-button>
+                <el-button plain :icon="Download" :loading="exporting" @click="quickExportStored('cockpit')">导出全站 Cockpit JSON</el-button>
+              </div>
+            </el-form>
+          </section>
 
-        <section class="console-card tool-card" style="margin-top: 16px" v-loading="intLoading">
-          <h3>邮箱验证码自动轮询（兼容 gpt-token-extractor 邮件 API）</h3>
-          <p class="dim">启用后，遇到 OpenAI 邮箱一次性验证码且邮箱域名命中下方列表时，后台自动轮询 <code>/admin/mails?limit=50</code> 提取 6 位验证码并自动提交（仍可随时手动输入覆盖）。</p>
-          <el-form label-position="top" @submit.prevent="saveIntegration('mail')">
-            <div class="tool-grid">
+          <section class="console-card tool-card" v-loading="intLoading">
+            <h3>邮箱验证码自动轮询（兼容 gpt-token-extractor 邮件 API）</h3>
+            <p class="dim">启用后，遇到 OpenAI 邮箱一次性验证码且邮箱域名命中下方列表时，后台自动轮询 <code>/admin/mails?limit=50</code> 提取 6 位验证码并自动提交（仍可随时手动输入覆盖）。</p>
+            <el-form label-position="top" @submit.prevent="saveIntegration('mail')">
               <el-form-item label="Mail API 地址">
                 <el-input v-model="mailForm.base_url" placeholder="https://your-mail-api.example.com" autocomplete="off" />
               </el-form-item>
               <el-form-item :label="mailForm.has_key ? 'Admin Key（已加密保存，留空保持不变）' : 'Admin Key（x-admin-auth）'">
                 <el-input v-model="mailForm.admin_key" type="password" show-password autocomplete="new-password" placeholder="输入邮件 API 管理密钥" />
               </el-form-item>
-            </div>
-            <el-form-item label="自动接码邮箱域名（逗号分隔，留空表示匹配全部邮箱）">
-              <el-input v-model="mailForm.domains_text" placeholder="example.com, your-domain.xyz" autocomplete="off" />
-            </el-form-item>
-            <el-checkbox v-model="mailForm.enabled" style="margin-bottom: 12px">启用邮箱 API 自动轮询验证码</el-checkbox>
-            <div>
-              <el-button type="primary" native-type="submit" :loading="intSaving">保存接码配置</el-button>
-            </div>
-          </el-form>
-        </section>
+              <el-form-item label="自动接码邮箱域名（逗号分隔，留空表示匹配全部邮箱）">
+                <el-input v-model="mailForm.domains_text" placeholder="example.com, your-domain.xyz" autocomplete="off" />
+              </el-form-item>
+              <el-checkbox v-model="mailForm.enabled" style="margin-bottom: 12px">启用邮箱 API 自动轮询验证码</el-checkbox>
+              <div>
+                <el-button type="primary" native-type="submit" :loading="intSaving">保存接码配置</el-button>
+              </div>
+            </el-form>
+          </section>
+        </div>
       </el-tab-pane>
     </el-tabs>
 
@@ -974,6 +1147,14 @@ onUnmounted(() => {
                 @click="uploadJobToTarget('cpa', row.email)"
               >推 CPA</el-button>
               <el-button
+                v-if="row.cpa_json"
+                type="primary"
+                link
+                size="small"
+                :loading="uploadingTarget === `cockpit:${row.email}`"
+                @click="uploadJobToTarget('cockpit', row.email)"
+              >推 Cockpit</el-button>
+              <el-button
                 v-if="activeJob.has_live_session && row.status === 'success' && !row.new_totp_secret"
                 type="primary"
                 link
@@ -1039,6 +1220,14 @@ onUnmounted(() => {
               <div class="dim">在 Cockpit Tools「添加账号 → JSON 导入」直接导入使用</div>
             </div>
             <div class="export-actions">
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                :icon="Upload"
+                :loading="uploadingTarget === 'cockpit:all'"
+                @click="uploadJobToTarget('cockpit')"
+              >一键推送 Cockpit</el-button>
               <el-button size="small" type="primary" :icon="CopyDocument" @click="copyText(activeJob.cockpit_json || '', 'Cockpit Tools 配置')">复制</el-button>
               <el-button size="small" :icon="Download" @click="downloadJson(activeJob.cockpit_json || '', 'cockpit-tools-gpt-accounts.json')">下载</el-button>
             </div>

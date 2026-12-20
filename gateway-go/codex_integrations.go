@@ -23,7 +23,7 @@ import (
 
 const codexIntegrationsSchema = `
 CREATE TABLE IF NOT EXISTS codex_extractor_integrations (
- kind TEXT PRIMARY KEY CHECK (kind IN ('mail', 'cpa', 'sub2api')),
+ kind TEXT PRIMARY KEY CHECK (kind IN ('mail', 'cpa', 'sub2api', 'cockpit')),
  base_url TEXT NOT NULL DEFAULT '',
  username TEXT NOT NULL DEFAULT '',
  extra_json TEXT NOT NULL DEFAULT '{}',
@@ -32,7 +32,9 @@ CREATE TABLE IF NOT EXISTS codex_extractor_integrations (
  secret_ciphertext BYTEA NOT NULL DEFAULT '\x'::bytea,
  has_secret BOOLEAN NOT NULL DEFAULT FALSE,
  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);`
+);
+ALTER TABLE codex_extractor_integrations DROP CONSTRAINT IF EXISTS codex_extractor_integrations_kind_check;
+ALTER TABLE codex_extractor_integrations ADD CONSTRAINT codex_extractor_integrations_kind_check CHECK (kind IN ('mail', 'cpa', 'sub2api', 'cockpit'));`
 
 type codexIntegrationRecord struct {
 	Kind      string
@@ -67,10 +69,19 @@ type codexSub2APIConfig struct {
 	Enabled          bool   `json:"enabled"`
 }
 
+type codexCockpitConfig struct {
+	BaseURL          string `json:"base_url"`
+	APIKey           string `json:"api_key,omitempty"`
+	HasAPIKey        bool   `json:"has_api_key"`
+	IncludeSensitive bool   `json:"include_sensitive"`
+	Enabled          bool   `json:"enabled"`
+}
+
 type codexIntegrationsResponse struct {
 	Mail    codexMailConfig    `json:"mail"`
 	CPA     codexCPAConfig     `json:"cpa"`
 	Sub2API codexSub2APIConfig `json:"sub2api"`
+	Cockpit codexCockpitConfig `json:"cockpit"`
 }
 
 func codexIntegrationAAD(kind string) []byte {
@@ -248,18 +259,30 @@ func parseMailExtraDomains(extraJSON string) []string {
 	return out
 }
 
-func (s *Store) loadAllCodexIntegrations(ctx context.Context) (codexMailConfig, codexCPAConfig, codexSub2APIConfig, error) {
+func parseCockpitExtraSensitive(extraJSON string) bool {
+	var extra struct {
+		IncludeSensitive bool `json:"include_sensitive"`
+	}
+	_ = json.Unmarshal([]byte(extraJSON), &extra)
+	return extra.IncludeSensitive
+}
+
+func (s *Store) loadAllCodexIntegrations(ctx context.Context) (codexMailConfig, codexCPAConfig, codexSub2APIConfig, codexCockpitConfig, error) {
 	mailRec, err := s.loadCodexIntegration(ctx, "mail")
 	if err != nil {
-		return codexMailConfig{}, codexCPAConfig{}, codexSub2APIConfig{}, err
+		return codexMailConfig{}, codexCPAConfig{}, codexSub2APIConfig{}, codexCockpitConfig{}, err
 	}
 	cpaRec, err := s.loadCodexIntegration(ctx, "cpa")
 	if err != nil {
-		return codexMailConfig{}, codexCPAConfig{}, codexSub2APIConfig{}, err
+		return codexMailConfig{}, codexCPAConfig{}, codexSub2APIConfig{}, codexCockpitConfig{}, err
 	}
 	subRec, err := s.loadCodexIntegration(ctx, "sub2api")
 	if err != nil {
-		return codexMailConfig{}, codexCPAConfig{}, codexSub2APIConfig{}, err
+		return codexMailConfig{}, codexCPAConfig{}, codexSub2APIConfig{}, codexCockpitConfig{}, err
+	}
+	cockpitRec, err := s.loadCodexIntegration(ctx, "cockpit")
+	if err != nil {
+		return codexMailConfig{}, codexCPAConfig{}, codexSub2APIConfig{}, codexCockpitConfig{}, err
 	}
 	mailCfg := codexMailConfig{
 		BaseURL:         mailRec.BaseURL,
@@ -281,12 +304,19 @@ func (s *Store) loadAllCodexIntegrations(ctx context.Context) (codexMailConfig, 
 		HasAdminPassword: subRec.HasSecret,
 		Enabled:          subRec.Enabled,
 	}
-	return mailCfg, cpaCfg, subCfg, nil
+	cockpitCfg := codexCockpitConfig{
+		BaseURL:          cockpitRec.BaseURL,
+		APIKey:           cockpitRec.Secret,
+		HasAPIKey:        cockpitRec.HasSecret,
+		IncludeSensitive: parseCockpitExtraSensitive(cockpitRec.ExtraJSON),
+		Enabled:          cockpitRec.Enabled,
+	}
+	return mailCfg, cpaCfg, subCfg, cockpitCfg, nil
 }
 
 func (s *Server) handleGetCodexIntegrations(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	mailCfg, cpaCfg, subCfg, err := s.store.loadAllCodexIntegrations(r.Context())
+	mailCfg, cpaCfg, subCfg, cockpitCfg, err := s.store.loadAllCodexIntegrations(r.Context())
 	if err != nil {
 		writeAPIError(w, 500, "server_error", "internal_error", "读取推送与接码配置失败")
 		return
@@ -295,10 +325,12 @@ func (s *Server) handleGetCodexIntegrations(w http.ResponseWriter, r *http.Reque
 	mailCfg.AdminKey = ""
 	cpaCfg.ManagementKey = ""
 	subCfg.AdminPassword = ""
+	cockpitCfg.APIKey = ""
 	writeJSON(w, 200, codexIntegrationsResponse{
 		Mail:    mailCfg,
 		CPA:     cpaCfg,
 		Sub2API: subCfg,
+		Cockpit: cockpitCfg,
 	})
 }
 
@@ -325,6 +357,13 @@ func (s *Server) handleSaveCodexIntegrations(w http.ResponseWriter, r *http.Requ
 			ClearAdminPassword bool    `json:"clear_admin_password"`
 			Enabled            bool    `json:"enabled"`
 		} `json:"sub2api"`
+		Cockpit *struct {
+			BaseURL          string  `json:"base_url"`
+			APIKey           *string `json:"api_key"`
+			ClearAPIKey      bool    `json:"clear_api_key"`
+			IncludeSensitive bool    `json:"include_sensitive"`
+			Enabled          bool    `json:"enabled"`
+		} `json:"cockpit"`
 	}
 	if err := decodeJSON(r, maxAdminBodyBytes, &req); err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求 JSON 格式无效")
@@ -371,6 +410,18 @@ func (s *Server) handleSaveCodexIntegrations(w http.ResponseWriter, r *http.Requ
 		}
 		if err := s.store.saveCodexIntegration(r.Context(), "sub2api", cleanURL, strings.TrimSpace(req.Sub2API.AdminEmail), "{}", req.Sub2API.Enabled, req.Sub2API.AdminPassword, req.Sub2API.ClearAdminPassword); err != nil {
 			writeAPIError(w, 500, "server_error", "internal_error", "保存 Sub2API 推送配置失败")
+			return
+		}
+	}
+	if req.Cockpit != nil {
+		cleanURL, err := validateIntegrationBaseURL(req.Cockpit.BaseURL)
+		if err != nil {
+			writeAPIError(w, 400, "invalid_request_error", "invalid_cockpit_url", "Cockpit 接收地址无效："+err.Error())
+			return
+		}
+		extraBytes, _ := json.Marshal(map[string]any{"include_sensitive": req.Cockpit.IncludeSensitive})
+		if err := s.store.saveCodexIntegration(r.Context(), "cockpit", cleanURL, "", string(extraBytes), req.Cockpit.Enabled, req.Cockpit.APIKey, req.Cockpit.ClearAPIKey); err != nil {
+			writeAPIError(w, 500, "server_error", "internal_error", "保存 Cockpit 推送配置失败")
 			return
 		}
 	}
@@ -606,6 +657,41 @@ func uploadTokenToSub2API(ctx context.Context, client *http.Client, cfg codexSub
 	return nil
 }
 
+// uploadTokensToCockpit posts Cockpit Tools JSON array to a configured Cockpit import/webhook endpoint.
+func uploadTokensToCockpit(ctx context.Context, client *http.Client, cfg codexCockpitConfig, accounts []CodexExtractedAccount) error {
+	targetURL, err := validateIntegrationBaseURL(cfg.BaseURL)
+	if err != nil || targetURL == "" {
+		return errors.New("请先在「自动推送 & 邮箱接码」中填写 Cockpit 接收地址（或使用「导出全站 Cockpit」直接导入桌面版 Cockpit Tools）")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 20 * time.Second}
+	}
+	payload, err := json.MarshalIndent(BuildCockpitToolsExport(accounts, cfg.IncludeSensitive), "", "  ")
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if strings.TrimSpace(cfg.APIKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(cfg.APIKey))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("连接 Cockpit 接收端失败: %w", err)
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("Cockpit 返回 HTTP %d: %s", resp.StatusCode, sanitizeUpstreamMessage(string(respBody), cfg.APIKey))
+	}
+	return nil
+}
+
 type codexUploadDetail struct {
 	Email  string `json:"email"`
 	Status string `json:"status"`
@@ -613,7 +699,7 @@ type codexUploadDetail struct {
 }
 
 func (s *Server) runBatchUpload(ctx context.Context, target string, accounts []CodexExtractedAccount) (int, int, []codexUploadDetail, error) {
-	_, cpaCfg, subCfg, err := s.store.loadAllCodexIntegrations(ctx)
+	_, cpaCfg, subCfg, cockpitCfg, err := s.store.loadAllCodexIntegrations(ctx)
 	if err != nil {
 		return 0, 0, nil, errors.New("读取推送配置失败")
 	}
@@ -626,8 +712,33 @@ func (s *Server) runBatchUpload(ctx context.Context, target string, accounts []C
 		if subCfg.BaseURL == "" || subCfg.AdminEmail == "" || subCfg.AdminPassword == "" {
 			return 0, 0, nil, errors.New("请先配置 Sub2API 地址与管理员账号密码")
 		}
+	case "cockpit":
+		if cockpitCfg.BaseURL == "" {
+			return 0, 0, nil, errors.New("请先配置 Cockpit 接收地址（若使用本地桌面版 Cockpit Tools，也可直接点「导出全站 Cockpit JSON」导入）")
+		}
 	default:
-		return 0, 0, nil, errors.New("不支持的推送目标（须为 cpa 或 sub2api）")
+		return 0, 0, nil, errors.New("不支持的推送目标（须为 cpa、sub2api 或 cockpit）")
+	}
+
+	if target == "cockpit" {
+		details := make([]codexUploadDetail, 0, len(accounts))
+		if err := uploadTokensToCockpit(ctx, s.client, cockpitCfg, accounts); err != nil {
+			for _, acc := range accounts {
+				details = append(details, codexUploadDetail{
+					Email:  firstNonEmpty(acc.Email, acc.AccountName, acc.AccountID),
+					Status: "error",
+					Error:  err.Error(),
+				})
+			}
+			return 0, len(accounts), details, nil
+		}
+		for _, acc := range accounts {
+			details = append(details, codexUploadDetail{
+				Email:  firstNonEmpty(acc.Email, acc.AccountName, acc.AccountID),
+				Status: "ok",
+			})
+		}
+		return len(accounts), 0, details, nil
 	}
 
 	succeeded, failed := 0, 0

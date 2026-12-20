@@ -84,7 +84,21 @@ func isTrustedAutomationURL(rawURL string, ep codexAutomationEndpoints) bool {
 	if !ok {
 		return false
 	}
-	return ep.allowedOrigins()[key]
+	allowed := ep.allowedOrigins()
+	if allowed[key] {
+		return true
+	}
+	if allowed["https://auth.openai.com:443"] || allowed["https://chatgpt.com:443"] {
+		u, err := url.Parse(strings.TrimSpace(rawURL))
+		if err == nil && strings.EqualFold(u.Scheme, "https") && (u.Port() == "" || u.Port() == "443") {
+			host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+			if host == "openai.com" || strings.HasSuffix(host, ".openai.com") ||
+				host == "chatgpt.com" || strings.HasSuffix(host, ".chatgpt.com") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func sanitizeUpstreamMessage(raw string, redact ...string) string {
@@ -1184,9 +1198,9 @@ func (m *codexAutomationManager) performOAuthInSession(
 		}
 	}
 
-	// Auto-upload to CPA / Sub2API if enabled in integrations (ported from gpt-token-extractor).
+	// Auto-upload to CPA / Sub2API / Cockpit if enabled in integrations.
 	if s != nil && s.store != nil {
-		if _, cpaCfg, subCfg, cfgErr := s.store.loadAllCodexIntegrations(ctx); cfgErr == nil {
+		if _, cpaCfg, subCfg, cockpitCfg, cfgErr := s.store.loadAllCodexIntegrations(ctx); cfgErr == nil {
 			if cpaCfg.Enabled && cpaCfg.BaseURL != "" && cpaCfg.ManagementKey != "" {
 				if upErr := uploadTokenToCPA(ctx, s.client, cpaCfg, extracted); upErr != nil {
 					job.addLog(acc.Email, "[CPA] 自动上传失败: "+upErr.Error())
@@ -1199,6 +1213,13 @@ func (m *codexAutomationManager) performOAuthInSession(
 					job.addLog(acc.Email, "[Sub2API] 自动上传失败: "+upErr.Error())
 				} else {
 					job.addLog(acc.Email, "[Sub2API] 已自动上传账号到 Sub2API 实例")
+				}
+			}
+			if cockpitCfg.Enabled && cockpitCfg.BaseURL != "" {
+				if upErr := uploadTokensToCockpit(ctx, s.client, cockpitCfg, []CodexExtractedAccount{extracted}); upErr != nil {
+					job.addLog(acc.Email, "[Cockpit] 自动上传失败: "+upErr.Error())
+				} else {
+					job.addLog(acc.Email, "[Cockpit] 已自动上传配置到 Cockpit 接收端")
 				}
 			}
 		}
@@ -1396,33 +1417,43 @@ const jsInspectAuthPage = `(() => {
     lowerUrl.includes('mfa') ||
     lowerUrl.includes('totp') ||
     lowerUrl.includes('two-factor') ||
+    (lowerUrl.includes('challenge') && !lowerUrl.includes('email')) ||
     lower.includes('authenticator') ||
     lower.includes('two-factor') ||
     lower.includes('2fa') ||
     bodyText.includes('身份验证器') ||
+    bodyText.includes('身份验证应用') ||
     bodyText.includes('验证器应用') ||
+    bodyText.includes('验证应用') ||
+    bodyText.includes('多因素') ||
+    bodyText.includes('双重验证') ||
     bodyText.includes('两步验证')
   );
 
   const isEmailCode = Boolean(codeEl) && !isTotp && (
     lowerUrl.includes('email-verification') ||
-    lowerUrl.includes('verify') ||
-    lower.includes('email') ||
-    lower.includes('inbox') ||
+    lower.includes('check your inbox') ||
     lower.includes('sent a code') ||
-    bodyText.includes('邮箱') ||
-    bodyText.includes('邮件')
+    lower.includes('resend email') ||
+    bodyText.includes('收件箱') ||
+    bodyText.includes('重新发送电子邮件') ||
+    bodyText.includes('发送的验证码') ||
+    bodyText.includes('邮箱验证码')
   );
 
   const buttons = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]')).filter(isVisible);
   const btnText = b => ((b.innerText || b.value || b.getAttribute('aria-label') || '')).trim();
   const hasSwitchToPassword = buttons.some(b => {
-    const t = btnText(b).toLowerCase();
-    return t.includes('password') && (t.includes('log in') || t.includes('sign in') || t.includes('continue') || t.includes('use')) || btnText(b).includes('密码登录');
+    const raw = btnText(b);
+    const t = raw.toLowerCase();
+    return (t.includes('password') && (t.includes('log in') || t.includes('sign in') || t.includes('continue') || t.includes('use'))) ||
+      raw.includes('使用密码继续') || raw.includes('使用密码登录') || raw.includes('用密码继续') || raw.includes('用密码登录') || raw.includes('密码登录') || raw.includes('改用密码');
   });
   const hasSwitchToCode = buttons.some(b => {
-    const t = btnText(b).toLowerCase();
-    return t.includes('one-time code') || t.includes('email code') || t.includes('send code') || (t.includes('code') && (t.includes('log in') || t.includes('sign in') || t.includes('use'))) || btnText(b).includes('验证码登录') || btnText(b).includes('一次性验证码');
+    const raw = btnText(b);
+    const t = raw.toLowerCase();
+    return t.includes('one-time code') || t.includes('email code') || t.includes('send code') || (t.includes('code') && (t.includes('log in') || t.includes('sign in') || t.includes('use'))) ||
+      raw.includes('验证码登录') || raw.includes('一次性验证码') || raw.includes('使用验证码继续') || raw.includes('一次性代码') || raw.includes('邮箱验证码');
   });
 
   const hasConsent = !emailEl && !passwordEl && !codeEl && (
@@ -1518,6 +1549,11 @@ func cdpFillInput(ctx context.Context, sess *cdpSession, selectors []string, val
 			el.dispatchEvent(new Event('change', { bubbles: true }));
 		}
 	})()`, nil)
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-time.After(120 * time.Millisecond):
+	}
 	return true, nil
 }
 
@@ -1534,52 +1570,61 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 		};
 		const texts = %s.map(s => s.toLowerCase());
 		const selectors = %s;
-		const candidates = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], a')).filter(isVisible);
+		const socialRe = /\b(google|apple|microsoft|facebook|github|phone)\b|谷歌|苹果|微软|手机号/i;
+		const wantsSocial = texts.some(t => socialRe.test(t));
+		const activeForm = document.activeElement && typeof document.activeElement.closest === 'function' ? document.activeElement.closest('form') : null;
+		const allCandidates = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], a')).filter(isVisible);
+		const textOf = el => ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim().toLowerCase();
+		const isExcluded = el => !wantsSocial && socialRe.test(textOf(el));
+		const sortByForm = list => {
+			if (!activeForm) return list;
+			const inForm = list.filter(el => activeForm.contains(el));
+			const outside = list.filter(el => !activeForm.contains(el));
+			return inForm.concat(outside);
+		};
+		const candidates = sortByForm(allCandidates.filter(el => !isExcluded(el)));
 		let chosen = null;
+		// Pass 1: exact text match (prevents "continue" from clicking "Continue with Google/Apple").
 		for (const want of texts) {
 			for (const el of candidates) {
-				const txt = ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim().toLowerCase();
-				if (txt === want || txt.includes(want)) {
+				if (textOf(el) === want) {
 					chosen = el;
 					break;
 				}
 			}
 			if (chosen) break;
 		}
+		// Pass 2: explicit CSS selectors (e.g. button[type="submit"] inside active form).
 		if (!chosen) {
 			for (const sel of selectors) {
-				const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
-				if (el) {
-					chosen = el;
+				const matched = sortByForm(Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !isExcluded(el)));
+				if (matched.length > 0) {
+					chosen = matched[0];
 					break;
 				}
 			}
 		}
-		if (!chosen) return { found: false, x: 0, y: 0 };
+		// Pass 3: substring text match on non-social candidates.
+		if (!chosen) {
+			for (const want of texts) {
+				for (const el of candidates) {
+					if (textOf(el).includes(want)) {
+						chosen = el;
+						break;
+					}
+				}
+				if (chosen) break;
+			}
+		}
+		if (!chosen) return false;
 		chosen.scrollIntoView({ block: 'center', inline: 'center' });
-		const r = chosen.getBoundingClientRect();
-		const x = r.left + r.width / 2;
-		const y = r.top + r.height / 2;
-		if (r.width > 0 && r.height > 0 && x >= 0 && y >= 0) {
-			return { found: true, x, y };
-		}
+		if (typeof chosen.focus === 'function') chosen.focus();
 		chosen.click();
-		return { found: true, x: -1, y: -1 };
+		return true;
 	})()`, string(textsJSON), string(cssJSON))
-	var res struct {
-		Found bool    `json:"found"`
-		X     float64 `json:"x"`
-		Y     float64 `json:"y"`
-	}
-	if err := sess.EvalJSON(ctx, js, &res); err != nil || !res.Found {
-		return false, err
-	}
-	if res.X >= 0 && res.Y >= 0 {
-		if err := sess.DispatchMouseClick(ctx, res.X, res.Y); err == nil {
-			return true, nil
-		}
-	}
-	return true, nil
+	var clicked bool
+	err := sess.EvalJSON(ctx, js, &clicked)
+	return clicked, err
 }
 
 func sanitizeLogURL(raw string) string {
@@ -1617,7 +1662,11 @@ func (m *codexAutomationManager) driveLoginLoop(
 	stopOnChatGPTReady bool,
 ) (string, error) {
 	emailSubmitted := false
+	emailSubmitAttempts := 0
+	var lastEmailSubmitAt time.Time
 	passwordSubmitted := false
+	passwordSubmitAttempts := 0
+	var lastPasswordSubmitAt time.Time
 	switchPasswordClicked := false
 	switchCodeClicked := false
 	totpAttempts := 0
@@ -1630,7 +1679,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 
 	var mailCfg codexMailConfig
 	if s != nil && s.store != nil {
-		if mc, _, _, err := s.store.loadAllCodexIntegrations(ctx); err == nil {
+		if mc, _, _, _, err := s.store.loadAllCodexIntegrations(ctx); err == nil {
 			mailCfg = mc
 		}
 	}
@@ -1688,6 +1737,10 @@ func (m *codexAutomationManager) driveLoginLoop(
 
 		// Strict origin verification before touching any form or credentials (P1-04).
 		if !isTrustedAutomationURL(st.URL, ep) {
+			badURL := sanitizeLogURL(st.URL)
+			if badURL != "" {
+				return "", fmt.Errorf("浏览器跳转到非受信来源页面（%s），已中止登录以保护凭据安全", badURL)
+			}
 			return "", errors.New("浏览器跳转到非受信来源页面，已中止登录以保护凭据安全")
 		}
 
@@ -1737,7 +1790,8 @@ func (m *codexAutomationManager) driveLoginLoop(
 				strings.Contains(low, "invalid credentials") ||
 				strings.Contains(low, "account has been deactivated") ||
 				strings.Contains(st.ErrorText, "密码错误") ||
-				strings.Contains(st.ErrorText, "邮箱或密码不正确") {
+				strings.Contains(st.ErrorText, "邮箱或密码不正确") ||
+				strings.Contains(st.ErrorText, "电子邮件地址或密码不正确") {
 				return "", errors.New("上游登录拒绝：邮箱或密码不正确")
 			}
 			job.addLog(acc.Email, "页面返回验证提示: "+sanitizeUpstreamMessage(st.ErrorText, acc.Password, acc.TOTPSecret))
@@ -1754,25 +1808,34 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasEmail && !emailSubmitted {
+		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 3500*time.Millisecond)) {
 			job.setAccountProgress(idx, 35)
 			job.setAccountState(idx, "running", "输入 GPT 邮箱", "", "running", "")
-			ok, err := cdpFillInput(ctx, sess, []string{
-				`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input#email-input`,
-			}, acc.Email)
-			if err == nil && ok {
-				job.addLog(acc.Email, "已填写邮箱，提交继续")
-				if !st.HasPassword {
-					_, _ = cdpClickButton(ctx, sess, []string{"continue", "继续", "next", "下一步"}, []string{`button[type="submit"]`, `input[type="submit"]`})
-					emailSubmitted = true
-					select {
-					case <-ctx.Done():
-						return "", ctx.Err()
-					case <-time.After(900 * time.Millisecond):
-						continue
-					}
+			if !emailSubmitted {
+				ok, err := cdpFillInput(ctx, sess, []string{
+					`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input#email-input`,
+				}, acc.Email)
+				if err != nil || !ok {
+					goto loopSleep
 				}
-				emailSubmitted = true
+				job.addLog(acc.Email, "已填写邮箱，提交继续")
+			} else {
+				job.addLog(acc.Email, fmt.Sprintf("邮箱页仍未跳转，重试点击「继续」（第 %d 次）", emailSubmitAttempts+1))
+			}
+			emailSubmitted = true
+			emailSubmitAttempts++
+			lastEmailSubmitAt = time.Now()
+			if !st.HasPassword {
+				clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "next", "下一步"}, []string{`button[type="submit"]`, `input[type="submit"]`})
+				if !clicked || emailSubmitAttempts >= 2 {
+					_ = sess.DispatchKeyInput(ctx, "Enter", "")
+				}
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(1000 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
@@ -1782,7 +1845,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			job.setAccountProgress(idx, 48)
 			job.setAccountState(idx, "running", "切换为邮箱验证码登录", "", "running", "")
 			job.addLog(acc.Email, "未填写密码，自动切换为邮箱一次性验证码（one-time code）登录")
-			_, _ = cdpClickButton(ctx, sess, []string{"log in with a one-time code", "one-time code", "email code", "send code", "验证码登录", "一次性验证码"}, nil)
+			_, _ = cdpClickButton(ctx, sess, []string{"log in with a one-time code", "one-time code", "email code", "send code", "使用验证码继续", "验证码登录", "一次性验证码", "一次性代码", "邮箱验证码"}, nil)
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -1791,29 +1854,39 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasPassword && acc.Password != "" && !passwordSubmitted {
+		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 3500*time.Millisecond)) {
 			job.setAccountProgress(idx, 50)
 			job.setAccountState(idx, "running", "输入 GPT 密码", "", "running", "")
-			ok, err := cdpFillInput(ctx, sess, []string{
-				`input[type="password"]`, `input[name="password"]`, `input[autocomplete="current-password"]`,
-			}, acc.Password)
-			if err == nil && ok {
-				job.addLog(acc.Email, "已填写密码，提交登录")
-				_, _ = cdpClickButton(ctx, sess, []string{"continue", "继续", "log in", "sign in", "登录"}, []string{`button[type="submit"]`, `input[type="submit"]`})
-				passwordSubmitted = true
-				select {
-				case <-ctx.Done():
-					return "", ctx.Err()
-				case <-time.After(900 * time.Millisecond):
-					continue
+			if !passwordSubmitted {
+				ok, err := cdpFillInput(ctx, sess, []string{
+					`input[type="password"]`, `input[name="password"]`, `input[autocomplete="current-password"]`,
+				}, acc.Password)
+				if err != nil || !ok {
+					goto loopSleep
 				}
+				job.addLog(acc.Email, "已填写密码，提交登录")
+			} else {
+				job.addLog(acc.Email, "密码页仍未跳转，重试提交登录")
+			}
+			passwordSubmitted = true
+			passwordSubmitAttempts++
+			lastPasswordSubmitAt = time.Now()
+			clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "log in", "sign in", "登录"}, []string{`button[type="submit"]`, `input[type="submit"]`})
+			if !clicked || passwordSubmitAttempts >= 2 {
+				_ = sess.DispatchKeyInput(ctx, "Enter", "")
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(1000 * time.Millisecond):
+				continue
 			}
 		}
 
-		if st.HasCode && st.IsEmailCode && st.HasSwitchToPassword && !passwordSubmitted && !switchPasswordClicked && acc.Password != "" {
+		if !st.HasPassword && !st.IsTOTP && st.HasSwitchToPassword && !passwordSubmitted && !switchPasswordClicked && acc.Password != "" {
 			switchPasswordClicked = true
-			job.addLog(acc.Email, "检测到验证码登录页，切换为密码登录")
-			_, _ = cdpClickButton(ctx, sess, []string{"log in with password", "sign in with password", "continue with password", "use password", "密码登录"}, nil)
+			job.addLog(acc.Email, "检测到验证码登录页，自动点击「使用密码继续」切换为密码登录")
+			_, _ = cdpClickButton(ctx, sess, []string{"continue with password", "log in with password", "sign in with password", "use password", "使用密码继续", "使用密码登录", "用密码继续", "用密码登录", "密码登录", "改用密码"}, nil)
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -1938,6 +2011,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
+	loopSleep:
 		select {
 		case <-ctx.Done():
 			job.setAwaitingInput(false)

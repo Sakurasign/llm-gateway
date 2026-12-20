@@ -604,6 +604,90 @@ func (s *Server) handleExportStoredCodexAccounts(w http.ResponseWriter, r *http.
 	})
 }
 
+// handleConvertCodexConfig converts between Sub2API, Cockpit Tools, CPA, and Codex auth.json formats.
+func (s *Server) handleConvertCodexConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var req struct {
+		RawJSON          string `json:"raw_json"`
+		TargetFormat     string `json:"target_format"` // sub2api | cockpit | cpa | auth_json
+		IncludeSensitive bool   `json:"include_sensitive"`
+	}
+	if err := decodeJSON(r, 6<<20, &req); err != nil {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求参数无效或文件过大")
+		return
+	}
+	target := strings.ToLower(strings.TrimSpace(req.TargetFormat))
+	if target != "sub2api" && target != "cockpit" && target != "cpa" && target != "auth_json" {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "目标格式须为 sub2api、cockpit、cpa 或 auth_json")
+		return
+	}
+	accounts, sourceFormat, err := ParseCodexConvertInput([]byte(req.RawJSON))
+	if err != nil {
+		writeAPIError(w, 400, "invalid_request_error", "invalid_import", err.Error())
+		return
+	}
+	if target == "auth_json" && len(accounts) > 1 {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "Codex auth.json 仅支持单账号转换，多账号请选择 Sub2API、Cockpit Tools 或 CPA 格式")
+		return
+	}
+
+	type convertedFile struct {
+		Email    string `json:"email"`
+		Filename string `json:"filename"`
+		JSON     string `json:"json"`
+	}
+
+	var payload any
+	var filename string
+	var files []convertedFile
+
+	switch target {
+	case "sub2api":
+		payload = BuildSub2APIExport(accounts)
+		filename = "sub2api-gpt-accounts.json"
+	case "cockpit":
+		payload = BuildCockpitToolsExport(accounts, req.IncludeSensitive)
+		filename = "cockpit-tools-gpt-accounts.json"
+	case "cpa":
+		files = make([]convertedFile, 0, len(accounts))
+		items := make([]map[string]any, 0, len(accounts))
+		for _, a := range accounts {
+			cpaObj := BuildCPAExport(a)
+			items = append(items, cpaObj)
+			b, _ := json.MarshalIndent(cpaObj, "", "  ")
+			files = append(files, convertedFile{
+				Email:    firstNonEmpty(a.Email, a.AccountName, a.AccountID),
+				Filename: BuildCPACredentialFilename(firstNonEmpty(a.Email, a.AccountName, a.AccountID)),
+				JSON:     string(b),
+			})
+		}
+		if len(accounts) == 1 {
+			payload = items[0]
+			filename = files[0].Filename
+		} else {
+			payload = items
+			filename = "cpa-codex-accounts.json"
+		}
+	case "auth_json":
+		payload = BuildOfficialAuthJSON(accounts[0])
+		filename = "auth.json"
+	}
+
+	encoded, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "编码转换结果 JSON 失败")
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"source_format": sourceFormat,
+		"target_format": target,
+		"count":         len(accounts),
+		"filename":      filename,
+		"json":          string(encoded),
+		"files":         files,
+	})
+}
+
 // handleImportSubscriptionPoolCodex imports Sub2API, Cockpit Tools, or auth.json payloads
 // into an existing Codex subscription pool. By default existing credentials shared by other groups
 // are preserved unless ?replace=true is explicitly passed (P1-06).

@@ -194,4 +194,68 @@ func TestCodexIntegrationsPortedFromExtractor(t *testing.T) {
 	if detail.Results[0].RefreshToken != acc.RefreshToken || detail.CPAJSON == "" || detail.Progress != 100 {
 		t.Fatalf("detail snapshot missing token/CPA fields: %+v", detail)
 	}
+
+	// 8. Smart parser: mixed --/---- delimiters and glued Chinese 2FA label must NOT pollute password.
+	mixedInput := "demo1@example.invalid----$p@ss#1!--这个是2faJBSWY3DPEHPK3PXP，登录以后输入\n" +
+		"demo2@example.invalid----pw#2--https://2fa.live/tok/GEZDGNBVGY3TQOJQ\n" +
+		"demo3@example.invalid:pw#3----2fa密钥JBSWY3DPEHPK3PXP\n"
+	parsed, _, issues := ParseGPTAccountSmart(mixedInput)
+	if len(issues) != 0 || len(parsed) != 3 {
+		t.Fatalf("ParseGPTAccountSmart mixed delimiters failed: len=%d issues=%v parsed=%+v", len(parsed), issues, parsed)
+	}
+	if parsed[0].Password != "$p@ss#1!" || parsed[0].TOTPSecret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("parsed[0] mismatch: %+v", parsed[0])
+	}
+	if parsed[1].Password != "pw#2" || parsed[1].TOTPSecret != "GEZDGNBVGY3TQOJQ" {
+		t.Fatalf("parsed[1] mismatch: %+v", parsed[1])
+	}
+	if parsed[2].Password != "pw#3" || parsed[2].TOTPSecret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("parsed[2] mismatch: %+v", parsed[2])
+	}
+
+	// 9. Trailing getcode URL with ?id=another@email (same line or wrapped) must produce ONLY 1 row.
+	urlWithQueryEmail := "acct+tag@example.invalid----Sym#Pw&9!Test2026----JBSWY3DPEHPK3PXP----http://1.2.3.4:28017/api/plus/v4/getcode?id=acct@example.invalid\n" +
+		"取码: http://1.2.3.4:28017/api/plus/v4/getcode?id=acct2@example.invalid\n" +
+		"api/plus/v4/getcode?id=acct3@example.invalid----noise\n"
+	parsedURL, _, urlIssues := ParseGPTAccountSmart(urlWithQueryEmail)
+	if len(urlIssues) != 0 || len(parsedURL) != 1 || parsedURL[0].Email != "acct+tag@example.invalid" || parsedURL[0].Password != "Sym#Pw&9!Test2026" || parsedURL[0].TOTPSecret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("urlWithQueryEmail mismatch: len=%d issues=%v parsed=%+v", len(parsedURL), urlIssues, parsedURL)
+	}
+
+	// 10. Three-way config conversion round-trip: Cockpit <-> Sub2API <-> CPA
+	cockpitRaw, _ := json.Marshal(BuildCockpitToolsExport([]CodexExtractedAccount{acc}, false))
+	convFromCockpit, fmt1, err := ParseCodexConvertInput(cockpitRaw)
+	if err != nil || fmt1 != "cockpit" || len(convFromCockpit) != 1 || convFromCockpit[0].RefreshToken != acc.RefreshToken {
+		t.Fatalf("convert from cockpit failed: fmt=%q len=%d err=%v", fmt1, len(convFromCockpit), err)
+	}
+	sub2Raw, _ := json.Marshal(BuildSub2APIExport(convFromCockpit))
+	convFromSub2, fmt2, err := ParseCodexConvertInput(sub2Raw)
+	if err != nil || fmt2 != "sub2api" || len(convFromSub2) != 1 || convFromSub2[0].AccountID != "acct-cpa-001" {
+		t.Fatalf("convert from sub2api failed: fmt=%q len=%d err=%v", fmt2, len(convFromSub2), err)
+	}
+	cpaRaw, _ := json.Marshal(BuildCPAExport(convFromSub2[0]))
+	convFromCPA, fmt3, err := ParseCodexConvertInput(cpaRaw)
+	if err != nil || fmt3 != "cpa" || len(convFromCPA) != 1 || convFromCPA[0].Email != acc.Email || convFromCPA[0].RefreshToken != acc.RefreshToken {
+		t.Fatalf("convert from cpa failed: fmt=%q len=%d err=%v", fmt3, len(convFromCPA), err)
+	}
+
+	// 11. Cockpit upload endpoint
+	var gotCockpitAuth, gotCockpitBody string
+	cockpitSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCockpitAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		gotCockpitBody = string(b)
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer cockpitSrv.Close()
+	if err := uploadTokensToCockpit(context.Background(), cockpitSrv.Client(), codexCockpitConfig{
+		BaseURL: cockpitSrv.URL,
+		APIKey:  "cockpit-key-99",
+	}, []CodexExtractedAccount{acc}); err != nil {
+		t.Fatalf("uploadTokensToCockpit failed: %v", err)
+	}
+	if gotCockpitAuth != "Bearer cockpit-key-99" || !strings.Contains(gotCockpitBody, `"type": "codex"`) || !strings.Contains(gotCockpitBody, "rt-cpa-secret-001") {
+		t.Fatalf("cockpit upload mismatch: auth=%q body=%s", gotCockpitAuth, gotCockpitBody)
+	}
 }

@@ -263,6 +263,21 @@ export interface CodexIntegrationsConfig {
     has_admin_password: boolean
     enabled: boolean
   }
+  cockpit: {
+    base_url: string
+    has_api_key: boolean
+    include_sensitive: boolean
+    enabled: boolean
+  }
+}
+
+export interface CodexConvertResult {
+  source_format: 'sub2api' | 'cockpit' | 'cpa' | 'auth_json' | string
+  target_format: 'sub2api' | 'cockpit' | 'cpa' | 'auth_json'
+  count: number
+  filename: string
+  json: string
+  files?: { email: string; filename: string; json: string }[]
 }
 
 export interface CodexUploadResult {
@@ -352,16 +367,19 @@ export const api = {
       '/admin/api/v1/codex-tools/parse', body('POST', { text })),
   exportCodexAccounts: (format: 'sub2api' | 'cockpit' | 'cpa' | 'auth_json', accountIds: number[] = []) =>
     request<{ format: string; count: number; skipped?: number; json: string }>('/admin/api/v1/codex-tools/export', body('POST', { format, account_ids: accountIds })),
+  convertCodexConfig: (rawJson: string, targetFormat: 'sub2api' | 'cockpit' | 'cpa' | 'auth_json', includeSensitive = false) =>
+    request<CodexConvertResult>('/admin/api/v1/codex-tools/convert', body('POST', { raw_json: rawJson, target_format: targetFormat, include_sensitive: includeSensitive })),
   getCodexIntegrations: () =>
     request<CodexIntegrationsConfig>('/admin/api/v1/codex-tools/integrations'),
   saveCodexIntegrations: (input: {
     mail?: { base_url: string; admin_key?: string; clear_admin_key?: boolean; auto_mail_domains: string[]; enabled: boolean }
     cpa?: { base_url: string; management_key?: string; clear_management_key?: boolean; enabled: boolean }
     sub2api?: { base_url: string; admin_email: string; admin_password?: string; clear_admin_password?: boolean; enabled: boolean }
+    cockpit?: { base_url: string; api_key?: string; clear_api_key?: boolean; include_sensitive: boolean; enabled: boolean }
   }) => request<CodexIntegrationsConfig>('/admin/api/v1/codex-tools/integrations', body('PUT', input)),
-  uploadCodexJob: (id: string, target: 'cpa' | 'sub2api', email = '') =>
+  uploadCodexJob: (id: string, target: 'cpa' | 'sub2api' | 'cockpit', email = '') =>
     request<CodexUploadResult>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/upload`, body('POST', { target, email })),
-  uploadStoredCodexAccounts: (target: 'cpa' | 'sub2api', accountIds: number[] = []) =>
+  uploadStoredCodexAccounts: (target: 'cpa' | 'sub2api' | 'cockpit', accountIds: number[] = []) =>
     request<CodexUploadResult>('/admin/api/v1/codex-tools/upload-stored', body('POST', { target, account_ids: accountIds })),
   gptVaultAccounts: () => request<{ data: GPTVaultAccount[]; remaining_seconds: number }>('/admin/api/v1/gpt-2fa/accounts'),
   saveGPTVaultAccounts: (input: { raw_text?: string; accounts?: { email: string; password?: string; totp_secret?: string; note?: string }[] }) =>

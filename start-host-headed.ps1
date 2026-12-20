@@ -1,0 +1,149 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+  在 Windows 宿主机以「有头桌面浏览器模式」启动 Sakura Gateway (gateway-go.exe)，
+  复用 Docker 中的 PostgreSQL (127.0.0.1:15433) 与可选代理节点，
+  遇到人机验证时直接在桌面弹出真实 Chrome/Edge 窗口供手动点击通过。
+#>
+param(
+  [switch]$Rebuild
+)
+
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$envFile = Join-Path $root '.env'
+if (-not (Test-Path $envFile)) {
+  throw "未找到 $envFile，请先从 .env.example 复制并填写配置。"
+}
+
+# 读取 .env
+$envMap = @{}
+foreach ($rawLine in (Get-Content -Path $envFile -Encoding UTF8)) {
+  $line = $rawLine.Trim()
+  if (-not $line -or $line.StartsWith('#')) { continue }
+  $eq = $line.IndexOf('=')
+  if ($eq -le 0) { continue }
+  $k = $line.Substring(0, $eq).Trim()
+  $v = $line.Substring($eq + 1).Trim()
+  if (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'"))) {
+    if ($v.Length -ge 2) { $v = $v.Substring(1, $v.Length - 2) }
+  }
+  $envMap[$k] = $v
+}
+
+function Get-EnvVal([string]$key, [string]$defaultVal = '') {
+  if ($envMap.ContainsKey($key) -and $envMap[$key] -ne '') { return $envMap[$key] }
+  return $defaultVal
+}
+
+$dataDir = Join-Path $root 'data'
+$journalDir = Join-Path $dataDir 'journal'
+$exePath = Join-Path $dataDir 'gateway-go.exe'
+$pidFile = Join-Path $dataDir 'host-gateway.pid'
+$logFile = Join-Path $dataDir 'host-gateway.log'
+$errFile = Join-Path $dataDir 'host-gateway.err.log'
+$consoleDist = Join-Path $root 'gateway-console\dist'
+
+New-Item -ItemType Directory -Force -Path $journalDir | Out-Null
+
+# 1. 停止已运行的宿主机旧实例（如有，避免覆盖 gateway-go.exe 时被占用）
+if (Test-Path $pidFile) {
+  $oldPid = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
+  if ($oldPid -match '^\d+$') {
+    $proc = Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue
+    if ($proc -and $proc.ProcessName -like 'gateway-go*') {
+      Write-Host "[Sakura] 停止旧的宿主机进程 PID=$oldPid ..."
+      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 400
+    }
+  }
+  Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+}
+
+# 2. 如需重建或缺少二进制，则编译 Windows 版 gateway-go.exe
+if ($Rebuild -or -not (Test-Path $exePath)) {
+  $goBin = 'go'
+  if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+    foreach ($cand in @('E:\Tools\go1.27.4\go\bin\go.exe', 'C:\Program Files\Go\bin\go.exe')) {
+      if (Test-Path $cand) { $goBin = $cand; break }
+    }
+  }
+  Write-Host "[Sakura] 正在编译 Windows 宿主机版 gateway-go.exe ..."
+  Push-Location (Join-Path $root 'gateway-go')
+  try {
+    $env:GOPROXY = 'off'
+    $env:GOTOOLCHAIN = 'local'
+    & $goBin build -mod=readonly -trimpath -o $exePath .
+    if ($LASTEXITCODE -ne 0) { throw "go build 失败 (exit $LASTEXITCODE)" }
+  } finally {
+    Pop-Location
+  }
+}
+
+if (-not (Test-Path (Join-Path $consoleDist 'index.html'))) {
+  throw "未找到前端构建产物 $consoleDist\index.html，请先在 gateway-console 目录运行 npm run build。"
+}
+
+# 3. 确保 PostgreSQL 容器在运行，并停止 Docker 版 gateway 容器以释放 18081 端口
+if (Get-Command docker -ErrorAction SilentlyContinue) {
+  $gwState = (docker inspect -f '{{.State.Running}}' sakura-gateway 2>$null)
+  if ($gwState -eq 'true') {
+    Write-Host "[Sakura] 停止 Docker 容器 sakura-gateway（保留 sakura-postgres 数据库）..."
+    docker stop sakura-gateway | Out-Null
+  }
+  $pgState = (docker inspect -f '{{.State.Running}}' sakura-postgres 2>$null)
+  if ($pgState -ne 'true') {
+    Write-Host "[Sakura] 启动 Docker PostgreSQL 容器 sakura-postgres ..."
+    Push-Location $root
+    try { docker compose up -d postgres --wait | Out-Null } finally { Pop-Location }
+  }
+}
+
+# 4. 配置宿主机有头模式环境变量（明确关闭强制无头）
+$port = Get-EnvVal 'GATEWAY_PORT' '18081'
+$pgPort = Get-EnvVal 'POSTGRES_HOST_PORT' '15433'
+$env:SAKURA_LISTEN = "127.0.0.1:$port"
+$env:SAKURA_PG_HOST = '127.0.0.1'
+$env:SAKURA_PG_PORT = $pgPort
+$env:SAKURA_PG_USER = Get-EnvVal 'POSTGRES_USER' 'sakura'
+$env:SAKURA_PG_PASSWORD = Get-EnvVal 'POSTGRES_PASSWORD'
+$env:SAKURA_PG_DATABASE = Get-EnvVal 'POSTGRES_DB' 'sakura_go'
+$env:SAKURA_PG_SSLMODE = 'disable'
+$env:SAKURA_DATA_KEY = Get-EnvVal 'SAKURA_DATA_KEY'
+$env:SAKURA_ADMIN_USERNAME = Get-EnvVal 'SAKURA_ADMIN_USERNAME' 'admin'
+$env:SAKURA_ADMIN_PASSWORD = Get-EnvVal 'SAKURA_ADMIN_PASSWORD'
+$env:SAKURA_CONSOLE_DIR = $consoleDist
+$env:SAKURA_BILLING_JOURNAL_DIR = $journalDir
+$env:SAKURA_ALLOW_PRIVATE_PROXY = Get-EnvVal 'SAKURA_ALLOW_PRIVATE_PROXY' '1'
+Remove-Item Env:\SAKURA_BROWSER_FORCE_HEADLESS -ErrorAction SilentlyContinue
+Remove-Item Env:\SAKURA_BROWSER_NO_SANDBOX -ErrorAction SilentlyContinue
+Remove-Item Env:\SAKURA_BROWSER_PATH -ErrorAction SilentlyContinue
+
+# 5. 后台启动宿主机 gateway-go.exe
+Write-Host "[Sakura] 启动宿主机有头模式网关 http://127.0.0.1:$port ..."
+$started = Start-Process -FilePath $exePath `
+  -WorkingDirectory $root `
+  -WindowStyle Hidden `
+  -RedirectStandardOutput $logFile `
+  -RedirectStandardError $errFile `
+  -PassThru
+
+Set-Content -Path $pidFile -Value $started.Id -Encoding ASCII
+
+# 6. 等待 /healthz 就绪
+$healthy = $false
+for ($i = 0; $i -lt 30; $i++) {
+  Start-Sleep -Milliseconds 400
+  try {
+    $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 2
+    if ($resp.StatusCode -eq 200) { $healthy = $true; break }
+  } catch {}
+}
+
+if (-not $healthy) {
+  Write-Host "=== stderr ==="
+  Get-Content $errFile -Tail 40 -ErrorAction SilentlyContinue
+  throw "宿主机 gateway-go.exe 启动超时或健康检查失败。"
+}
+
+Write-Host "[Sakura] 宿主机有头模式已就绪：http://127.0.0.1:$port (PID=$($started.Id))"

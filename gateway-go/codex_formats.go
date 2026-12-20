@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -554,6 +555,159 @@ func ParseCodexImportJSON(raw []byte) ([]subscriptionCredential, string, error) 
 	return result, format, nil
 }
 
+// ParseCodexConvertInput parses Sub2API, Cockpit Tools, CPA, or official Codex auth.json
+// into normalized CodexExtractedAccount items for lossless format conversion (Sub2API <-> Cockpit <-> CPA <-> auth.json).
+func ParseCodexConvertInput(raw []byte) ([]CodexExtractedAccount, string, error) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
+	if len(trimmed) == 0 {
+		return nil, "", errors.New("请输入或上传要转换的 JSON 配置")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return nil, "", fmt.Errorf("JSON 格式无效: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, "", errors.New("JSON 包含多余的尾随内容")
+	}
+
+	var entries []map[string]any
+	format := "cockpit"
+
+	switch v := root.(type) {
+	case []any:
+		hasDisabled := false
+		for i, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return nil, "", fmt.Errorf("第 %d 项不是合法对象", i+1)
+			}
+			if _, ok := m["disabled"]; ok {
+				hasDisabled = true
+			}
+			entries = append(entries, m)
+		}
+		if hasDisabled {
+			format = "cpa"
+		}
+	case map[string]any:
+		dataObj := v
+		if nested, ok := v["data"].(map[string]any); ok {
+			dataObj = nested
+		}
+		if accs, ok := dataObj["accounts"].([]any); ok {
+			format = "sub2api"
+			for i, item := range accs {
+				m, ok := item.(map[string]any)
+				if !ok {
+					return nil, format, fmt.Errorf("第 %d 个账号不是合法对象", i+1)
+				}
+				entries = append(entries, m)
+			}
+		} else {
+			if _, hasTokens := v["tokens"].(map[string]any); hasTokens {
+				if _, hasAPIKeyField := v["OPENAI_API_KEY"]; hasAPIKeyField {
+					format = "auth_json"
+				}
+			} else if _, hasDisabled := v["disabled"]; hasDisabled {
+				format = "cpa"
+			}
+			entries = append(entries, v)
+		}
+	default:
+		return nil, "", errors.New("不支持的 JSON 顶层结构")
+	}
+
+	if len(entries) == 0 || len(entries) > 500 {
+		return nil, "", errors.New("账号数量必须在 1 到 500 之间")
+	}
+
+	out := make([]CodexExtractedAccount, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for i, item := range entries {
+		var acc CodexExtractedAccount
+		if format == "sub2api" {
+			platform := strings.ToLower(mapString(item, "platform"))
+			accType := strings.ToLower(mapString(item, "type"))
+			if platform != "" && platform != "openai" {
+				continue
+			}
+			if accType != "" && accType != "oauth" {
+				continue
+			}
+			src, _ := item["credentials"].(map[string]any)
+			if src == nil {
+				return nil, format, fmt.Errorf("第 %d 个账号缺少 credentials", i+1)
+			}
+			extraMap, _ := item["extra"].(map[string]any)
+			acc = CodexExtractedAccount{
+				AccessToken:    mapString(src, "access_token"),
+				RefreshToken:   mapString(src, "refresh_token"),
+				IDToken:        mapString(src, "id_token"),
+				ClientID:       firstNonEmpty(mapString(src, "client_id"), codexOAuthClient),
+				AccountID:      firstNonEmpty(mapString(src, "chatgpt_account_id"), mapString(src, "account_id")),
+				UserID:         firstNonEmpty(mapString(src, "chatgpt_user_id"), mapString(src, "user_id")),
+				OrganizationID: mapString(src, "organization_id"),
+				PlanType:       mapString(src, "plan_type"),
+				AuthProvider:   mapString(extraMap, "auth_provider"),
+				Email:          firstNonEmpty(mapString(src, "email"), mapString(item, "name")),
+				AccountName:    firstNonEmpty(mapString(item, "name"), mapString(src, "email")),
+				ExpiresAt:      mapUnixTime(src["expires_at"]),
+			}
+			if acc.ExpiresAt <= 0 {
+				acc.ExpiresAt = mapUnixTime(item["expires_at"])
+			}
+		} else {
+			if itemType := strings.ToLower(mapString(item, "type")); itemType != "" && itemType != "codex" {
+				return nil, format, fmt.Errorf("第 %d 个账号 type 不受支持: %s（仅支持 codex）", i+1, itemType)
+			}
+			tokens, _ := item["tokens"].(map[string]any)
+			acc = CodexExtractedAccount{
+				AccessToken:     firstNonEmpty(mapString(item, "access_token"), mapString(tokens, "access_token")),
+				RefreshToken:    firstNonEmpty(mapString(item, "refresh_token"), mapString(tokens, "refresh_token")),
+				IDToken:         firstNonEmpty(mapString(item, "id_token"), mapString(tokens, "id_token")),
+				ClientID:        firstNonEmpty(mapString(item, "client_id"), mapString(tokens, "client_id"), codexOAuthClient),
+				AccountID:       firstNonEmpty(mapString(item, "account_id"), mapString(item, "chatgpt_account_id"), mapString(tokens, "account_id"), mapString(tokens, "chatgpt_account_id")),
+				UserID:          firstNonEmpty(mapString(item, "chatgpt_user_id"), mapString(item, "user_id"), mapString(tokens, "chatgpt_user_id")),
+				OrganizationID:  firstNonEmpty(mapString(item, "organization_id"), mapString(tokens, "organization_id")),
+				PlanType:        firstNonEmpty(mapString(item, "plan_type"), mapString(tokens, "plan_type")),
+				Email:           firstNonEmpty(mapString(item, "email"), mapString(tokens, "email")),
+				AccountName:     firstNonEmpty(mapString(item, "account_name"), mapString(item, "name"), mapString(item, "email")),
+				ExpiresAt:       mapUnixTime(item["expired"]),
+				LastRefresh:     mapString(item, "last_refresh"),
+				AccountPassword: mapString(item, "account_password"),
+				TwoFactorSecret: mapString(item, "two_factor_secret"),
+				AccountNote:     mapString(item, "account_note"),
+			}
+			if acc.ExpiresAt <= 0 {
+				acc.ExpiresAt = mapUnixTime(item["expires_at"])
+			}
+			if acc.ExpiresAt <= 0 && tokens != nil {
+				acc.ExpiresAt = mapUnixTime(tokens["expires_at"])
+			}
+		}
+
+		acc.normalize()
+		if acc.AccessToken == "" && acc.RefreshToken == "" {
+			return nil, format, fmt.Errorf("第 %d 个账号缺少 access_token 和 refresh_token", i+1)
+		}
+		dedupKey := firstNonEmpty(acc.AccountID, strings.ToLower(acc.Email), acc.RefreshToken, acc.AccessToken)
+		if dedupKey != "" && seen[dedupKey] {
+			continue
+		}
+		if dedupKey != "" {
+			seen[dedupKey] = true
+		}
+		out = append(out, acc)
+	}
+	if len(out) == 0 {
+		return nil, format, errors.New("未找到可转换的 OpenAI / Codex 账号配置")
+	}
+	return out, format, nil
+}
+
 func mapInt(v any) int {
 	switch t := v.(type) {
 	case int:
@@ -960,8 +1114,15 @@ func ParseGPTAccountSmart(text string) ([]GPTAccountInput, int, []string) {
 			continue
 		}
 		low := strings.ToLower(trimmed)
-		// Pure standalone URL line or chatter without '@' is irrelevant noise -> skip cleanly.
-		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || !strings.Contains(trimmed, "@") {
+		// Pure standalone URL line, wrapped query/path fragment (e.g. getcode?id=user@domain),
+		// or chatter without '@' is irrelevant noise -> skip cleanly.
+		atPos := strings.IndexByte(trimmed, '@')
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || atPos <= 0 {
+			skipped++
+			continue
+		}
+		beforeAt := trimmed[:atPos]
+		if strings.Contains(beforeAt, "://") || strings.Contains(beforeAt, "/") || strings.Contains(beforeAt, "?") {
 			skipped++
 			continue
 		}
@@ -1196,6 +1357,70 @@ func splitColonFields(rest string) []string {
 	return fields
 }
 
+var labeled2FAPrefixRE = regexp.MustCompile(`(?i)^(?:(?:这个是|这是|我的|账号|登录|谷歌|动态)?(?:2fa|totp|mfa|两步验证|双重验证|验证器|秘钥|密钥)(?:密钥|秘钥|码|地址|链接)?[:：=\s]*)(.+)$`)
+
+func extractLabeled2FASecret(raw string) (string, bool) {
+	cand := strings.TrimSpace(raw)
+	if cand == "" {
+		return "", false
+	}
+	if idx := strings.IndexAny(cand, "，。；！\t\r\n"); idx > 0 {
+		cand = strings.TrimSpace(cand[:idx])
+	}
+	m := labeled2FAPrefixRE.FindStringSubmatch(cand)
+	if len(m) != 2 {
+		return "", false
+	}
+	tail := trimSmartSubtoken(strings.TrimSpace(m[1]))
+	if tail == "" {
+		return "", false
+	}
+	norm, err := NormalizeTOTPSecret(tail)
+	if err != nil || norm == "" {
+		return "", false
+	}
+	return norm, true
+}
+
+func splitTrailing2FAFromPassword(password string) (string, string, bool) {
+	seps := []string{"----", "---", "--", "——", "\t", "|", " "}
+	for _, sep := range seps {
+		searchFrom := 0
+		for {
+			rel := strings.Index(password[searchFrom:], sep)
+			if rel < 0 {
+				break
+			}
+			idx := searchFrom + rel
+			searchFrom = idx + len(sep)
+			left := password[:idx]
+			right := strings.TrimSpace(password[idx+len(sep):])
+			if left == "" || right == "" {
+				continue
+			}
+			firstClause := right
+			if cIdx := strings.IndexAny(firstClause, "，。；！\t\r\n"); cIdx > 0 {
+				firstClause = strings.TrimSpace(firstClause[:cIdx])
+			}
+			if norm, ok := extractLabeled2FASecret(firstClause); ok {
+				return left, norm, true
+			}
+			trimmedRight := trimSmartSubtoken(firstClause)
+			if isExplicit2FAToken(trimmedRight) {
+				if norm, err := NormalizeTOTPSecret(trimmedRight); err == nil && norm != "" {
+					return left, norm, true
+				}
+			}
+			if sep != " " {
+				if norm, err := NormalizeTOTPSecret(trimmedRight); err == nil && norm != "" {
+					return left, norm, true
+				}
+			}
+		}
+	}
+	return password, "", false
+}
+
 func splitAccountLineSmart(line string) ([]string, error) {
 	// Prefer explicit multi-column delimiters first when present right after an email.
 	trimmedLeft := strings.TrimLeft(line, " \t")
@@ -1235,6 +1460,9 @@ func splitAccountLineSmart(line string) ([]string, error) {
 		if len(cols) == 1 {
 			if cols[0] == "" {
 				return nil, errors.New("缺少密码")
+			}
+			if cleanPW, sec, ok := splitTrailing2FAFromPassword(cols[0]); ok {
+				return []string{email, cleanPW, sec}, nil
 			}
 			return []string{email, cols[0]}, nil
 		}
@@ -1300,6 +1528,9 @@ func splitAccountLineSmart(line string) ([]string, error) {
 		return nil, errors.New("缺少密码")
 	}
 	if len(cols) == 1 {
+		if cleanPW, sec, ok := splitTrailing2FAFromPassword(password); ok {
+			return []string{email, cleanPW, sec}, nil
+		}
 		return []string{email, password}, nil
 	}
 
@@ -1321,6 +1552,10 @@ func splitAccountLineSmart(line string) ([]string, error) {
 			allMatches = appendUniqueSecret(allMatches, norm)
 			continue
 		}
+		if norm, ok := extractLabeled2FASecret(cand); ok {
+			allMatches = appendUniqueSecret(allMatches, norm)
+			continue
+		}
 		for _, rawTok := range strings.Fields(cand) {
 			tok := trimSmartSubtoken(rawTok)
 			if tok == "" {
@@ -1336,6 +1571,10 @@ func splitAccountLineSmart(line string) ([]string, error) {
 			}
 			if norm, err := NormalizeTOTPSecret(tok); err == nil && norm != "" {
 				allMatches = appendUniqueSecret(allMatches, norm)
+				continue
+			}
+			if norm, ok := extractLabeled2FASecret(tok); ok {
+				allMatches = appendUniqueSecret(allMatches, norm)
 			}
 		}
 	}
@@ -1345,6 +1584,9 @@ func splitAccountLineSmart(line string) ([]string, error) {
 	}
 	if len(allMatches) == 1 {
 		return []string{email, password, allMatches[0]}, nil
+	}
+	if cleanPW, sec, ok := splitTrailing2FAFromPassword(password); ok {
+		return []string{email, cleanPW, sec}, nil
 	}
 	// No valid or explicit 2FA found in extra columns -> treat extra columns as irrelevant notes.
 	return []string{email, password}, nil
