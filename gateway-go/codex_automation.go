@@ -2041,23 +2041,29 @@ func (m *codexAutomationManager) driveLoginLoop(
 }
 
 type mfaPageState struct {
-	URL                string `json:"url"`
-	ReadyState         string `json:"readyState"`
-	StaleMarker        string `json:"staleMarker"`
-	IsSecurityPage     bool   `json:"isSecurityPage"`
-	HasHumanChallenge  bool   `json:"hasHumanChallenge"`
-	HasDisableButton   bool   `json:"hasDisableButton"`
-	HasEnableButton    bool   `json:"hasEnableButton"`
-	HasRevealSecretBtn bool   `json:"hasRevealSecretBtn"`
-	SecretCandidate    string `json:"secretCandidate"`
-	HasCodeInput       bool   `json:"hasCodeInput"`
-	HasConfirmDisable  bool   `json:"hasConfirmDisable"`
-	HasDoneButton      bool   `json:"hasDoneButton"`
-	RecoveryCode       string `json:"recoveryCode"`
-	ErrorText          string `json:"errorText"`
+	URL                 string `json:"url"`
+	ReadyState          string `json:"readyState"`
+	StaleMarker         string `json:"staleMarker"`
+	IsSecurityPage      bool   `json:"isSecurityPage"`
+	HasHumanChallenge   bool   `json:"hasHumanChallenge"`
+	HasMFASwitch        bool   `json:"hasMFASwitch"`
+	MFASwitchOn         bool   `json:"mfaSwitchOn"`
+	HasSecurityTab      bool   `json:"hasSecurityTab"`
+	HasSettingsMenuItem bool   `json:"hasSettingsMenuItem"`
+	HasProfileButton    bool   `json:"hasProfileButton"`
+	HasEnrollModal      bool   `json:"hasEnrollModal"`
+	HasDisableButton    bool   `json:"hasDisableButton"`
+	HasEnableButton     bool   `json:"hasEnableButton"`
+	HasRevealSecretBtn  bool   `json:"hasRevealSecretBtn"`
+	SecretCandidate     string `json:"secretCandidate"`
+	HasCodeInput        bool   `json:"hasCodeInput"`
+	HasConfirmDisable   bool   `json:"hasConfirmDisable"`
+	HasDoneButton       bool   `json:"hasDoneButton"`
+	RecoveryCode        string `json:"recoveryCode"`
+	ErrorText           string `json:"errorText"`
 }
 
-const jsInspectMFAPage = `(() => {
+const jsMFAContextHelper = `
   const isVisible = el => {
     if (!el) return false;
     const st = window.getComputedStyle(el);
@@ -2065,54 +2071,40 @@ const jsInspectMFAPage = `(() => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
-  const bodyText = (document.body ? document.body.innerText : '') || '';
-  const lower = bodyText.toLowerCase();
-  const url = String(window.location.href || '');
-
-  const visibleChallengeEl = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')).find(isVisible);
-  const hasHumanChallenge = Boolean(
-    visibleChallengeEl ||
-    lower.includes('verify you are human') ||
-    bodyText.includes('请确认您是真人')
-  );
-
-  const buttons = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(isVisible);
   const txtOf = el => ((el.innerText || el.getAttribute('aria-label') || '')).trim();
-  const mfaKeywordRe = /multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证|身份验证器/i;
-  const securityHeadingRe = /^(security|安全|安全设置)$|multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证/i;
-  const mfaTestIdRe = /mfa|2fa|totp|two-?factor|multi-?factor/i;
-
-  const hasVisibleSecurityPanel = Array.from(document.querySelectorAll('[data-testid*="security" i], [data-testid*="mfa" i], [data-testid*="2fa" i]')).some(isVisible);
-  const hasVisibleSecurityHeading = Array.from(document.querySelectorAll('h1, h2, h3, h4, [role="heading"]')).filter(isVisible).some(h => securityHeadingRe.test((h.innerText || '').trim()));
-  const isSecurityPage = hasVisibleSecurityPanel || hasVisibleSecurityHeading;
-
-  // Two-phase MFA control ownership check (P0-01):
-  // Phase 1 runs UNCONDITIONAL vetoes first (explicit non-TOTP/SMS labels or testids, owning <dl>/<tr>/row disabled state),
-  // so neither button data-testid, button text, nor positive aria-labelledby can ever bypass an explicit conflict or "Not configured" state.
-  // Phase 2 requires explicit positive MFA ownership only after all vetoes pass.
+  const mfaKeywordRe = /multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证|身份验证器|验证器应用/i;
+  const mfaTestIdRe = /mfa|2fa|totp|two-?factor|multi-?factor|authenticator/i;
   const mfaDisabledTextRe = /\b(not configured|not enabled|disabled|turned off)\b|未配置|未开启|未启用|已关闭/i;
   const nonTotpMethodRe = /\b(sms|text\s*message|phone\s*number|passkey|webauthn)\b|短信|手机号|通行密钥/i;
   const multiItemContainerTags = new Set(['DL', 'UL', 'OL', 'TABLE', 'TBODY', 'THEAD', 'TFOOT', 'MAIN', 'BODY', 'HTML']);
   const multiItemRoles = new Set(['list', 'grid', 'table', 'menu', 'menubar', 'tablist', 'radiogroup']);
+
+  const isSwitchOn = el => {
+    if (!el) return false;
+    const ac = String(el.getAttribute('aria-checked') || '').toLowerCase();
+    if (ac === 'true') return true;
+    if (ac === 'false') return false;
+    const ds = String(el.getAttribute('data-state') || '').toLowerCase();
+    if (ds === 'checked') return true;
+    if (ds === 'unchecked') return false;
+    return Boolean(el.checked);
+  };
 
   const isInMFAContext = (btn, requireEnabledState) => {
     const tid = String(btn.getAttribute('data-testid') || '');
     const ownText = txtOf(btn);
     const ariaLabel = String(btn.getAttribute('aria-label') || '').trim();
 
-    // Phase 1 runs ALL applicable vetoes WITHOUT ever returning true early.
-    // Positive ownership signals are recorded and evaluated only in Phase 2 after every veto passes.
     let namePositive = false;
     let ddPositive = false;
     let trPositive = false;
 
-    // Phase 1A: Veto non-TOTP methods (e.g. SMS / phone / passkey) in testid, aria-label, or button text.
+    // Phase 1A: Veto non-TOTP methods (e.g. SMS / Text message / phone / passkey).
     if (nonTotpMethodRe.test(tid) || nonTotpMethodRe.test(ownText) || nonTotpMethodRe.test(ariaLabel)) {
       return false;
     }
 
-    // Phase 1B: Separate authoritative primary names (aria-labelledby, <label for>) from supplementary
-    // descriptions (aria-describedby). A non-MFA primary name ALWAYS vetoes even if aria-describedby mentions MFA.
+    // Phase 1B: Authoritative primary names (aria-labelledby, <label for>) and descriptions.
     const readIdRefs = attr => {
       const out = [];
       const ids = String(btn.getAttribute(attr) || '').trim().split(/\s+/).filter(Boolean);
@@ -2160,7 +2152,7 @@ const jsInspectMFAPage = `(() => {
       }
     }
 
-    // Phase 1C: Description-list (<dl>) group veto — check owning <dt> and ALL sibling <dd>s; never return true early.
+    // Phase 1C: Description-list (<dl>) group veto.
     const closestDD = btn.closest('dd');
     if (closestDD) {
       let prev = closestDD.previousElementSibling;
@@ -2189,7 +2181,7 @@ const jsInspectMFAPage = `(() => {
       ddPositive = true;
     }
 
-    // Phase 1D: Table-row (<tr>) ownership veto — always runs even when btn is nested inside a <dl>/<dd>; never return true early.
+    // Phase 1D: Table-row (<tr>) ownership veto.
     const closestTR = btn.closest('tr');
     if (closestTR) {
       const trText = (closestTR.innerText || '').trim();
@@ -2202,9 +2194,9 @@ const jsInspectMFAPage = `(() => {
       trPositive = true;
     }
 
-    // Phase 1E: Immediate label-bearing container veto (prevents disabled-state conflict even when testid/label is present).
+    // Phase 1E: Immediate label-bearing container veto (allows up to 4 hops for switch wrappers).
     let immediateRow = btn.parentElement;
-    for (let hop = 0; immediateRow && immediateRow !== document.body && immediateRow !== document.documentElement && hop < 3; hop++) {
+    for (let hop = 0; immediateRow && immediateRow !== document.body && immediateRow !== document.documentElement && hop < 4; hop++) {
       const tag = String(immediateRow.tagName || '').toUpperCase();
       const role = String(immediateRow.getAttribute('role') || '').toLowerCase();
       if (multiItemContainerTags.has(tag) || multiItemRoles.has(role)) {
@@ -2222,7 +2214,7 @@ const jsInspectMFAPage = `(() => {
       break;
     }
 
-    // Phase 2: Positive MFA ownership proof (reached ONLY after ALL Phase 1A-1E veto checks passed).
+    // Phase 2: Positive MFA ownership proof.
     if (tid === 'mfa-disable-button' || tid === 'mfa-enable-button' || mfaTestIdRe.test(tid)) {
       return true;
     }
@@ -2253,8 +2245,49 @@ const jsInspectMFAPage = `(() => {
     }
     return rText.length <= 240 && mfaKeywordRe.test(rText);
   };
+`
 
-  const hasDisableButton = buttons.some(b => {
+const jsInspectMFAPage = `(() => {
+` + jsMFAContextHelper + `
+  const bodyText = (document.body ? document.body.innerText : '') || '';
+  const lower = bodyText.toLowerCase();
+  const url = String(window.location.href || '');
+
+  const visibleChallengeEl = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')).find(isVisible);
+  const hasHumanChallenge = Boolean(
+    visibleChallengeEl ||
+    lower.includes('verify you are human') ||
+    bodyText.includes('请确认您是真人')
+  );
+
+  const buttons = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(isVisible);
+  const switches = Array.from(document.querySelectorAll('[role="switch"], input[type="checkbox"]')).filter(isVisible);
+  const mfaSwitch = switches.find(sw => isInMFAContext(sw, false)) || null;
+  const hasMFASwitch = Boolean(mfaSwitch);
+  const mfaSwitchOn = hasMFASwitch ? isSwitchOn(mfaSwitch) : false;
+
+  const securityHeadingRe = /^(security|安全|安全设置|账号安全与登录|账户安全与登录|安全与登录|security\s*&\s*login)$|multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证|账号安全|账户安全/i;
+  const hasVisibleSecurityPanel = Array.from(document.querySelectorAll('[data-testid*="security" i], [data-testid*="mfa" i], [data-testid*="2fa" i]')).some(isVisible);
+  const hasVisibleSecurityHeading = Array.from(document.querySelectorAll('h1, h2, h3, h4, [role="heading"]')).filter(isVisible).some(h => securityHeadingRe.test((h.innerText || '').trim()));
+  const isSecurityPage = hasVisibleSecurityPanel || hasVisibleSecurityHeading || hasMFASwitch;
+
+  // Locate topmost visible dialog (e.g. "移除验证器应用" or "关联验证器应用" stacked over Settings modal).
+  const visibleDialogs = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter(isVisible);
+  let activeDialog = null;
+  for (let i = visibleDialogs.length - 1; i >= 0; i--) {
+    const d = visibleDialogs[i];
+    const hasNested = visibleDialogs.some(other => other !== d && d.contains(other));
+    if (!hasNested) {
+      activeDialog = d;
+      break;
+    }
+  }
+  const activeDialogText = activeDialog ? ((activeDialog.innerText || '').trim()) : '';
+  const activeDialogLower = activeDialogText.toLowerCase();
+  const activeDialogButtons = activeDialog ? Array.from(activeDialog.querySelectorAll('button, [role="button"], a')).filter(isVisible) : [];
+
+  const hasTextDisableButton = buttons.some(b => {
+    if (b.getAttribute('role') === 'switch') return false;
     if (!isInMFAContext(b, true)) return false;
     const raw = txtOf(b);
     const t = raw.toLowerCase();
@@ -2266,7 +2299,8 @@ const jsInspectMFAPage = `(() => {
       raw === '关闭' || raw === '停用' || raw === '删除' || raw === '移除' || raw === '解绑';
   });
 
-  const hasEnableButton = buttons.some(b => {
+  const hasTextEnableButton = buttons.some(b => {
+    if (b.getAttribute('role') === 'switch') return false;
     if (!isInMFAContext(b, false)) return false;
     const raw = txtOf(b);
     const t = raw.toLowerCase();
@@ -2278,16 +2312,14 @@ const jsInspectMFAPage = `(() => {
       raw === '开启' || raw === '启用' || raw === '添加' || raw === '设置';
   });
 
-  const hasRevealSecretBtn = buttons.some(b => {
-    const raw = txtOf(b);
-    const t = raw.toLowerCase();
-    return b.getAttribute('data-testid') === 'mfa-reveal-secret' ||
-      t.includes('trouble scanning') || t.includes("can't scan") || t.includes('enter code manually') ||
-      t.includes('enter key manually') || t.includes('enter setup key') || t.includes('setup key') ||
-      t.includes('manual') || t.includes('show key') || t.includes('copy key') ||
-      raw.includes('无法扫描') || raw.includes('无法扫码') || raw.includes('手动输入') || raw.includes('手动设置') ||
-      raw.includes('显示密钥') || raw.includes('获取密钥') || raw.includes('查看密钥') || raw.includes('复制密钥') || raw.includes('使用密钥');
-  });
+  const hasDisableButton = (hasMFASwitch && mfaSwitchOn) || hasTextDisableButton;
+  const hasEnableButton = (hasMFASwitch && !mfaSwitchOn) || hasTextEnableButton;
+
+  const isRemoveModal = Boolean(
+    activeDialog &&
+    /移除验证器|删除验证器|停用验证器|关闭两步验证|remove authenticator|delete authenticator|disable two-?factor|disable multi-?factor|turn off/i.test(activeDialogText) &&
+    !/关联验证器|link authenticator|set up authenticator|输入\s*6\s*位验证码|6-?digit/i.test(activeDialogText)
+  );
 
   const hasConfirmDisable = buttons.some(b => {
     const raw = txtOf(b);
@@ -2296,7 +2328,12 @@ const jsInspectMFAPage = `(() => {
       t.includes('confirm disable') || t.includes('yes, turn off') || t.includes('remove authenticator') ||
       t.includes('confirm delete') || t.includes('yes, delete') || t.includes('yes, remove') ||
       raw.includes('确认关闭') || raw.includes('确认停用') || raw.includes('确认删除') || raw.includes('确认移除');
-  });
+  }) || (isRemoveModal && activeDialogButtons.some(b => {
+    const raw = txtOf(b);
+    const t = raw.toLowerCase();
+    return raw === '移除' || raw === '删除' || raw === '确认' || raw === '停用' ||
+      t === 'remove' || t === 'delete' || t === 'confirm' || t === 'turn off' || t === 'disable';
+  }));
 
   const hasDoneButton = buttons.some(b => {
     const t = txtOf(b).toLowerCase();
@@ -2309,21 +2346,54 @@ const jsInspectMFAPage = `(() => {
   if (otpLink) {
     secretCandidate = otpLink.getAttribute('href') || otpLink.getAttribute('data-otpauth') || '';
   }
+  const extractBase32FromText = raw => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed.length > 96) return '';
+    if (trimmed.toLowerCase().startsWith('otpauth://')) return trimmed;
+    if (!/^[A-Z2-7\s-]+$/.test(trimmed)) return '';
+    const compact = trimmed.replace(/[\s-]/g, '');
+    if (!/^[A-Z2-7]{16,64}$/.test(compact)) return '';
+    if (/[2-7]/.test(compact) || compact.length >= 24) return compact;
+    return '';
+  };
   if (!secretCandidate) {
     const secretNodes = Array.from(document.querySelectorAll('[data-testid*="secret" i], [data-totp-secret], code, pre, kbd, [class*="secret" i], [class*="mono" i]')).filter(isVisible);
     for (const node of secretNodes) {
-      const val = (node.getAttribute('data-totp-secret') || node.innerText || '').trim();
-      const compact = val.replace(/[\s-]/g, '').toUpperCase();
-      if (/^[A-Z2-7]{16,64}$/.test(compact)) {
-        secretCandidate = compact;
-        break;
-      }
-      if (val.toLowerCase().startsWith('otpauth://')) {
-        secretCandidate = val;
+      const val = (node.getAttribute('data-totp-secret') || node.value || node.innerText || '').trim();
+      const hit = extractBase32FromText(val);
+      if (hit) {
+        secretCandidate = hit;
         break;
       }
     }
   }
+  if (!secretCandidate && activeDialog) {
+    const dialogNodes = Array.from(activeDialog.querySelectorAll('div, span, p, strong, b, code, pre, input[readonly]')).filter(isVisible);
+    for (const node of dialogNodes) {
+      if (node.children && node.children.length > 1) continue;
+      const val = (node.getAttribute('data-totp-secret') || node.value || node.innerText || '').trim();
+      const hit = extractBase32FromText(val);
+      if (hit) {
+        secretCandidate = hit;
+        break;
+      }
+    }
+  }
+
+  // Only click "reveal manual key" when the Base32 secret is NOT yet displayed (never click "复制密钥" or "改用显示二维码").
+  const hasRevealSecretBtn = !secretCandidate && buttons.some(b => {
+    const raw = txtOf(b);
+    const t = raw.toLowerCase();
+    if (raw.includes('二维码') || raw.includes('复制密钥') || t.includes('qr code') || t.includes('copy key')) {
+      return false;
+    }
+    return b.getAttribute('data-testid') === 'mfa-reveal-secret' ||
+      t.includes('trouble scanning') || t.includes("can't scan") || t.includes('enter code manually') ||
+      t.includes('enter key manually') || t.includes('enter setup key') || t.includes('use setup key') ||
+      t.includes('show key') || t.includes('manual') ||
+      raw.includes('无法扫描') || raw.includes('无法扫码') || raw.includes('手动输入') || raw.includes('手动设置') ||
+      raw.includes('改用密钥') || raw.includes('显示密钥') || raw.includes('获取密钥') || raw.includes('查看密钥') || raw.includes('使用密钥');
+  });
 
   let recoveryCode = '';
   const recNode = Array.from(document.querySelectorAll('[data-testid*="recovery" i], [data-recovery-code], [class*="recovery" i] code, [class*="recovery" i] pre')).find(isVisible);
@@ -2331,7 +2401,35 @@ const jsInspectMFAPage = `(() => {
     recoveryCode = (recNode.getAttribute('data-recovery-code') || recNode.innerText || '').trim();
   }
 
-  const codeEl = Array.from(document.querySelectorAll('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[data-testid*="mfa-code" i]')).find(isVisible);
+  const codeSelector = 'input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[data-testid*="mfa-code" i], input[placeholder*="验证码"], input[placeholder*="6 位"], input[placeholder*="6-digit" i], input[placeholder*="code" i], input[aria-label*="验证码"], input[aria-label*="code" i]';
+  let codeEl = (activeDialog ? Array.from(activeDialog.querySelectorAll(codeSelector)).find(isVisible) : null) ||
+    Array.from(document.querySelectorAll(codeSelector)).find(isVisible) || null;
+  if (!codeEl && activeDialog && /关联验证器|验证器应用|authenticator|6\s*位|6-?digit|验证码|verification code/i.test(activeDialogText)) {
+    codeEl = Array.from(activeDialog.querySelectorAll('input[type="text"], input[type="tel"], input[type="number"], input:not([type])')).find(el => isVisible(el) && !el.readOnly && !el.disabled) || null;
+  }
+
+  const hasEnrollModal = Boolean(
+    activeDialog &&
+    (/关联验证器|设置验证器|link authenticator|set up authenticator|输入\s*6\s*位验证码|6-?digit/i.test(activeDialogText) ||
+      (Boolean(secretCandidate) && Boolean(codeEl)))
+  );
+
+  // Settings navigation helpers when ChatGPT lands on main screen or another Settings tab.
+  const tabCandidates = Array.from(document.querySelectorAll('button, [role="tab"], [role="menuitem"], a')).filter(isVisible);
+  const hasSecurityTab = tabCandidates.some(el => {
+    const raw = txtOf(el);
+    const t = raw.toLowerCase();
+    return raw === '账号安全与登录' || raw === '账户安全与登录' || raw === '安全与登录' || raw === '安全' || raw === '安全设置' ||
+      t === 'security' || t === 'security & login';
+  });
+  const hasSettingsMenuItem = tabCandidates.some(el => {
+    const raw = txtOf(el);
+    const t = raw.toLowerCase();
+    return raw === '设置' || t === 'settings';
+  });
+  const hasProfileButton = Boolean(
+    Array.from(document.querySelectorAll('[data-testid="profile-button"], [data-testid="accounts-profile-button"], button[aria-label*="profile" i], button[aria-label*="account" i], button[aria-label*="个人资料"], button[aria-label*="账号"], button[aria-label*="账户"]')).find(isVisible)
+  );
 
   let errorText = '';
   const errNodes = Array.from(document.querySelectorAll('[role="alert"], [data-error="true"], .error-message, [class*="error" i]')).filter(isVisible);
@@ -2349,6 +2447,12 @@ const jsInspectMFAPage = `(() => {
     staleMarker: typeof window.__sakura_recheck_stale === 'string' ? window.__sakura_recheck_stale : '',
     isSecurityPage,
     hasHumanChallenge,
+    hasMFASwitch,
+    mfaSwitchOn,
+    hasSecurityTab,
+    hasSettingsMenuItem,
+    hasProfileButton,
+    hasEnrollModal,
     hasDisableButton,
     hasEnableButton,
     hasRevealSecretBtn,
@@ -2360,6 +2464,109 @@ const jsInspectMFAPage = `(() => {
     errorText
   };
 })()`
+
+func cdpToggleMFASwitch(ctx context.Context, sess *cdpSession, expectCurrentlyOn bool) (bool, error) {
+	wantOn := "false"
+	if expectCurrentlyOn {
+		wantOn = "true"
+	}
+	js := `(() => {` + jsMFAContextHelper + `
+		const expectOn = ` + wantOn + `;
+		const switches = Array.from(document.querySelectorAll('[role="switch"], input[type="checkbox"]')).filter(isVisible);
+		const target = switches.find(sw => isInMFAContext(sw, false) && isSwitchOn(sw) === expectOn);
+		if (!target) return false;
+		target.scrollIntoView({ block: 'center', inline: 'center' });
+		if (typeof target.focus === 'function') target.focus();
+		target.click();
+		return true;
+	})()`
+	var clicked bool
+	err := sess.EvalJSON(ctx, js, &clicked)
+	return clicked, err
+}
+
+func cdpClickDialogButton(ctx context.Context, sess *cdpSession, textMatches []string, cssSelectors []string) (bool, error) {
+	textsJSON, _ := json.Marshal(textMatches)
+	cssJSON, _ := json.Marshal(cssSelectors)
+	js := fmt.Sprintf(`(() => {
+		const isVisible = el => {
+			if (!el || el.disabled) return false;
+			const st = window.getComputedStyle(el);
+			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		const visibleDialogs = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter(isVisible);
+		let root = null;
+		for (let i = visibleDialogs.length - 1; i >= 0; i--) {
+			const d = visibleDialogs[i];
+			const hasNested = visibleDialogs.some(other => other !== d && d.contains(other));
+			if (!hasNested) {
+				root = d;
+				break;
+			}
+		}
+		if (!root) return false;
+		const texts = %s.map(s => s.toLowerCase());
+		const selectors = %s;
+		const candidates = Array.from(root.querySelectorAll('button, input[type="submit"], [role="button"], a')).filter(isVisible);
+		const textOf = el => ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim().toLowerCase();
+		let chosen = null;
+		for (const want of texts) {
+			for (const el of candidates) {
+				if (textOf(el) === want) { chosen = el; break; }
+			}
+			if (chosen) break;
+		}
+		if (!chosen) {
+			for (const sel of selectors) {
+				const matched = Array.from(root.querySelectorAll(sel)).filter(isVisible);
+				if (matched.length > 0) { chosen = matched[0]; break; }
+			}
+		}
+		if (!chosen) {
+			for (const want of texts) {
+				for (const el of candidates) {
+					if (textOf(el).includes(want)) { chosen = el; break; }
+				}
+				if (chosen) break;
+			}
+		}
+		if (!chosen) return false;
+		chosen.scrollIntoView({ block: 'center', inline: 'center' });
+		if (typeof chosen.focus === 'function') chosen.focus();
+		chosen.click();
+		return true;
+	})()`, string(textsJSON), string(cssJSON))
+	var clicked bool
+	err := sess.EvalJSON(ctx, js, &clicked)
+	if err == nil && clicked {
+		return true, nil
+	}
+	return cdpClickButton(ctx, sess, textMatches, cssSelectors)
+}
+
+func cdpFillMFACodeInput(ctx context.Context, sess *cdpSession, code string) (bool, error) {
+	selectors := []string{
+		`input[name="code"]`,
+		`input[autocomplete="one-time-code"]`,
+		`input[inputmode="numeric"]`,
+		`input[id*="code" i]`,
+		`input[id*="otp" i]`,
+		`input[data-testid*="mfa-code" i]`,
+		`input[placeholder*="验证码"]`,
+		`input[placeholder*="6 位"]`,
+		`input[placeholder*="6-digit" i]`,
+		`input[placeholder*="code" i]`,
+		`input[aria-label*="验证码"]`,
+		`input[aria-label*="code" i]`,
+		`[role="dialog"] input[type="text"]`,
+		`[role="dialog"] input[type="tel"]`,
+		`[role="dialog"] input[type="number"]`,
+		`[role="dialog"] input:not([type])`,
+	}
+	return cdpFillInput(ctx, sess, selectors, code)
+}
 
 func matchesSecurityEndpoint(curURL, expectedURL string) bool {
 	cu, err1 := url.Parse(strings.TrimSpace(curURL))
@@ -2377,7 +2584,7 @@ func matchesSecurityEndpoint(curURL, expectedURL string) bool {
 	if cPath != ePath {
 		return false
 	}
-	return cu.Fragment == eu.Fragment
+	return strings.EqualFold(cu.Fragment, eu.Fragment)
 }
 
 var base32TokenRE = regexp.MustCompile(`^[A-Z2-7]{16,64}$`)
@@ -2512,6 +2719,8 @@ func (m *codexAutomationManager) driveMFARotation(
 	verifyingFinalState := false
 	recheckNonce := ""
 	var recheckDeadline time.Time
+	loopStartedAt := time.Now()
+	lastNavAttemptAt := time.Time{}
 
 	recheckTimeoutErr := func() error {
 		if oldDisabledConfirmed {
@@ -2633,6 +2842,10 @@ func (m *codexAutomationManager) driveMFARotation(
 					}
 					return "", "", errors.New("复查安全设置显示新 2FA 未生效，未报告成功")
 				}
+				if !st.IsSecurityPage && st.HasSecurityTab && time.Since(lastNavAttemptAt) > 1500*time.Millisecond {
+					lastNavAttemptAt = time.Now()
+					_, _ = cdpClickButton(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"}, nil)
+				}
 			}
 			waitDur := 400 * time.Millisecond
 			if rem := time.Until(recheckDeadline); rem <= 0 {
@@ -2661,13 +2874,13 @@ func (m *codexAutomationManager) driveMFARotation(
 		// Completion verification after submitting new TOTP (P0-02):
 		// NEVER trust the submit response DOM alone (even if a disable/done button is rendered).
 		// Always navigate fresh to the Security settings page and independently confirm MFA is enabled.
-		if newCodeSubmitted && st.ErrorText == "" && !st.HasCodeInput {
+		if newCodeSubmitted && st.ErrorText == "" && !st.HasCodeInput && !st.HasEnrollModal {
 			if st.RecoveryCode != "" && capturedRecovery == "" {
 				capturedRecovery = st.RecoveryCode
 			}
 			if capturedRecovery != "" || (st.HasDisableButton && !st.HasEnableButton) || (st.HasDoneButton && !st.HasEnableButton) {
 				if st.HasDoneButton {
-					_, _ = cdpClickButton(ctx, sess, []string{"done", "finish", "i have saved", "完成", "已保存"}, []string{`[data-testid="mfa-done-button"]`})
+					_, _ = cdpClickDialogButton(ctx, sess, []string{"done", "finish", "i have saved", "完成", "已保存"}, []string{`[data-testid="mfa-done-button"]`})
 					select {
 					case <-ctx.Done():
 						return "", "", ctx.Err()
@@ -2707,7 +2920,7 @@ func (m *codexAutomationManager) driveMFARotation(
 					return "", "", fmt.Errorf("无法在空白页写入复查标记: %w", err)
 				}
 				verifyingFinalState = true
-				recheckDeadline = time.Now().Add(15 * time.Second)
+				recheckDeadline = time.Now().Add(20 * time.Second)
 				job.setAccountState(idx, "running", "复查新 2FA 生效状态", "", "running", "")
 				navCtx, navCancel := context.WithDeadline(ctx, recheckDeadline)
 				navErr := sess.Navigate(navCtx, ep.ChatGPTSecurityURL)
@@ -2733,12 +2946,62 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step A: If old MFA is enabled, delete/disable it first (staying on the same Security page).
+		// Step 0: If ChatGPT landed on the main page or another Settings tab, open 设置 -> 账号安全与登录.
+		if !st.IsSecurityPage && !st.HasDisableButton && !st.HasEnableButton && !st.HasCodeInput && !st.HasEnrollModal && !disableClicked && !enableClicked {
+			if st.HasSecurityTab && time.Since(lastNavAttemptAt) > 1500*time.Millisecond {
+				lastNavAttemptAt = time.Now()
+				job.addLog(acc.Email, "正在切换到「账号安全与登录」设置页")
+				_, _ = cdpClickButton(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"}, nil)
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(800 * time.Millisecond):
+					continue
+				}
+			}
+			if st.HasSettingsMenuItem && time.Since(lastNavAttemptAt) > 1500*time.Millisecond {
+				lastNavAttemptAt = time.Now()
+				job.addLog(acc.Email, "正在打开 ChatGPT「设置」")
+				_, _ = cdpClickButton(ctx, sess, []string{"设置", "settings"}, nil)
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(800 * time.Millisecond):
+					continue
+				}
+			}
+			if st.HasProfileButton && time.Since(loopStartedAt) > 2500*time.Millisecond && time.Since(lastNavAttemptAt) > 2500*time.Millisecond {
+				lastNavAttemptAt = time.Now()
+				job.addLog(acc.Email, "正在通过左下角账号菜单进入「设置」")
+				_, _ = cdpClickButton(ctx, sess, nil, []string{
+					`[data-testid="profile-button"]`,
+					`[data-testid="accounts-profile-button"]`,
+					`button[aria-label*="profile" i]`,
+					`button[aria-label*="account" i]`,
+					`button[aria-label*="个人资料"]`,
+					`button[aria-label*="账号"]`,
+					`button[aria-label*="账户"]`,
+				})
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(800 * time.Millisecond):
+					continue
+				}
+			}
+		}
+
+		// Step A: If old MFA is enabled, toggle Authenticator app switch OFF (or click Disable/Remove) on the same page.
 		if st.HasDisableButton && !disableClicked && newSecret == "" && !newCodeSubmitted {
 			disableClicked = true
-			job.setAccountState(idx, "running", "删除旧的 2FA 验证器", "", "running", "")
-			job.addLog(acc.Email, "检测到已开启 2FA，正在当前安全页直接删除旧验证器（不退出页面）")
-			_, _ = cdpClickButton(ctx, sess, []string{"delete", "remove", "turn off", "disable", "删除两步验证", "删除验证器", "移除验证器", "关闭两步验证", "删除", "移除", "关闭", "停用", "解绑"}, []string{`[data-testid="mfa-disable-button"]`})
+			job.setAccountState(idx, "running", "关闭旧的 Authenticator app 开关", "", "running", "")
+			if st.HasMFASwitch && st.MFASwitchOn {
+				job.addLog(acc.Email, "检测到 Authenticator app 已开启，正在关闭开关以移除旧验证器")
+				_, _ = cdpToggleMFASwitch(ctx, sess, true)
+			} else {
+				job.addLog(acc.Email, "检测到已开启 2FA，正在当前安全页直接删除旧验证器（不退出页面）")
+				_, _ = cdpClickButton(ctx, sess, []string{"delete", "remove", "turn off", "disable", "删除两步验证", "删除验证器", "移除验证器", "关闭两步验证", "删除", "移除", "关闭", "停用", "解绑"}, []string{`[data-testid="mfa-disable-button"]`})
+			}
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
@@ -2747,7 +3010,7 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Confirm disable/delete modal using shared cross-stage anti-replay TOTP tracker (P1-01).
+		// Confirm "移除验证器应用" modal (and fill old TOTP only if prompted).
 		if disableClicked && !enableClicked && newSecret == "" {
 			if st.HasCodeInput && oldSecret != "" && !oldDisableCodeSent {
 				code, err := job.nextTOTPCode(ctx, oldSecret)
@@ -2755,15 +3018,13 @@ func (m *codexAutomationManager) driveMFARotation(
 					return "", "", fmt.Errorf("生成旧 2FA 验证码失败: %w", err)
 				}
 				oldDisableCodeSent = true
-				_, _ = cdpFillInput(ctx, sess, []string{
-					`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
-					`input[id*="code" i]`, `input[data-testid*="mfa-code" i]`,
-				}, code)
-				job.addLog(acc.Email, "已填写新时间窗的旧 2FA 验证码以确认删除")
+				_, _ = cdpFillMFACodeInput(ctx, sess, code)
+				job.addLog(acc.Email, "已填写新时间窗的旧 2FA 验证码以确认移除")
 			}
 			if st.HasConfirmDisable && !confirmDisableClicked {
 				confirmDisableClicked = true
-				_, _ = cdpClickButton(ctx, sess, []string{"confirm delete", "yes, delete", "yes, remove", "confirm disable", "yes, turn off", "remove authenticator", "delete", "remove", "confirm", "确认删除", "确认移除", "确认关闭", "确认停用", "删除", "移除", "确认"}, []string{`[data-testid="mfa-confirm-disable"]`, `button[type="submit"]`})
+				job.addLog(acc.Email, "确认移除旧验证器应用")
+				_, _ = cdpClickDialogButton(ctx, sess, []string{"confirm delete", "yes, delete", "yes, remove", "confirm disable", "yes, turn off", "remove authenticator", "确认移除", "确认删除", "确认关闭", "确认停用", "移除", "删除", "remove", "delete", "confirm", "确认"}, []string{`[data-testid="mfa-confirm-disable"]`, `button[type="submit"]`})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
@@ -2773,13 +3034,18 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step B: Immediately re-add / enable MFA on the SAME page without leaving.
-		if st.HasEnableButton && !enableClicked && newSecret == "" {
+		// Step B: Immediately turn Authenticator app switch back ON (or click Enable/Add) on the SAME page without leaving.
+		if st.HasEnableButton && !enableClicked && newSecret == "" && !st.HasConfirmDisable {
 			enableClicked = true
 			oldDisabledConfirmed = true
-			job.setAccountState(idx, "running", "立即重新添加新 2FA", "", "running", "")
-			job.addLog(acc.Email, "旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器")
-			_, _ = cdpClickButton(ctx, sess, []string{"add authenticator", "set up authenticator", "enable", "turn on", "set up", "add", "configure", "添加验证器", "重新添加", "开启两步验证", "设置两步验证", "添加", "开启", "启用", "设置"}, []string{`[data-testid="mfa-enable-button"]`})
+			job.setAccountState(idx, "running", "立即重新开启新 2FA", "", "running", "")
+			if st.HasMFASwitch && !st.MFASwitchOn {
+				job.addLog(acc.Email, "旧验证器已移除，正在当前页立即重新打开 Authenticator app 开关")
+				_, _ = cdpToggleMFASwitch(ctx, sess, false)
+			} else {
+				job.addLog(acc.Email, "旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器")
+				_, _ = cdpClickButton(ctx, sess, []string{"add authenticator", "set up authenticator", "enable", "turn on", "set up", "add", "configure", "添加验证器", "重新添加", "开启两步验证", "设置两步验证", "添加", "开启", "启用", "设置"}, []string{`[data-testid="mfa-enable-button"]`})
+			}
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
@@ -2788,11 +3054,11 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step C: Choose manual key / reveal 2FA secret directly (no QR scanning needed).
+		// Step C: Only if the page defaulted to QR code without showing the manual Base32 key, switch to manual key.
 		if st.HasRevealSecretBtn && newSecret == "" && !revealClicked {
 			revealClicked = true
 			job.addLog(acc.Email, "选择手动获取 2FA 密钥（跳过二维码），读取新 Base32 Seed")
-			_, _ = cdpClickButton(ctx, sess, []string{"trouble scanning", "can't scan", "enter code manually", "enter key manually", "enter setup key", "setup key", "show key", "copy key", "无法扫描", "无法扫码", "手动输入", "手动设置", "获取密钥", "显示密钥", "查看密钥", "复制密钥", "使用密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
+			_, _ = cdpClickDialogButton(ctx, sess, []string{"trouble scanning", "can't scan", "enter code manually", "enter key manually", "enter setup key", "use setup key", "show key", "无法扫描", "无法扫码", "手动输入", "手动设置", "改用密钥", "获取密钥", "显示密钥", "查看密钥", "使用密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
@@ -2801,21 +3067,18 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step D: Once new secret is captured and verification input is visible, generate TOTP from NEW secret and verify.
+		// Step D: Once new secret is captured and verification input is visible, generate 6-digit TOTP and click 继续 / Verify.
 		if newSecret != "" && st.HasCodeInput && !newCodeSubmitted {
-			job.setAccountState(idx, "running", "校验新 2FA 验证码", "", "running", "")
+			job.setAccountState(idx, "running", "填入新 6 位验证码并继续", "", "running", "")
 			code, err := job.nextTOTPCode(ctx, newSecret)
 			if err != nil {
 				return "", "", fmt.Errorf("生成新 2FA 验证码失败: %w", err)
 			}
-			ok, err := cdpFillInput(ctx, sess, []string{
-				`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
-				`input[id*="code" i]`, `input[id*="otp" i]`, `input[data-testid*="mfa-code" i]`,
-			}, code)
+			ok, err := cdpFillMFACodeInput(ctx, sess, code)
 			if err == nil && ok {
 				newCodeSubmitted = true
-				job.addLog(acc.Email, "已使用新 2FA 密钥生成 6 位验证码并提交验证")
-				_, _ = cdpClickButton(ctx, sess, []string{"verify", "continue", "enable", "confirm", "submit", "验证", "确认", "继续"}, []string{`button[type="submit"]`})
+				job.addLog(acc.Email, "已用新 2FA 密钥生成 6 位验证码并点击继续提交")
+				_, _ = cdpClickDialogButton(ctx, sess, []string{"继续", "verify", "continue", "enable", "confirm", "submit", "验证", "确认", "绑定"}, []string{`button[type="submit"]`})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()

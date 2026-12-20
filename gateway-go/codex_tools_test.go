@@ -824,3 +824,261 @@ func TestCodexWave2Regressions(t *testing.T) {
 		t.Fatalf("expected errCodexJobLimit without beforeLaunch call, got err=%v called=%v", err, called)
 	}
 }
+
+func TestCodexRotate2FAChatGPTChineseSwitchModalFlow(t *testing.T) {
+
+	const (
+		expectedEmail    = "switch-flow@example.invalid"
+		expectedPassword = "SwitchFlow#Password!2026"
+		oldSecret        = "JBSWY3DPEHPK3PXP"
+		newSecret        = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	)
+
+	var (
+		mu         sync.Mutex
+		mfaEnabled = true
+		smsClicks  = 0
+		qrClicks   = 0
+		validSID   = ""
+	)
+
+	hasValidCookie := func(r *http.Request) bool {
+		c, err := r.Cookie("mock_sid")
+		if err != nil {
+			return false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return validSID != "" && c.Value == validSID
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mock/chatgpt/login", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.Method == http.MethodGet {
+			fmt.Fprintf(w, `<!doctype html><html><body><form method="POST">
+				<input type="email" name="email" />
+				<button type="submit">继续</button>
+			</form></body></html>`)
+			return
+		}
+		_ = r.ParseForm()
+		if strings.TrimSpace(r.FormValue("email")) != expectedEmail {
+			http.Error(w, "bad email", 400)
+			return
+		}
+		http.Redirect(w, r, "/mock/chatgpt/password", http.StatusFound)
+	})
+
+	mux.HandleFunc("/mock/chatgpt/password", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.Method == http.MethodGet {
+			fmt.Fprintf(w, `<!doctype html><html><body><form method="POST">
+				<input type="password" name="password" />
+				<button type="submit">继续</button>
+			</form></body></html>`)
+			return
+		}
+		_ = r.ParseForm()
+		if r.FormValue("password") != expectedPassword {
+			http.Error(w, "bad password", 400)
+			return
+		}
+		mu.Lock()
+		validSID = "sid-switch-1"
+		mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: "mock_sid", Value: "sid-switch-1", Path: "/"})
+		http.Redirect(w, r, "/mock/chatgpt/app", http.StatusFound)
+	})
+
+	mux.HandleFunc("/mock/chatgpt/app", func(w http.ResponseWriter, r *http.Request) {
+		if !hasValidCookie(r) {
+			http.Error(w, "unauthenticated", 401)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, `<!doctype html><html><body><div data-sakura-chatgpt-ready="1">ChatGPT Ready</div></body></html>`)
+	})
+
+	mux.HandleFunc("/mock/chatgpt/security/remove", func(w http.ResponseWriter, r *http.Request) {
+		if !hasValidCookie(r) {
+			http.Error(w, "unauthenticated", 401)
+			return
+		}
+		mu.Lock()
+		mfaEnabled = false
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("/mock/chatgpt/security/enroll", func(w http.ResponseWriter, r *http.Request) {
+		if !hasValidCookie(r) {
+			http.Error(w, "unauthenticated", 401)
+			return
+		}
+		var payload struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if !totp.Validate(strings.TrimSpace(payload.Code), newSecret) {
+			http.Error(w, "验证码无效", 400)
+			return
+		}
+		mu.Lock()
+		mfaEnabled = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("/mock/chatgpt/security/sms-click", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		smsClicks++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/mock/chatgpt/security/qr-click", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		qrClicks++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("/mock/chatgpt/security", func(w http.ResponseWriter, r *http.Request) {
+		if !hasValidCookie(r) {
+			http.Error(w, "unauthenticated", 401)
+			return
+		}
+		mu.Lock()
+		enabled := mfaEnabled
+		mu.Unlock()
+		checked := "false"
+		if enabled {
+			checked = "true"
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, `<!doctype html><html><body>
+			<div role="dialog" aria-label="设置">
+				<div class="sidebar">
+					<button role="tab">常规</button>
+					<button role="tab">账号安全与登录</button>
+				</div>
+				<div class="content">
+					<h2>账号安全与登录</h2>
+					<div>多因素身份验证 (MFA)</div>
+					<div class="mfa-row">
+						<div>
+							<div>Authenticator app</div>
+							<div>使用验证器应用生成的一次性验证码</div>
+						</div>
+						<button id="auth-switch" role="switch" aria-checked="%s" onclick="onAuthSwitch()"></button>
+					</div>
+					<div class="sms-row">
+						<div>
+							<div>Text message</div>
+							<div>通过短信接收验证码</div>
+						</div>
+						<button id="sms-switch" role="switch" aria-checked="false" onclick="fetch('/mock/chatgpt/security/sms-click',{method:'POST'})"></button>
+					</div>
+				</div>
+			</div>
+
+			<div id="remove-modal" role="alertdialog" style="display:none">
+				<h3>移除验证器应用</h3>
+				<p>移除验证器应用后，你将无法再使用此方式进行两步验证。</p>
+				<button type="button" onclick="document.getElementById('remove-modal').style.display='none'">取消</button>
+				<button type="button" onclick="confirmRemove()">移除</button>
+			</div>
+
+			<div id="enroll-modal" role="dialog" style="display:none">
+				<h3>关联验证器应用</h3>
+				<p>第一步：在验证器应用中输入以下密钥，然后输入该应用中显示的六位验证码。</p>
+				<div class="plain-key">%s</div>
+				<button type="button" onclick="navigator.clipboard && navigator.clipboard.writeText('%s')">复制密钥</button>
+				<a href="javascript:void(0)" onclick="fetch('/mock/chatgpt/security/qr-click',{method:'POST'})">改用显示二维码</a>
+				<p>第二步：输入 6 位验证码</p>
+				<input id="enroll-code" type="text" placeholder="输入 6 位验证码" />
+				<div id="enroll-err" role="alert" style="display:none"></div>
+				<button type="button" onclick="document.getElementById('enroll-modal').style.display='none'">取消</button>
+				<button type="button" onclick="submitEnroll()">继续</button>
+			</div>
+
+			<script>
+				function onAuthSwitch() {
+					const sw = document.getElementById('auth-switch');
+					if (sw.getAttribute('aria-checked') === 'true') {
+						document.getElementById('remove-modal').style.display = 'block';
+					} else {
+						document.getElementById('enroll-modal').style.display = 'block';
+					}
+				}
+				async function confirmRemove() {
+					await fetch('/mock/chatgpt/security/remove', { method: 'POST' });
+					document.getElementById('remove-modal').style.display = 'none';
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'false');
+				}
+				async function submitEnroll() {
+					const code = document.getElementById('enroll-code').value;
+					const resp = await fetch('/mock/chatgpt/security/enroll', {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify({ code })
+					});
+					if (!resp.ok) {
+						const err = document.getElementById('enroll-err');
+						err.textContent = '验证码无效';
+						err.style.display = 'block';
+						return;
+					}
+					document.getElementById('enroll-modal').style.display = 'none';
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'true');
+				}
+			</script>
+		</body></html>`, checked, newSecret, newSecret)
+	})
+
+	mockSrv := httptest.NewServer(mux)
+	defer mockSrv.Close()
+
+	srv := NewServer(nil, mockSrv.Client())
+	srv.codexJobs.setEndpoints(codexAutomationEndpoints{
+		AuthorizeURL:       mockSrv.URL + "/oauth/authorize",
+		TokenURL:           mockSrv.URL + "/oauth/token",
+		ChatGPTLoginURL:    mockSrv.URL + "/mock/chatgpt/login",
+		ChatGPTSecurityURL: mockSrv.URL + "/mock/chatgpt/security",
+		CallbackPort:       0,
+	})
+
+	job, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:           codexModeRotate2FA,
+		Headless:       true,
+		TimeoutSeconds: 60,
+	}, []GPTAccountInput{{
+		Email:      expectedEmail,
+		Password:   expectedPassword,
+		TOTPSecret: oldSecret,
+	}})
+	if err != nil {
+		t.Fatalf("startJob failed: %v", err)
+	}
+	snap := waitForTestCodexJob(t, job, 45*time.Second)
+	if snap.Status != "completed" || len(snap.Results) != 1 {
+		t.Fatalf("Chinese switch modal rotation failed: status=%s results=%+v logs=%+v", snap.Status, snap.Results, snap.Logs)
+	}
+	res := snap.Results[0]
+	if res.NewTOTPSecret != newSecret {
+		t.Fatalf("expected new_totp_secret=%q, got %q", newSecret, res.NewTOTPSecret)
+	}
+	if !totp.Validate(res.NewTOTPCode, newSecret) {
+		t.Fatalf("expected live valid new_totp_code for %q, got %q", newSecret, res.NewTOTPCode)
+	}
+	mu.Lock()
+	gotSMS := smsClicks
+	gotQR := qrClicks
+	mu.Unlock()
+	if gotSMS != 0 {
+		t.Fatalf("Text message switch must never be clicked, got %d clicks", gotSMS)
+	}
+	if gotQR != 0 {
+		t.Fatalf("QR switch link must never be clicked when key is already shown, got %d clicks", gotQR)
+	}
+}

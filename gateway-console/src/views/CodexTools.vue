@@ -834,11 +834,10 @@ onUnmounted(() => {
             <div class="option-panel">
               <el-checkbox v-model="form.rotate_2fa">
                 <strong>同时自动更换新的 2FA</strong>
-                <span class="dim"> — 在安全页原页删除旧 2FA 后立即重新添加，直接提取新 2FA 密钥与动态码并在原有卡片上更新</span>
               </el-checkbox>
-              <el-checkbox v-model="form.save_to_vault">自动同步保存到「GPT 2FA 管理」（默认开启，可在验证器页查看动态码和更换 2FA）</el-checkbox>
+              <el-checkbox v-model="form.save_to_vault">自动同步保存到「GPT 2FA 管理」</el-checkbox>
               <el-checkbox v-if="inputMode === 'single' && !form.rotate_2fa" v-model="form.keep_session">
-                完成后保留后台会话 5 分钟（方便稍后点一下直接换绑 2FA）
+                完成后保留后台会话 5 分钟
               </el-checkbox>
             </div>
 
@@ -880,7 +879,7 @@ onUnmounted(() => {
                   </el-radio-group>
                 </el-form-item>
                 <el-checkbox v-if="convertTarget === 'cockpit'" v-model="convertIncludeSensitive" style="margin-bottom: 10px">
-                  保留源文件中的密码与 2FA 密钥备注（如有）
+                  保留源文件中的密码与 2FA 密钥备注
                 </el-checkbox>
                 <div>
                   <el-button type="primary" :loading="converting" :disabled="!convertInput.trim()" @click="runConvertConfig">立即互转</el-button>
@@ -972,7 +971,7 @@ onUnmounted(() => {
                   placeholder="粘贴 Sub2API (sub2api-data) 或 Cockpit Tools 导出的 JSON"
                 />
               </el-form-item>
-              <el-checkbox v-model="importReplace" style="margin-bottom: 12px">允许覆盖已存在的同 ID 账号凭据（默认不覆盖其他分组正在使用的凭据）</el-checkbox>
+              <el-checkbox v-model="importReplace" style="margin-bottom: 12px">允许覆盖已存在的同 ID 账号凭据</el-checkbox>
               <el-alert v-if="importSummary" type="success" :title="importSummary" :closable="false" style="margin-bottom: 12px" />
               <el-button type="primary" :icon="Upload" :loading="importing" :disabled="!importPoolId || !importText.trim()" @click="runImportToPool">立即导入分组</el-button>
             </el-form>
@@ -1032,7 +1031,7 @@ onUnmounted(() => {
                 <el-input v-model="cockpitForm.api_key" type="password" show-password autocomplete="new-password" placeholder="可选，将作为 Authorization: Bearer 发送" />
               </el-form-item>
               <div class="option-panel" style="margin: 0 0 12px">
-                <el-checkbox v-model="cockpitForm.include_sensitive">推送时附带密码与 2FA 密钥备注（如有）</el-checkbox>
+                <el-checkbox v-model="cockpitForm.include_sensitive">推送时附带密码与 2FA 密钥备注</el-checkbox>
                 <el-checkbox v-model="cockpitForm.enabled">提取成功后自动上传到 Cockpit</el-checkbox>
               </div>
               <div class="export-actions">
