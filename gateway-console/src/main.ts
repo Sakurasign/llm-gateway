@@ -19,8 +19,6 @@ import Channels from './views/Channels.vue'
 import Portal from './views/Portal.vue'
 import Users from './views/Users.vue'
 import AccountSwitch from './views/AccountSwitch.vue'
-import Models from './views/Models.vue'
-import Pricing from './views/Pricing.vue'
 import Logs from './views/Logs.vue'
 import Keys from './views/Keys.vue'
 import { canManage, canReconcile, consoleSession, getToken, refreshSession } from './api/client'
@@ -44,8 +42,8 @@ const routes: RouteRecordRaw[] = [
   { path: '/account-switch', component: AccountSwitch },
   { path: '/codex-tools', component: () => import('./views/CodexTools.vue') },
   { path: '/gpt-2fa', component: () => import('./views/GptMfaManager.vue') },
-  { path: '/models', component: Models },
-  { path: '/pricing', component: Pricing },
+  { path: '/models', redirect: '/dashboard' },
+  { path: '/pricing', redirect: '/dashboard' },
   { path: '/logs', component: Logs },
   { path: '/reconciliation', redirect: '/dashboard' },
   { path: '/keys', component: Keys },

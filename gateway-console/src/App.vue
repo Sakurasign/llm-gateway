@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowDown, Avatar, Coin, Connection, DataAnalysis, DataBoard, Grid, Key, Menu, Moon, SetUp, Sunny, Switch, SwitchButton, User } from '@element-plus/icons-vue'
+import { ArrowDown, Avatar, Connection, DataAnalysis, DataBoard, Grid, Key, Menu, Moon, SetUp, Sunny, Switch, SwitchButton, User } from '@element-plus/icons-vue'
 import { canManage, canReconcile, clearSession, consoleSession } from './api/client'
 import { useTheme } from './composables/useTheme'
 import SakuraMark from './components/SakuraMark.vue'
@@ -20,8 +20,6 @@ const adminNavigation = [
     { path: '/groups', label: '分组管理', icon: Grid },
     { path: '/accounts', label: '账号管理', icon: Avatar },
     { path: '/channels', label: '渠道管理', icon: Connection },
-    { path: '/models', label: '模型映射', icon: SetUp },
-    { path: '/pricing', label: '模型定价', icon: Coin },
     { path: '/logs', label: '全站使用记录', icon: DataAnalysis }
   ] },
   { label: '网关工具', links: [

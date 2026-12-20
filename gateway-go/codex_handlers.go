@@ -47,10 +47,20 @@ func (s *Store) ensureDefaultCodexPool(ctx context.Context, ownerID int64) (int6
 	}{
 		{Alias: "gpt-5.4", Upstream: "gpt-5.4"},
 		{Alias: "gpt-5.4-mini", Upstream: "gpt-5.4-mini"},
+		{Alias: "gpt-5.4-codex", Upstream: "gpt-5.4-codex"},
+		{Alias: "gpt-5.3-codex", Upstream: "gpt-5.3-codex"},
+		{Alias: "gpt-5.3-codex-spark", Upstream: "gpt-5.3-codex-spark"},
+		{Alias: "gpt-5.2-codex", Upstream: "gpt-5.2-codex"},
 		{Alias: "gpt-5.2", Upstream: "gpt-5.2"},
+		{Alias: "gpt-5.1-codex-max", Upstream: "gpt-5.1-codex-max"},
+		{Alias: "gpt-5.1-codex", Upstream: "gpt-5.1-codex"},
+		{Alias: "gpt-5.1-codex-mini", Upstream: "gpt-5.1-codex-mini"},
 		{Alias: "gpt-5.1", Upstream: "gpt-5.1"},
+		{Alias: "gpt-5-codex", Upstream: "gpt-5-codex"},
+		{Alias: "gpt-5-codex-mini", Upstream: "gpt-5-codex-mini"},
 		{Alias: "gpt-5", Upstream: "gpt-5"},
 		{Alias: "gpt-5-mini", Upstream: "gpt-5-mini"},
+		{Alias: "codex-mini-latest", Upstream: "codex-mini-latest"},
 	}
 	models := make([]struct {
 		Alias    string
