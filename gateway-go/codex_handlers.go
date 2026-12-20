@@ -318,6 +318,90 @@ func (s *Server) handleCodexJobInput(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"accepted": true})
 }
 
+func (s *Server) handleGetCodexJobScreen(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	job, ok := s.codexJobs.getJobForOwner(r.PathValue("id"), currentUser(r).ID)
+	if !ok {
+		writeAPIError(w, 404, "invalid_request_error", "not_found", "任务不存在")
+		return
+	}
+	sess, ok := job.remoteSession()
+	if !ok {
+		writeAPIError(w, 409, "invalid_request_error", "screen_unavailable", "当前任务未处于等待人工验证状态")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	img, vpW, vpH, err := sess.CaptureViewportJPEG(ctx)
+	if err != nil {
+		writeAPIError(w, 502, "upstream_error", "screen_capture_failed", "获取远程浏览器画面失败")
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("X-Viewport-Width", strconv.Itoa(vpW))
+	w.Header().Set("X-Viewport-Height", strconv.Itoa(vpH))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(img)
+}
+
+func (s *Server) handleInteractCodexJob(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	job, ok := s.codexJobs.getJobForOwner(r.PathValue("id"), currentUser(r).ID)
+	if !ok {
+		writeAPIError(w, 404, "invalid_request_error", "not_found", "任务不存在")
+		return
+	}
+	sess, ok := job.remoteSession()
+	if !ok {
+		writeAPIError(w, 409, "invalid_request_error", "screen_unavailable", "当前任务未处于等待人工验证状态")
+		return
+	}
+	var req struct {
+		Type   string  `json:"type"` // click | wheel | key
+		X      float64 `json:"x"`
+		Y      float64 `json:"y"`
+		DeltaX float64 `json:"delta_x"`
+		DeltaY float64 `json:"delta_y"`
+		Key    string  `json:"key"`
+		Text   string  `json:"text"`
+	}
+	if decodeJSON(r, 4096, &req) != nil {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "交互参数无效")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+	var err error
+	switch req.Type {
+	case "click":
+		if req.X < 0 || req.Y < 0 || req.X > 4096 || req.Y > 4096 {
+			writeAPIError(w, 400, "invalid_request_error", "bad_request", "点击坐标超出范围")
+			return
+		}
+		err = sess.DispatchMouseClick(ctx, req.X, req.Y)
+	case "wheel":
+		if req.X < 0 || req.Y < 0 || req.X > 4096 || req.Y > 4096 || req.DeltaX < -4000 || req.DeltaX > 4000 || req.DeltaY < -4000 || req.DeltaY > 4000 {
+			writeAPIError(w, 400, "invalid_request_error", "bad_request", "滚动参数超出范围")
+			return
+		}
+		err = sess.DispatchMouseWheel(ctx, req.X, req.Y, req.DeltaX, req.DeltaY)
+	case "key":
+		if len(req.Text) > 256 || (req.Text == "" && req.Key == "") {
+			writeAPIError(w, 400, "invalid_request_error", "bad_request", "按键或文本参数无效")
+			return
+		}
+		err = sess.DispatchKeyInput(ctx, req.Key, req.Text)
+	default:
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "不支持的交互类型")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, 502, "upstream_error", "interact_failed", "向远程浏览器发送操作失败")
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
 func (s *Server) handleCancelCodexJob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	job, ok := s.codexJobs.getJobForOwner(r.PathValue("id"), currentUser(r).ID)

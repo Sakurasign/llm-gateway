@@ -13,6 +13,7 @@ import {
   type SubscriptionPool
 } from '../api/client'
 import type { AccountProxy } from '../api/types'
+import CodexRemoteScreen from '../components/CodexRemoteScreen.vue'
 
 const router = useRouter()
 const activeTab = ref<'extract' | 'transfer'>('extract')
@@ -701,9 +702,10 @@ onUnmounted(() => {
         type="warning"
         show-icon
         :closable="false"
-        :title="activeJob.prompt || '检测到人机验证，请在弹出的浏览器窗口中手动完成后自动继续。'"
+        :title="activeJob.prompt || '检测到人机验证，请在下方远程浏览器画面中手动点击完成后自动继续。'"
         style="margin-bottom: 12px"
       />
+      <CodexRemoteScreen v-if="activeJob.status === 'waiting_human'" :job-id="activeJob.id" :active="true" />
 
       <div v-if="activeJob.status === 'waiting_email_code'" class="otp-box">
         <el-alert type="warning" show-icon :closable="false" :title="activeJob.prompt || 'OpenAI 要求输入验证码'" />

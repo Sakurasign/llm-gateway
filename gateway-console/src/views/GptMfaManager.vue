@@ -11,6 +11,7 @@ import {
   type GPTVaultSecret
 } from '../api/client'
 import type { AccountProxy } from '../api/types'
+import CodexRemoteScreen from '../components/CodexRemoteScreen.vue'
 
 const accounts = ref<GPTVaultAccount[]>([])
 const proxies = ref<AccountProxy[]>([])
@@ -557,7 +558,8 @@ onUnmounted(() => {
         </template>
       </el-alert>
 
-      <el-alert v-if="activeJob.status === 'waiting_human'" type="warning" show-icon :closable="false" :title="activeJob.prompt || '请在浏览器窗口完成人机验证'" style="margin-bottom: 10px" />
+      <el-alert v-if="activeJob.status === 'waiting_human'" type="warning" show-icon :closable="false" :title="activeJob.prompt || '请在下方远程浏览器画面中完成人机验证'" style="margin-bottom: 10px" />
+      <CodexRemoteScreen v-if="activeJob.status === 'waiting_human'" :job-id="activeJob.id" :active="true" />
       <div v-if="activeJob.status === 'waiting_email_code'" style="margin-bottom: 10px">
         <el-alert type="warning" show-icon :closable="false" :title="activeJob.prompt || '请输入邮箱验证码'" />
         <div class="inline-row" style="margin-top: 8px">

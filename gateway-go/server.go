@@ -90,6 +90,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/v1/codex-tools/jobs", s.requireAdmin(s.handleListCodexJobs))
 	mux.HandleFunc("GET /admin/api/v1/codex-tools/jobs/{id}", s.requireAdmin(s.handleGetCodexJob))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/jobs/{id}/input", s.requireAdmin(s.handleCodexJobInput))
+	mux.HandleFunc("GET /admin/api/v1/codex-tools/jobs/{id}/screen", s.requireAdmin(s.handleGetCodexJobScreen))
+	mux.HandleFunc("POST /admin/api/v1/codex-tools/jobs/{id}/interact", s.requireAdmin(s.handleInteractCodexJob))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/jobs/{id}/rotate", s.requireAdmin(s.handleRotateCodexJobSession))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/jobs/{id}/cancel", s.requireAdmin(s.handleCancelCodexJob))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/jobs/{id}/clear", s.requireAdmin(s.handleClearCodexJob))

@@ -650,6 +650,118 @@ func (s *cdpSession) InsertText(ctx context.Context, text string) error {
 	return s.Call(ctx, "Input.insertText", map[string]any{"text": text}, nil)
 }
 
+func (s *cdpSession) CaptureViewportJPEG(ctx context.Context) ([]byte, int, int, error) {
+	vpWidth, vpHeight := 1280, 900
+	var metrics struct {
+		CSSVisualViewport struct {
+			ClientWidth  float64 `json:"clientWidth"`
+			ClientHeight float64 `json:"clientHeight"`
+		} `json:"cssVisualViewport"`
+		VisualViewport struct {
+			ClientWidth  float64 `json:"clientWidth"`
+			ClientHeight float64 `json:"clientHeight"`
+		} `json:"visualViewport"`
+	}
+	if err := s.Call(ctx, "Page.getLayoutMetrics", nil, &metrics); err == nil {
+		if metrics.CSSVisualViewport.ClientWidth > 0 && metrics.CSSVisualViewport.ClientHeight > 0 {
+			vpWidth = int(metrics.CSSVisualViewport.ClientWidth)
+			vpHeight = int(metrics.CSSVisualViewport.ClientHeight)
+		} else if metrics.VisualViewport.ClientWidth > 0 && metrics.VisualViewport.ClientHeight > 0 {
+			vpWidth = int(metrics.VisualViewport.ClientWidth)
+			vpHeight = int(metrics.VisualViewport.ClientHeight)
+		}
+	}
+	var shot struct {
+		Data string `json:"data"`
+	}
+	if err := s.Call(ctx, "Page.captureScreenshot", map[string]any{
+		"format":  "jpeg",
+		"quality": 78,
+	}, &shot); err != nil {
+		return nil, 0, 0, err
+	}
+	raw, err := base64.StdEncoding.DecodeString(shot.Data)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return raw, vpWidth, vpHeight, nil
+}
+
+func (s *cdpSession) DispatchMouseClick(ctx context.Context, x, y float64) error {
+	if err := s.Call(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mouseMoved",
+		"x":    x,
+		"y":    y,
+	}, nil); err != nil {
+		return err
+	}
+	if err := s.Call(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type":       "mousePressed",
+		"x":          x,
+		"y":          y,
+		"button":     "left",
+		"buttons":    1,
+		"clickCount": 1,
+	}, nil); err != nil {
+		return err
+	}
+	return s.Call(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type":       "mouseReleased",
+		"x":          x,
+		"y":          y,
+		"button":     "left",
+		"buttons":    0,
+		"clickCount": 1,
+	}, nil)
+}
+
+func (s *cdpSession) DispatchMouseWheel(ctx context.Context, x, y, deltaX, deltaY float64) error {
+	return s.Call(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type":   "mouseWheel",
+		"x":      x,
+		"y":      y,
+		"deltaX": deltaX,
+		"deltaY": deltaY,
+	}, nil)
+}
+
+func (s *cdpSession) DispatchKeyInput(ctx context.Context, key, text string) error {
+	if text != "" {
+		return s.InsertText(ctx, text)
+	}
+	type keySpec struct {
+		key  string
+		code string
+		vk   int
+	}
+	specs := map[string]keySpec{
+		"Enter":     {key: "Enter", code: "Enter", vk: 13},
+		"Backspace": {key: "Backspace", code: "Backspace", vk: 8},
+		"Tab":       {key: "Tab", code: "Tab", vk: 9},
+		"Escape":    {key: "Escape", code: "Escape", vk: 27},
+	}
+	spec, ok := specs[key]
+	if !ok {
+		return errors.New("不支持的按键")
+	}
+	if err := s.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
+		"type":                  "rawKeyDown",
+		"key":                   spec.key,
+		"code":                  spec.code,
+		"windowsVirtualKeyCode": spec.vk,
+		"nativeVirtualKeyCode":  spec.vk,
+	}, nil); err != nil {
+		return err
+	}
+	return s.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
+		"type":                  "keyUp",
+		"key":                   spec.key,
+		"code":                  spec.code,
+		"windowsVirtualKeyCode": spec.vk,
+		"nativeVirtualKeyCode":  spec.vk,
+	}, nil)
+}
+
 func (s *cdpSession) Close() {
 	if s == nil {
 		return

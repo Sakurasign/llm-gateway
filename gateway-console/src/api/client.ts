@@ -303,6 +303,8 @@ export const api = {
   getCodexJob: (id: string) => request<CodexJobSnapshot>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}`),
   submitCodexJobInput: (id: string, code: string) =>
     request<{ accepted: boolean }>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/input`, body('POST', { code })),
+  interactCodexJob: (id: string, input: { type: 'click' | 'wheel' | 'key'; x?: number; y?: number; delta_x?: number; delta_y?: number; key?: string; text?: string }) =>
+    request<{ ok: boolean }>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/interact`, body('POST', input)),
   rotateCodexJobSession: (id: string) =>
     request<CodexJobSnapshot>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/rotate`, body('POST')),
   cancelCodexJob: (id: string) =>

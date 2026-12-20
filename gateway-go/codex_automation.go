@@ -190,6 +190,9 @@ type codexJob struct {
 	// Cross-stage TOTP anti-replay tracker: normalized Base32 secret -> last used 30s time step (P1-01).
 	usedTOTPSteps map[string]int64
 
+	// Currently running CDP session (exposed strictly during waiting_human for manual user interaction).
+	activeSess *cdpSession
+
 	// Optional live authenticated CDP session retained briefly after single-account extraction.
 	liveSess    *cdpSession
 	liveAcc     GPTAccountInput
@@ -257,6 +260,29 @@ func (j *codexJob) setCancel(fn context.CancelFunc) {
 	j.mu.Lock()
 	j.cancel = fn
 	j.mu.Unlock()
+}
+
+func (j *codexJob) setActiveSession(sess *cdpSession) {
+	j.mu.Lock()
+	j.activeSess = sess
+	j.mu.Unlock()
+}
+
+func (j *codexJob) clearActiveSession(sess *cdpSession) {
+	j.mu.Lock()
+	if j.activeSess == sess {
+		j.activeSess = nil
+	}
+	j.mu.Unlock()
+}
+
+func (j *codexJob) remoteSession() (*cdpSession, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.deleted || j.Status != "waiting_human" || j.activeSess == nil {
+		return nil, false
+	}
+	return j.activeSess, true
 }
 
 func (j *codexJob) closeLiveSession() {
@@ -787,8 +813,10 @@ func (m *codexAutomationManager) runExtractSingle(
 	if err != nil {
 		return err
 	}
+	job.setActiveSession(sess)
 	keepOpen := false
 	defer func() {
+		job.clearActiveSession(sess)
 		if !keepOpen {
 			sess.Close()
 		}
@@ -870,8 +898,10 @@ func (m *codexAutomationManager) rotateInLiveSession(s *Server, job *codexJob) e
 	job.cancel = cancel
 	job.mu.Unlock()
 
+	job.setActiveSession(sess)
 	go func() {
 		defer func() {
+			job.clearActiveSession(sess)
 			cancel()
 			sess.Close()
 			job.scheduleAutoPurge(m)
@@ -1525,9 +1555,9 @@ func (m *codexAutomationManager) driveLoginLoop(
 		if st.HasHumanChallenge {
 			if !humanNotified {
 				humanNotified = true
-				msg := "检测到人机验证，请在弹出的浏览器窗口中手动完成，完成后将自动继续"
+				msg := "检测到人机验证，请在下方远程浏览器画面（或弹出的浏览器窗口）中手动点击完成验证，通过后将自动继续"
 				if isBrowserHeadlessForced() {
-					msg = "无头容器模式下遇到人机验证，无法直接弹窗人工操作，请取消任务并在桌面有头环境或更换代理后重试"
+					msg = "检测到人机验证，请在下方远程浏览器画面中手动点击完成验证，通过后将自动继续"
 				}
 				job.setAccountState(idx, "waiting_human", "等待人工完成验证", msg, "waiting_human", msg)
 				job.addLog(acc.Email, msg)
@@ -2057,7 +2087,11 @@ func (m *codexAutomationManager) runRotate2FASingle(
 	if err != nil {
 		return err
 	}
-	defer sess.Close()
+	job.setActiveSession(sess)
+	defer func() {
+		job.clearActiveSession(sess)
+		sess.Close()
+	}()
 	job.addLog(acc.Email, "独立浏览器会话已启动，准备登录 ChatGPT 更换 2FA")
 
 	job.setAccountState(idx, "running", "登录 ChatGPT", "", "running", "")
@@ -2212,9 +2246,9 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 			if !humanNotified {
 				humanNotified = true
-				msg := "更换 2FA 过程中出现人机验证，请在浏览器窗口中手动完成，完成后将自动继续"
+				msg := "更换 2FA 过程中出现人机验证，请在下方远程浏览器画面（或浏览器窗口）中手动完成，完成后将自动继续"
 				if isBrowserHeadlessForced() {
-					msg = "无头容器模式下遇到人机验证，无法直接弹窗人工操作，请取消任务并在桌面有头环境或更换代理后重试"
+					msg = "更换 2FA 过程中出现人机验证，请在下方远程浏览器画面中手动点击完成验证，通过后将自动继续"
 				}
 				job.setAccountState(idx, "waiting_human", "等待人工完成验证", msg, "waiting_human", msg)
 				job.addLog(acc.Email, msg)
