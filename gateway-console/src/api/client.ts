@@ -251,7 +251,9 @@ export interface GPTVaultAccount {
   email: string
   note: string
   has_2fa: boolean
+  has_password: boolean
   has_recovery: boolean
+  totp_secret: string
   current_code: string
   remaining_seconds: number
   last_rotated_at: string | null
@@ -314,11 +316,11 @@ export const api = {
   exportCodexAccounts: (format: 'sub2api' | 'cockpit' | 'auth_json', accountIds: number[] = []) =>
     request<{ format: string; count: number; skipped?: number; json: string }>('/admin/api/v1/codex-tools/export', body('POST', { format, account_ids: accountIds })),
   gptVaultAccounts: () => request<{ data: GPTVaultAccount[]; remaining_seconds: number }>('/admin/api/v1/gpt-2fa/accounts'),
-  saveGPTVaultAccounts: (input: { raw_text?: string; accounts?: { email: string; password: string; totp_secret?: string; note?: string }[] }) =>
+  saveGPTVaultAccounts: (input: { raw_text?: string; accounts?: { email: string; password?: string; totp_secret?: string; note?: string }[] }) =>
     request<{ saved: number; skipped: number; ids: number[] }>('/admin/api/v1/gpt-2fa/accounts', body('POST', input)),
   getGPTVaultSecret: (id: number) => request<GPTVaultSecret>(`/admin/api/v1/gpt-2fa/accounts/${id}/secret`),
   deleteGPTVaultAccount: (id: number) => request<{ deleted: boolean }>(`/admin/api/v1/gpt-2fa/accounts/${id}`, body('DELETE')),
-  rotateGPTVaultAccount: (id: number, input: { also_extract?: boolean; include_sensitive?: boolean; headless?: boolean; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
+  rotateGPTVaultAccount: (id: number, input: { password?: string; also_extract?: boolean; include_sensitive?: boolean; headless?: boolean; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
     request<CodexJobSnapshot>(`/admin/api/v1/gpt-2fa/accounts/${id}/rotate`, body('POST', input)),
   extractGPTVaultAccount: (id: number, input: { include_sensitive?: boolean; headless?: boolean; keep_session?: boolean; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
     request<CodexJobSnapshot>(`/admin/api/v1/gpt-2fa/accounts/${id}/extract`, body('POST', input)),

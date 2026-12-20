@@ -76,8 +76,8 @@ func (s *Store) openGPTVault(ownerID int64, email string, nonce, ciphertext []by
 
 func (s *Store) upsertGPTVaultAccountTx(ctx context.Context, tx pgx.Tx, ownerID int64, acc GPTAccountInput, recoveryCode string) (gptVaultBinding, error) {
 	email := strings.ToLower(strings.TrimSpace(acc.Email))
-	if !looksLikeEmail(email) || acc.Password == "" {
-		return gptVaultBinding{}, errors.New("缺少有效邮箱或密码")
+	if !looksLikeEmail(email) || (acc.Password == "" && strings.TrimSpace(acc.TOTPSecret) == "") {
+		return gptVaultBinding{}, errors.New("缺少有效邮箱，且密码与 2FA 密钥至少提供一项")
 	}
 	totpClean := ""
 	if strings.TrimSpace(acc.TOTPSecret) != "" {
@@ -99,10 +99,14 @@ FROM gpt_managed_accounts
 WHERE owner_id=$1 AND email=$2
 FOR UPDATE`, ownerID, email).Scan(&existingID, &existingNote, &oldNonce, &oldCipher, &existingVer)
 	if err == nil {
-		// Preserve omitted totp_secret / recovery_code / note when updating an existing vault account (P0-03).
+		// Preserve omitted password / totp_secret / recovery_code / note when updating an existing vault account (P0-03).
 		existingPayload, decErr := s.openGPTVault(ownerID, email, oldNonce, oldCipher)
 		if decErr != nil {
 			return gptVaultBinding{}, decErr
+		}
+		pwd := acc.Password
+		if pwd == "" {
+			pwd = existingPayload.Password
 		}
 		if totpClean == "" {
 			totpClean = existingPayload.TOTPSecret
@@ -114,7 +118,7 @@ FOR UPDATE`, ownerID, email).Scan(&existingID, &existingNote, &oldNonce, &oldCip
 			note = existingNote
 		}
 		nonce, cipher, sealErr := s.sealGPTVault(ownerID, email, gptVaultPayload{
-			Password:     acc.Password,
+			Password:     pwd,
 			TOTPSecret:   totpClean,
 			RecoveryCode: rec,
 		})
@@ -191,7 +195,7 @@ func (s *Store) upsertGPTVaultAccountsBatch(ctx context.Context, ownerID int64, 
 
 // updateGPTVaultRotated2FAByID updates the rotated 2FA secret strictly for the original (id, owner_id, version)
 // captured when the job started, preventing a stale callback from overwriting a deleted-and-recreated row (P1-04).
-func (s *Store) updateGPTVaultRotated2FAByID(ctx context.Context, id, ownerID, expectedVersion int64, email, newSecret, recoveryCode string) error {
+func (s *Store) updateGPTVaultRotated2FAByID(ctx context.Context, id, ownerID, expectedVersion int64, email, newSecret, recoveryCode string, fallbackPassword ...string) error {
 	cleanEmail := strings.ToLower(strings.TrimSpace(email))
 	cleanSecret, err := NormalizeTOTPSecret(newSecret)
 	if err != nil || cleanSecret == "" {
@@ -219,6 +223,9 @@ func (s *Store) updateGPTVaultRotated2FAByID(ctx context.Context, id, ownerID, e
 	payload, err := s.openGPTVault(ownerID, cleanEmail, nonce, cipher)
 	if err != nil {
 		return err
+	}
+	if payload.Password == "" && len(fallbackPassword) > 0 && fallbackPassword[0] != "" {
+		payload.Password = fallbackPassword[0]
 	}
 	payload.TOTPSecret = cleanSecret
 	if strings.TrimSpace(recoveryCode) != "" {
@@ -294,8 +301,12 @@ ORDER BY updated_at DESC, id DESC`, ownerID)
 			return
 		}
 		currentCode := ""
-		if has2FA {
-			if payload, err := s.store.openGPTVault(ownerID, email, nonce, cipher); err == nil && payload.TOTPSecret != "" {
+		totpSecret := ""
+		hasPassword := false
+		if payload, err := s.store.openGPTVault(ownerID, email, nonce, cipher); err == nil {
+			hasPassword = payload.Password != ""
+			if payload.TOTPSecret != "" {
+				totpSecret = payload.TOTPSecret
 				if code, err := totp.GenerateCode(payload.TOTPSecret, now); err == nil {
 					currentCode = code
 				}
@@ -310,7 +321,9 @@ ORDER BY updated_at DESC, id DESC`, ownerID)
 			"email":             email,
 			"note":              note,
 			"has_2fa":           has2FA,
+			"has_password":      hasPassword,
 			"has_recovery":      hasRecovery,
+			"totp_secret":       totpSecret,
 			"current_code":      currentCode,
 			"remaining_seconds": rem,
 			"last_rotated_at":   rotatedStr,
@@ -346,7 +359,7 @@ func (s *Server) handleUpsertGPTVaultAccounts(w http.ResponseWriter, r *http.Req
 		in.Email = strings.TrimSpace(in.Email)
 		in.TOTPSecret = strings.TrimSpace(in.TOTPSecret)
 		in.Note = strings.TrimSpace(in.Note)
-		if !looksLikeEmail(in.Email) || in.Password == "" {
+		if !looksLikeEmail(in.Email) || (in.Password == "" && in.TOTPSecret == "") {
 			return
 		}
 		if in.TOTPSecret != "" {
@@ -475,6 +488,7 @@ func (s *Server) handleRotateGPTVaultAccount(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req struct {
+		Password         string `json:"password"`
 		AlsoExtract      bool   `json:"also_extract"`
 		IncludeSensitive bool   `json:"include_sensitive"`
 		Headless         bool   `json:"headless"`
@@ -522,6 +536,14 @@ func (s *Server) handleRotateGPTVaultAccount(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, 500, "server_error", "internal_error", "解密账号凭据失败")
 		return
 	}
+	loginPassword := payload.Password
+	if loginPassword == "" {
+		loginPassword = req.Password
+	}
+	if loginPassword == "" {
+		writeAPIError(w, 400, "invalid_request_error", "missing_password", "该 2FA 条目未保存 GPT 登录密码，请先填写密码后再更换 2FA")
+		return
+	}
 
 	mode := codexModeRotate2FA
 	if req.AlsoExtract {
@@ -537,13 +559,13 @@ func (s *Server) handleRotateGPTVaultAccount(w http.ResponseWriter, r *http.Requ
 	}
 	job, err := s.codexJobs.startJobWithHook(s, ownerID, jobReq, []GPTAccountInput{{
 		Email:      email,
-		Password:   payload.Password,
+		Password:   loginPassword,
 		TOTPSecret: payload.TOTPSecret,
 		Note:       note,
 	}}, func(accEmail, newSecret, recoveryCode string) (bool, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := s.store.updateGPTVaultRotated2FAByID(ctx, id, ownerID, expectedVersion, accEmail, newSecret, recoveryCode); err != nil {
+		if err := s.store.updateGPTVaultRotated2FAByID(ctx, id, ownerID, expectedVersion, accEmail, newSecret, recoveryCode, loginPassword); err != nil {
 			return false, err
 		}
 		return true, nil

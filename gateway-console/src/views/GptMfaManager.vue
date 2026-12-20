@@ -1,32 +1,51 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument, Delete, Download, Key, Plus, Refresh, View } from '@element-plus/icons-vue'
+import { CopyDocument, Delete, Key, Plus, Refresh, Search, View } from '@element-plus/icons-vue'
 import {
   ApiError,
   api,
   consoleSession,
   type CodexJobSnapshot,
   type GPTVaultAccount,
-  type GPTVaultSecret,
-  type SubscriptionPool
+  type GPTVaultSecret
 } from '../api/client'
 
 const accounts = ref<GPTVaultAccount[]>([])
-const pools = ref<SubscriptionPool[]>([])
-const codexPools = computed(() => pools.value.filter(p => p.provider === 'codex_subscription'))
-const headlessOnly = computed(() => Boolean(consoleSession?.value?.browser_headless_only))
+const search = ref('')
 const loading = ref(false)
 const remaining = ref(30)
+const headlessOnly = computed(() => Boolean(consoleSession?.value?.browser_headless_only))
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 let unmounted = false
+let accountsReqSeq = 0
 
-// Smart paste box (auto-strips https://2fa.live/tok/ and irrelevant lines/columns)
+// Filtered authenticator cards
+const filteredAccounts = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  if (!q) return accounts.value
+  return accounts.value.filter(
+    item => item.email.toLowerCase().includes(q) || (item.note || '').toLowerCase().includes(q)
+  )
+})
+
+// Ring countdown geometry (Google Authenticator style 30s pie/ring)
+const RING_RADIUS = 15
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const ringDashOffset = computed(() => {
+  const ratio = Math.max(0, Math.min(1, remaining.value / 30))
+  return RING_CIRCUMFERENCE * (1 - ratio)
+})
+const countdownUrgent = computed(() => remaining.value <= 5)
+
+// Add 2FA modal (supports single form OR smart paste with https://2fa.live/tok/... stripping)
+const addDialog = ref(false)
+const addTab = ref<'single' | 'paste'>('single')
+const addForm = ref({ email: '', totp_secret: '', password: '', note: '' })
 const pasteText = ref('')
 const saving = ref(false)
 const previewing = ref(false)
 const parsePreview = ref<{ accounts: { email: string; has_password: boolean; has_2fa: boolean; totp_secret: string }[]; skipped: number; issues: string[] }>()
-let accountsReqSeq = 0
 let previewSeq = 0
 
 watch(pasteText, () => {
@@ -35,18 +54,23 @@ watch(pasteText, () => {
   parsePreview.value = undefined
 })
 
-// Action options for one-click rotate / extract
-const actionOpts = ref({
-  proxy: '',
-  pool_group_id: 0, // 0 = 自动写入默认 Codex 账号池；-1 = 仅导出不写入网关
-  also_extract: true,
-  include_sensitive: false,
-  show_browser: true
+watch(addDialog, open => {
+  if (!open) {
+    addForm.value = { email: '', totp_secret: '', password: '', note: '' }
+    pasteText.value = ''
+    parsePreview.value = undefined
+    previewSeq++
+    previewing.value = false
+  }
 })
-const exportingQuick = ref(false)
-const autoImporting = ref(false)
 
-// Secret / QR viewer dialog
+// Optional password prompt modal (only shown when rotating a 2FA-only entry without stored password)
+const rotatePwdDialog = ref(false)
+const rotatePwdTarget = ref<GPTVaultAccount>()
+const rotatePwdInput = ref('')
+const rotateProxy = ref('')
+
+// QR / detail modal
 const secretDialog = ref(false)
 const secretData = ref<GPTVaultSecret>()
 const secretLoading = ref(false)
@@ -66,7 +90,7 @@ watch(secretDialog, open => {
   }
 })
 
-// Live rotation / extraction job panel
+// Active 2FA rotation job state
 const activeJob = ref<CodexJobSnapshot>()
 const actionBusyId = ref<number | null>(null)
 const manualCode = ref('')
@@ -78,8 +102,6 @@ let pollEpoch = 0
 let pollFailCount = 0
 let jobLaunchSeq = 0
 
-const jobLaunching = computed(() => actionBusyId.value !== null || autoImporting.value)
-
 const jobActive = computed(() =>
   activeJob.value != null &&
   ['running', 'waiting_human', 'waiting_email_code'].includes(activeJob.value.status)
@@ -87,9 +109,9 @@ const jobActive = computed(() =>
 
 const statusLabels: Record<string, string> = {
   pending: '排队中',
-  running: '执行中',
+  running: '更换中',
   waiting_human: '等待人机验证',
-  waiting_email_code: '等待验证码',
+  waiting_email_code: '等待邮箱验证码',
   completed: '已完成',
   success: '成功',
   failed: '失败',
@@ -113,6 +135,12 @@ const statusTagType = (status: string): 'success' | 'warning' | 'danger' | 'info
   }
 }
 
+function formatCode(code: string): string {
+  const clean = (code || '').trim()
+  if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`
+  return clean || '--- ---'
+}
+
 async function loadAccounts() {
   const seq = ++accountsReqSeq
   loading.value = true
@@ -129,16 +157,6 @@ async function loadAccounts() {
     if (seq === accountsReqSeq) {
       loading.value = false
     }
-  }
-}
-
-async function loadPools() {
-  try {
-    const res = await api.subscriptionPools()
-    if (unmounted) return
-    pools.value = res.data
-  } catch {
-    // Non-fatal.
   }
 }
 
@@ -161,9 +179,42 @@ async function previewPaste() {
   }
 }
 
-async function saveFromPaste() {
-  if (!pasteText.value.trim() || saving.value) return
+async function submitAdd() {
+  if (saving.value) return
+  if (addTab.value === 'single') {
+    const email = addForm.value.email.trim()
+    const totp = addForm.value.totp_secret.trim()
+    const pwd = addForm.value.password
+    if (!email) {
+      ElMessage.warning('请输入账号邮箱')
+      return
+    }
+    if (!totp && !pwd) {
+      ElMessage.warning('请至少填写 2FA 密钥或登录密码')
+      return
+    }
+    saving.value = true
+    try {
+      await api.saveGPTVaultAccounts({
+        accounts: [{ email, totp_secret: totp, password: pwd, note: addForm.value.note.trim() }]
+      })
+      if (unmounted) return
+      addDialog.value = false
+      ElMessage.success('已添加到 2FA 管理')
+      await loadAccounts()
+    } catch (e) {
+      if (!unmounted) ElMessage.error((e as Error).message)
+    } finally {
+      saving.value = false
+    }
+    return
+  }
+
   const submittedText = pasteText.value
+  if (!submittedText.trim()) {
+    ElMessage.warning('请粘贴账号与 2FA 文本')
+    return
+  }
   saving.value = true
   try {
     const res = await api.saveGPTVaultAccounts({ raw_text: submittedText })
@@ -174,74 +225,13 @@ async function saveFromPaste() {
       pasteText.value = ''
       parsePreview.value = undefined
     }
-    ElMessage.success(`已加密保存 ${res.saved} 个 GPT 账号${res.skipped > 0 ? `（已自动忽略 ${res.skipped} 行无关信息或重复项）` : ''}`)
+    addDialog.value = false
+    ElMessage.success(`已添加 ${res.saved} 个 2FA 条目${res.skipped > 0 ? `（忽略 ${res.skipped} 行无关信息或重复项）` : ''}`)
     await loadAccounts()
   } catch (e) {
-    if (!unmounted) {
-      ElMessage.error((e as Error).message)
-    }
+    if (!unmounted) ElMessage.error((e as Error).message)
   } finally {
     saving.value = false
-  }
-}
-
-async function saveAndAutoImportFromPaste() {
-  if (!pasteText.value.trim() || jobLaunching.value || saving.value || jobActive.value) return
-  const submittedText = pasteText.value
-  const seq = ++jobLaunchSeq
-  autoImporting.value = true
-  try {
-    const targetPoolId = actionOpts.value.pool_group_id > 0 ? actionOpts.value.pool_group_id : 0
-    const autoAddToGateway = actionOpts.value.pool_group_id >= 0
-    const snap = await api.createCodexJob({
-      mode: 'extract',
-      batch_text: submittedText,
-      proxy: actionOpts.value.proxy.trim(),
-      headless: headlessOnly.value || !actionOpts.value.show_browser,
-      include_sensitive: actionOpts.value.include_sensitive,
-      keep_session: false,
-      save_to_vault: true,
-      auto_add_to_gateway: autoAddToGateway,
-      pool_group_id: targetPoolId
-    })
-    if (unmounted) return
-    if (pasteText.value === submittedText) {
-      previewSeq++
-      previewing.value = false
-      pasteText.value = ''
-      parsePreview.value = undefined
-    }
-    if (seq !== jobLaunchSeq) return
-    activeJob.value = snap
-    manualCode.value = ''
-    pollError.value = ''
-    startPolling(snap.id)
-    ElMessage.success(
-      autoAddToGateway
-        ? '已加密保存并启动全自动后台导入网关与生成 Sub2 / Cockpit 配置（无需手动登录）'
-        : '已加密保存并启动全自动后台提取 Sub2 / Cockpit 配置（仅导出，不写入网关）'
-    )
-    void loadAccounts()
-  } catch (e) {
-    if (!unmounted && seq === jobLaunchSeq) {
-      ElMessage.error((e as Error).message)
-    }
-  } finally {
-    autoImporting.value = false
-  }
-}
-
-async function quickExportStored(fmt: 'sub2api' | 'cockpit') {
-  if (exportingQuick.value) return
-  exportingQuick.value = true
-  try {
-    const res = await api.exportCodexAccounts(fmt)
-    downloadJson(res.json, fmt === 'sub2api' ? 'sub2api-gpt-accounts.json' : 'cockpit-tools-gpt-accounts.json')
-    ElMessage.success(`已导出本网关 ${res.count} 个 GPT 账号的 ${fmt === 'sub2api' ? 'Sub2API' : 'Cockpit Tools'} 配置`)
-  } catch (e) {
-    ElMessage.error((e as Error).message)
-  } finally {
-    exportingQuick.value = false
   }
 }
 
@@ -271,7 +261,7 @@ async function openSecret(row: GPTVaultAccount) {
 
 async function removeAccount(row: GPTVaultAccount) {
   try {
-    await ElMessageBox.confirm(`确认从 2FA 管理库移除「${row.email}」？此操作不会影响外部 GPT 账号本身。`, '移除账号', { type: 'warning' })
+    await ElMessageBox.confirm(`确认从 2FA 管理移除「${row.email}」？不会影响外部账号本身。`, '移除 2FA', { type: 'warning' })
   } catch {
     return
   }
@@ -284,9 +274,7 @@ async function removeAccount(row: GPTVaultAccount) {
     ElMessage.success('已移除')
     await loadAccounts()
   } catch (e) {
-    if (!unmounted) {
-      ElMessage.error((e as Error).message)
-    }
+    if (!unmounted) ElMessage.error((e as Error).message)
   }
 }
 
@@ -327,7 +315,7 @@ function startPolling(jobId: string) {
           if (activeJob.value?.id === jobId) {
             activeJob.value = { ...activeJob.value, status: 'failed', prompt: '' }
           }
-          pollError.value = '服务端任务已过期或不存在，请刷新账号列表确认状态。'
+          pollError.value = '服务端任务已过期或不存在。'
           ElMessage.warning(pollError.value)
           return
         }
@@ -351,63 +339,58 @@ function resumePolling() {
   startPolling(activeJob.value.id)
 }
 
-async function oneClickRotate(row: GPTVaultAccount) {
-  if (jobLaunching.value || jobActive.value) return
-  const seq = ++jobLaunchSeq
-  actionBusyId.value = row.id
-  try {
-    const targetPoolId = actionOpts.value.pool_group_id > 0 ? actionOpts.value.pool_group_id : 0
-    const autoAddToGateway = actionOpts.value.also_extract && actionOpts.value.pool_group_id >= 0
-    const snap = await api.rotateGPTVaultAccount(row.id, {
-      also_extract: actionOpts.value.also_extract,
-      include_sensitive: actionOpts.value.include_sensitive,
-      headless: headlessOnly.value || !actionOpts.value.show_browser,
-      proxy: actionOpts.value.proxy.trim(),
-      pool_group_id: actionOpts.value.also_extract ? targetPoolId : 0,
-      auto_add_to_gateway: autoAddToGateway
-    })
-    if (unmounted || seq !== jobLaunchSeq) return
-    activeJob.value = snap
-    manualCode.value = ''
-    pollError.value = ''
-    startPolling(snap.id)
-    ElMessage.success(`已启动「${row.email}」一键换绑新 2FA`)
-  } catch (e) {
-    if (!unmounted && seq === jobLaunchSeq) {
-      ElMessage.error((e as Error).message)
-    }
-  } finally {
-    if (actionBusyId.value === row.id) {
-      actionBusyId.value = null
-    }
+async function triggerRotate(row: GPTVaultAccount) {
+  if (actionBusyId.value !== null || jobActive.value) return
+  if (!row.has_password) {
+    rotatePwdTarget.value = row
+    rotatePwdInput.value = ''
+    rotatePwdDialog.value = true
+    return
   }
+  try {
+    await ElMessageBox.confirm(
+      `确认立即为「${row.email}」更换新的 2FA？网关将自动登录解绑旧 2FA、生成并校验新 2FA，完成后自动更新此卡片的密钥和验证码。`,
+      '更换新的 2FA',
+      { confirmButtonText: '开始更换', cancelButtonText: '取消', type: 'warning' }
+    )
+  } catch {
+    return
+  }
+  await executeRotate(row, '')
 }
 
-async function oneClickExtract(row: GPTVaultAccount) {
-  if (jobLaunching.value || jobActive.value) return
+async function confirmRotateWithPassword() {
+  const row = rotatePwdTarget.value
+  const pwd = rotatePwdInput.value
+  if (!row || !pwd) {
+    ElMessage.warning('请输入该 GPT 账号的登录密码')
+    return
+  }
+  rotatePwdDialog.value = false
+  rotatePwdInput.value = ''
+  await executeRotate(row, pwd)
+}
+
+async function executeRotate(row: GPTVaultAccount, password: string) {
+  if (actionBusyId.value !== null || jobActive.value) return
   const seq = ++jobLaunchSeq
   actionBusyId.value = row.id
   try {
-    const targetPoolId = actionOpts.value.pool_group_id > 0 ? actionOpts.value.pool_group_id : 0
-    const autoAddToGateway = actionOpts.value.pool_group_id >= 0
-    const snap = await api.extractGPTVaultAccount(row.id, {
-      include_sensitive: actionOpts.value.include_sensitive,
-      headless: headlessOnly.value || !actionOpts.value.show_browser,
-      keep_session: true,
-      proxy: actionOpts.value.proxy.trim(),
-      pool_group_id: targetPoolId,
-      auto_add_to_gateway: autoAddToGateway
+    const snap = await api.rotateGPTVaultAccount(row.id, {
+      password: password || undefined,
+      also_extract: false,
+      include_sensitive: false,
+      headless: headlessOnly.value,
+      proxy: rotateProxy.value.trim(),
+      pool_group_id: 0,
+      auto_add_to_gateway: false
     })
     if (unmounted || seq !== jobLaunchSeq) return
     activeJob.value = snap
     manualCode.value = ''
     pollError.value = ''
     startPolling(snap.id)
-    ElMessage.success(
-      autoAddToGateway
-        ? `已启动「${row.email}」提取配置并加入网关`
-        : `已启动「${row.email}」提取 Sub2 / Cockpit 配置（仅导出，不写入网关）`
-    )
+    ElMessage.success(`已开始为 ${row.email} 更换新的 2FA`)
   } catch (e) {
     if (!unmounted && seq === jobLaunchSeq) {
       ElMessage.error((e as Error).message)
@@ -428,9 +411,7 @@ async function sendInteractiveCode() {
     manualCode.value = ''
     ElMessage.success('验证码已提交')
   } catch (e) {
-    if (!unmounted) {
-      ElMessage.error((e as Error).message)
-    }
+    if (!unmounted) ElMessage.error((e as Error).message)
   } finally {
     submittingCode.value = false
   }
@@ -440,13 +421,9 @@ async function cancelJob() {
   if (!activeJob.value) return
   try {
     await api.cancelCodexJob(activeJob.value.id)
-    if (!unmounted) {
-      ElMessage.info('已发送取消指令')
-    }
+    if (!unmounted) ElMessage.info('已发送取消指令')
   } catch (e) {
-    if (!unmounted) {
-      ElMessage.error((e as Error).message)
-    }
+    if (!unmounted) ElMessage.error((e as Error).message)
   }
 }
 
@@ -461,19 +438,16 @@ async function clearJob() {
   } catch (e) {
     if (!(e instanceof ApiError && e.status === 404)) {
       if (!unmounted && activeJob.value?.id === id) {
-        ElMessage.error(`清除服务端任务失败，请重试：${(e as Error).message}`)
+        ElMessage.error(`关闭任务失败，请重试：${(e as Error).message}`)
       }
       return
     }
   } finally {
-    if (clearingJobId === id) {
-      clearingJobId = null
-    }
+    if (clearingJobId === id) clearingJobId = null
   }
   if (unmounted || activeJob.value?.id !== id) return
   activeJob.value = undefined
   pollError.value = ''
-  ElMessage.success('已清除任务结果')
 }
 
 async function copyText(text: string, label: string) {
@@ -486,55 +460,28 @@ async function copyText(text: string, label: string) {
   }
 }
 
-function downloadJson(content: string, filename: string) {
-  if (!content) return
-  const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(url)
-}
-
 onMounted(() => {
   void loadAccounts()
-  void loadPools()
   countdownTimer = setInterval(() => {
+    if (unmounted) return
     if (remaining.value > 1) {
       remaining.value--
     } else {
       remaining.value = 30
-      if (accounts.value.some(a => a.has_2fa)) {
-        void loadAccounts()
-      }
-    }
-    if (secretDialog.value && secretData.value && secretData.value.totp_secret) {
-      if (secretData.value.remaining_seconds > 1) {
-        secretData.value = {
-          ...secretData.value,
-          remaining_seconds: secretData.value.remaining_seconds - 1
-        }
-      } else if (secretAccountId !== null && !secretRefreshing) {
-        // Keep only a single in-flight refresh per open dialog so slow (>1s) networks still update cleanly (P2-08).
-        const refreshId = secretAccountId
-        const openSeq = secretReqSeq
+      void loadAccounts()
+      if (secretDialog.value && secretAccountId !== null && !secretRefreshing) {
+        const id = secretAccountId
+        const seq = secretReqSeq
         secretRefreshing = true
-        void api.getGPTVaultSecret(refreshId).then(fresh => {
-          if (!unmounted && openSeq === secretReqSeq && secretDialog.value && secretAccountId === refreshId) {
-            secretData.value = fresh
-            secretRefreshError.value = ''
-          }
-        }).catch(() => {
-          if (!unmounted && openSeq === secretReqSeq && secretDialog.value && secretAccountId === refreshId) {
-            secretRefreshError.value = '动态验证码已过期且自动刷新失败，请点击重新获取'
-          }
+        void api.getGPTVaultSecret(id).then(data => {
+          if (unmounted || seq !== secretReqSeq || !secretDialog.value || secretAccountId !== id) return
+          secretData.value = data
+          secretRefreshError.value = ''
+        }).catch(e => {
+          if (unmounted || seq !== secretReqSeq || !secretDialog.value || secretAccountId !== id) return
+          secretRefreshError.value = `动态码刷新失败：${(e as Error).message}`
         }).finally(() => {
-          if (openSeq === secretReqSeq) {
-            secretRefreshing = false
-          }
+          if (secretAccountId === id || !secretDialog.value) secretRefreshing = false
         })
       }
     }
@@ -561,204 +508,258 @@ onUnmounted(() => {
     <div class="page-heading">
       <div>
         <h1 id="gpt-2fa-heading">GPT 2FA 管理</h1>
-        <p>粘贴 GPT 账号密码与 2FA 即可<strong>全自动后台完成登录并默认添加到本网关</strong>（无需你手动登录），实时查看 6 位动态码，随时点一下导出 Sub2 / Cockpit 配置或一键换绑新 2FA。</p>
+        <p>实时查看每个 GPT 账号的 2FA 密钥与 6 位动态验证码，点击卡片按钮即可一键更换新的 2FA。</p>
       </div>
-      <div class="row-actions">
-        <el-button type="primary" plain :icon="Download" :loading="exportingQuick" title="导出当前网关全站已授权 Codex 账号的 Sub2API 配置" @click="quickExportStored('sub2api')">导出全站 Sub2API</el-button>
-        <el-button type="primary" plain :icon="Download" :loading="exportingQuick" title="导出当前网关全站已授权 Codex 账号的 Cockpit Tools 配置" @click="quickExportStored('cockpit')">导出全站 Cockpit</el-button>
-        <el-button :icon="Refresh" :loading="loading" @click="loadAccounts">刷新动态码</el-button>
+      <div class="header-actions">
+        <el-button type="primary" :icon="Plus" @click="addDialog = true">添加 2FA</el-button>
+        <el-button :icon="Refresh" :loading="loading" @click="loadAccounts">刷新</el-button>
       </div>
     </div>
 
-    <!-- Smart Paste Add Card -->
-    <section class="console-card section-card">
-      <h3>智能粘贴添加 GPT 账号</h3>
-      <p class="dim">直接粘贴整段文本即可，例如 <code>user@example.com----密码----https://2fa.live/tok/JBSWY3DPEHPK3PXP</code>。系统自动去掉 <code>https://2fa.live/tok/</code> 网址前缀及其他无关文字/列，只提取「邮箱 + 密码 + 2FA 密钥」并加密入库。</p>
-      <el-input
-        v-model="pasteText"
-        type="textarea"
-        :rows="4"
-        aria-label="智能粘贴 GPT 账号"
-        autocomplete="off"
-        spellcheck="false"
-        placeholder="粘贴一行或多行 GPT 账号信息，自动忽略无关网址与说明文本..."
-      />
-      <div class="toolbar-row">
-        <el-button type="primary" :loading="autoImporting" :disabled="!pasteText.trim() || jobActive || jobLaunching" @click="saveAndAutoImportFromPaste">全自动导入网关并生成 Sub2/Cockpit 配置</el-button>
-        <el-button :icon="Plus" :loading="saving" :disabled="!pasteText.trim()" @click="saveFromPaste">仅识别并加密保存到 2FA 库</el-button>
-        <el-button :loading="previewing" :disabled="!pasteText.trim()" @click="previewPaste">预览识别结果</el-button>
-      </div>
-      <div v-if="parsePreview" class="preview-box">
-        <p class="dim">已识别 {{ parsePreview.accounts.length }} 个账号，自动忽略 {{ parsePreview.skipped }} 行无关内容。</p>
-        <el-alert v-if="parsePreview.issues?.length" type="warning" :closable="false" :title="parsePreview.issues.join('；')" style="margin-bottom: 8px" />
-        <el-table v-if="parsePreview.accounts.length" :data="parsePreview.accounts" size="small">
-          <el-table-column prop="email" label="识别邮箱" min-width="180" />
-          <el-table-column label="密码" width="90"><template #default="{ row }">{{ row.has_password ? '已识别' : '缺失' }}</template></el-table-column>
-          <el-table-column label="2FA 密钥（已去网址）" min-width="200">
-            <template #default="{ row }"><code>{{ row.totp_secret || '无 2FA' }}</code></template>
-          </el-table-column>
-        </el-table>
-      </div>
-    </section>
-
-    <!-- Execution Options -->
-    <section class="console-card section-card">
-      <div class="opts-grid">
-        <el-input v-model="actionOpts.proxy" aria-label="2FA 管理出站代理" placeholder="可选出站代理，如 http://127.0.0.1:7890" autocomplete="off" />
-        <el-select v-model="actionOpts.pool_group_id" aria-label="同步导入 Sakura 分组" style="width: 100%">
-          <el-option :value="0" label="默认：自动加入 Codex 池" />
-          <el-option v-for="pool in codexPools" :key="pool.id" :value="pool.id" :label="`写入分组：${pool.name}`" />
-          <el-option :value="-1" label="仅导出，不写入网关" />
-        </el-select>
-      </div>
-      <div class="option-checks">
-        <el-checkbox v-model="actionOpts.also_extract">一键换绑 2FA 时同步提取最新 Sub2API / Cockpit Tools 配置</el-checkbox>
-        <el-checkbox v-model="actionOpts.include_sensitive">Cockpit Tools 导出附带密码与新 2FA 密钥</el-checkbox>
-        <el-checkbox v-model="actionOpts.show_browser" :disabled="headlessOnly">
-          {{ headlessOnly ? '无头容器模式（服务端已强制无头 Chromium）' : '显示浏览器窗口（推荐，便于处理人机验证）' }}
-        </el-checkbox>
-      </div>
-    </section>
-
-    <!-- Managed Accounts Table -->
-    <section class="console-card section-card">
-      <div class="table-head">
-        <h3>已托管 GPT 账号（{{ accounts.length }}）</h3>
-        <span class="dim">验证码刷新倒计时：<strong>{{ remaining }}s</strong></span>
-      </div>
-      <el-table v-loading="loading" :data="accounts" empty-text="暂无已保存的 GPT 账号，请在上方粘贴添加">
-        <el-table-column prop="email" label="GPT 邮箱" min-width="200" />
-        <el-table-column label="实时 6 位 2FA" min-width="175">
-          <template #default="{ row }">
-            <div v-if="row.has_2fa && row.current_code" class="code-cell">
-              <strong class="totp-digits">{{ row.current_code.slice(0, 3) }} {{ row.current_code.slice(3) }}</strong>
-              <el-button link type="primary" :icon="CopyDocument" @click="copyText(row.current_code, '2FA 验证码')">复制</el-button>
-            </div>
-            <span v-else class="dim">未绑定 2FA</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="状态" width="120">
-          <template #default="{ row }">
-            <el-tag size="small" :type="row.has_2fa ? 'success' : 'info'">{{ row.has_2fa ? '已开启 2FA' : '无 2FA' }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="上次换绑" min-width="160">
-          <template #default="{ row }">{{ row.last_rotated_at ? new Date(row.last_rotated_at).toLocaleString() : '—' }}</template>
-        </el-table-column>
-        <el-table-column label="操作" min-width="270">
-          <template #default="{ row }">
-            <div class="row-actions">
-              <el-button type="primary" size="small" :icon="Key" :loading="actionBusyId === row.id" :disabled="jobActive || jobLaunching" @click="oneClickRotate(row)">一键换绑 2FA</el-button>
-              <el-button size="small" :icon="View" @click="openSecret(row)">密钥/码</el-button>
-              <el-button size="small" :loading="actionBusyId === row.id" :disabled="jobActive || jobLaunching" @click="oneClickExtract(row)">提取配置</el-button>
-              <el-button link type="danger" :icon="Delete" @click="removeAccount(row)">删除</el-button>
-            </div>
-          </template>
-        </el-table-column>
-      </el-table>
-    </section>
-
-    <!-- Live Job Monitor -->
-    <section v-if="activeJob" class="console-card section-card" aria-live="polite">
-      <div class="table-head">
+    <!-- Active 2FA Rotation Progress Banner (only visible while rotating or right after rotation) -->
+    <section v-if="activeJob" class="console-card job-card" aria-live="polite">
+      <div class="job-head">
         <div class="job-title">
-          <h3>当前任务 · {{ activeJob.mode === 'extract' ? '提取配置' : '一键换绑新 2FA' }}</h3>
-          <el-tag :type="statusTagType(activeJob.status)">{{ statusLabels[activeJob.status] || activeJob.status }}</el-tag>
+          <strong>正在更换新的 2FA</strong>
+          <el-tag size="small" :type="statusTagType(activeJob.status)">{{ statusLabels[activeJob.status] || activeJob.status }}</el-tag>
         </div>
-        <div class="row-actions">
+        <div class="header-actions">
           <el-button v-if="jobActive" type="danger" plain size="small" @click="cancelJob">取消</el-button>
-          <el-button v-else :icon="Delete" size="small" @click="clearJob">清除结果</el-button>
+          <el-button v-else size="small" @click="clearJob">关闭</el-button>
         </div>
       </div>
 
-      <el-alert v-if="pollError" type="warning" show-icon :closable="false" style="margin-bottom: 12px">
+      <el-alert v-if="pollError" type="warning" show-icon :closable="false" style="margin-bottom: 10px">
         <template #title>
-          <div class="row-actions">
+          <div class="header-actions">
             <span>{{ pollError }}</span>
             <el-button v-if="jobActive" size="small" type="primary" plain @click="resumePolling">恢复轮询</el-button>
           </div>
         </template>
       </el-alert>
 
-      <el-alert v-if="activeJob.status === 'waiting_human'" type="warning" show-icon :closable="false" :title="activeJob.prompt || '请在浏览器窗口完成人机验证'" style="margin-bottom: 12px" />
-      <div v-if="activeJob.status === 'waiting_email_code'" style="margin-bottom: 12px">
+      <el-alert v-if="activeJob.status === 'waiting_human'" type="warning" show-icon :closable="false" :title="activeJob.prompt || '请在浏览器窗口完成人机验证'" style="margin-bottom: 10px" />
+      <div v-if="activeJob.status === 'waiting_email_code'" style="margin-bottom: 10px">
         <el-alert type="warning" show-icon :closable="false" :title="activeJob.prompt || '请输入邮箱验证码'" />
-        <div class="toolbar-row">
+        <div class="inline-row" style="margin-top: 8px">
           <el-input v-model="manualCode" placeholder="输入 6 位邮箱验证码" maxlength="12" @keyup.enter="sendInteractiveCode" />
-          <el-button type="primary" :loading="submittingCode" :disabled="!manualCode.trim()" @click="sendInteractiveCode">提交验证码</el-button>
+          <el-button type="primary" :loading="submittingCode" :disabled="!manualCode.trim()" @click="sendInteractiveCode">提交</el-button>
         </div>
       </div>
 
-      <el-table :data="activeJob.results" size="small" style="margin-bottom: 14px">
-        <el-table-column prop="email" label="GPT 邮箱" min-width="180" />
-        <el-table-column label="状态" width="110">
-          <template #default="{ row }"><el-tag size="small" :type="statusTagType(row.status)">{{ statusLabels[row.status] || row.status }}</el-tag></template>
-        </el-table-column>
-        <el-table-column prop="step" label="当前步骤" min-width="150" />
-        <el-table-column prop="message" label="说明" min-width="180" show-overflow-tooltip />
-      </el-table>
-
-      <div
-        v-for="res in activeJob.results.filter(r => r.new_totp_secret)"
-        :key="res.email"
-        :class="['new-2fa-card', { 'new-2fa-card-warn': res.vault_saved === false }]"
-      >
-        <div class="new-2fa-info">
-          <h4 v-if="res.vault_saved === true">新 GPT 2FA 已生效并自动回写加密库（{{ res.email }}）</h4>
-          <h4 v-else-if="res.vault_saved === false">警告：新 GPT 2FA 已在外部生效，但回写加密库失败（{{ res.email }}）</h4>
-          <h4 v-else>新 GPT 2FA 已在外部生效（{{ res.email }}）</h4>
-          <p v-if="res.vault_saved === false" class="warn-text">
-            请立即复制或扫码备份下方新密钥，避免清除任务后丢失！原因：{{ res.vault_error || '数据库写入失败' }}
-          </p>
-          <div class="secret-line">
-            <code>{{ res.new_totp_secret }}</code>
-            <el-button size="small" :icon="CopyDocument" @click="copyText(res.new_totp_secret || '', '新 2FA 密钥')">复制密钥</el-button>
-          </div>
-          <div v-if="res.recovery_code" class="secret-line" style="margin-top: 8px">
-            <span>恢复码：</span>
-            <code>{{ res.recovery_code }}</code>
-            <el-button size="small" :icon="CopyDocument" @click="copyText(res.recovery_code || '', '恢复码')">复制恢复码</el-button>
-          </div>
+      <div v-for="res in activeJob.results" :key="res.email" class="job-row">
+        <div class="job-row-meta">
+          <strong>{{ res.email }}</strong>
+          <el-tag size="small" :type="statusTagType(res.status)">{{ statusLabels[res.status] || res.status }}</el-tag>
+          <span class="dim">{{ res.step }}</span>
+          <span v-if="res.message" class="dim">· {{ res.message }}</span>
         </div>
-        <img v-if="res.qr_data_url" :src="res.qr_data_url" width="160" height="160" alt="新 GPT 2FA 二维码" class="qr-img" />
-      </div>
 
-      <div v-if="activeJob.sub2api_json || activeJob.cockpit_json" class="exports-grid">
-        <div v-if="activeJob.sub2api_json" class="export-block">
-          <div class="table-head">
-            <strong>Sub2API 导入配置</strong>
-            <div class="row-actions">
-              <el-button size="small" type="primary" :icon="CopyDocument" @click="copyText(activeJob.sub2api_json || '', 'Sub2API 配置')">复制</el-button>
-              <el-button size="small" :icon="Download" @click="downloadJson(activeJob.sub2api_json || '', 'sub2api-gpt-accounts.json')">下载</el-button>
+        <div
+          v-if="res.new_totp_secret"
+          :class="['new-2fa-banner', { 'new-2fa-banner-warn': res.vault_saved === false }]"
+        >
+          <div class="new-2fa-text">
+            <div class="new-2fa-heading">
+              <strong v-if="res.vault_saved === false">新 2FA 已生效但回写失败（请立即复制备份）</strong>
+              <strong v-else>新 2FA 已生效并自动更新到下方卡片</strong>
+            </div>
+            <div class="secret-line">
+              <code>{{ res.new_totp_secret }}</code>
+              <el-button size="small" :icon="CopyDocument" @click="copyText(res.new_totp_secret || '', '新 2FA 密钥')">复制新密钥</el-button>
+            </div>
+            <div v-if="res.recovery_code" class="secret-line" style="margin-top: 6px">
+              <span class="dim">恢复码：</span>
+              <code>{{ res.recovery_code }}</code>
+              <el-button size="small" :icon="CopyDocument" @click="copyText(res.recovery_code || '', '恢复码')">复制恢复码</el-button>
             </div>
           </div>
-          <el-input :model-value="activeJob.sub2api_json" type="textarea" :rows="6" readonly />
-        </div>
-        <div v-if="activeJob.cockpit_json" class="export-block">
-          <div class="table-head">
-            <strong>Cockpit Tools 导入配置</strong>
-            <div class="row-actions">
-              <el-button size="small" type="primary" :icon="CopyDocument" @click="copyText(activeJob.cockpit_json || '', 'Cockpit 配置')">复制</el-button>
-              <el-button size="small" :icon="Download" @click="downloadJson(activeJob.cockpit_json || '', 'cockpit-gpt-accounts.json')">下载</el-button>
-            </div>
-          </div>
-          <el-input :model-value="activeJob.cockpit_json" type="textarea" :rows="6" readonly />
+          <img v-if="res.qr_data_url" :src="res.qr_data_url" width="128" height="128" alt="新 GPT 2FA 二维码" class="qr-img" />
         </div>
       </div>
-
-      <details v-if="activeJob.logs.length" style="margin-top: 12px" open>
-        <summary>执行日志（{{ activeJob.logs.length }} 条）</summary>
-        <pre class="log-pre">{{ activeJob.logs.map(l => `[${l.at}] ${l.message}`).join('\n') }}</pre>
-      </details>
     </section>
 
-    <!-- Secret & QR Modal -->
-    <el-dialog v-model="secretDialog" title="GPT 2FA 密钥与二维码" width="min(480px, 94vw)" destroy-on-close>
+    <!-- Search & Global Countdown Bar -->
+    <div v-if="accounts.length > 0" class="filter-bar">
+      <el-input
+        v-model="search"
+        :prefix-icon="Search"
+        placeholder="搜索 GPT 邮箱或备注..."
+        aria-label="搜索 2FA 账号"
+        clearable
+        class="search-input"
+      />
+      <div class="countdown-pill" :class="{ urgent: countdownUrgent }">
+        <span>共 {{ filteredAccounts.length }} 个 2FA</span>
+        <span class="sep">·</span>
+        <span>{{ remaining }}s 后刷新验证码</span>
+      </div>
+    </div>
+
+    <!-- Google Authenticator Rectangular Card Grid -->
+    <div v-loading="loading" class="auth-grid-wrap">
+      <div v-if="filteredAccounts.length === 0 && !loading" class="console-card empty-box">
+        <p class="empty-title">{{ accounts.length === 0 ? '暂无 2FA 账号' : '没有匹配的账号' }}</p>
+        <p class="dim">
+          {{ accounts.length === 0 ? '在「GPT 账号工具」导入或换绑的账号会自动出现在这里，也可以点击右上角「添加 2FA」手动录入。' : '请更换关键词重试。' }}
+        </p>
+        <el-button v-if="accounts.length === 0" type="primary" :icon="Plus" @click="addDialog = true">添加 2FA</el-button>
+      </div>
+
+      <div v-else class="auth-grid">
+        <article v-for="item in filteredAccounts" :key="item.id" class="auth-card">
+          <header class="auth-card-head">
+            <div class="auth-identity">
+              <strong class="auth-email" :title="item.email">{{ item.email }}</strong>
+              <span v-if="item.note" class="auth-note">{{ item.note }}</span>
+            </div>
+            <div class="auth-icon-actions">
+              <el-button text circle size="small" :icon="View" title="查看二维码与恢复码" aria-label="查看二维码" @click="openSecret(item)" />
+              <el-button text circle size="small" type="danger" :icon="Delete" title="移除 2FA" aria-label="移除 2FA" @click="removeAccount(item)" />
+            </div>
+          </header>
+
+          <!-- Authenticator OTP Row -->
+          <div class="auth-otp-row">
+            <button
+              v-if="item.has_2fa && item.current_code"
+              type="button"
+              class="otp-button"
+              title="点击复制 6 位验证码"
+              @click="copyText(item.current_code, '验证码')"
+            >
+              <span class="otp-digits" :class="{ urgent: countdownUrgent }">{{ formatCode(item.current_code) }}</span>
+              <span class="otp-copy-hint">点击复制</span>
+            </button>
+            <div v-else class="otp-empty">未绑定 2FA</div>
+
+            <div v-if="item.has_2fa && item.current_code" class="ring-timer" :class="{ urgent: countdownUrgent }" :title="`剩余 ${remaining} 秒`">
+              <svg viewBox="0 0 36 36" width="38" height="38" aria-hidden="true">
+                <circle class="ring-track" cx="18" cy="18" :r="RING_RADIUS" />
+                <circle
+                  class="ring-progress"
+                  cx="18"
+                  cy="18"
+                  :r="RING_RADIUS"
+                  :stroke-dasharray="RING_CIRCUMFERENCE"
+                  :stroke-dashoffset="ringDashOffset"
+                />
+              </svg>
+              <span class="ring-seconds">{{ remaining }}</span>
+            </div>
+          </div>
+
+          <!-- 2FA Secret Row -->
+          <div class="auth-secret-box">
+            <span class="secret-tag">2FA</span>
+            <code v-if="item.totp_secret" class="secret-value" :title="item.totp_secret">{{ item.totp_secret }}</code>
+            <span v-else class="dim" style="flex: 1">尚未设置密钥</span>
+            <el-button
+              v-if="item.totp_secret"
+              link
+              type="primary"
+              size="small"
+              :icon="CopyDocument"
+              aria-label="复制 2FA 密钥"
+              @click="copyText(item.totp_secret, '2FA 密钥')"
+            >复制</el-button>
+          </div>
+
+          <!-- Rotate 2FA Footer -->
+          <footer class="auth-card-foot">
+            <el-button
+              type="primary"
+              plain
+              size="small"
+              class="rotate-btn"
+              :icon="Key"
+              :loading="actionBusyId === item.id"
+              :disabled="jobActive || actionBusyId !== null"
+              @click="triggerRotate(item)"
+            >{{ item.has_2fa ? '更换新的 2FA' : '绑定新的 2FA' }}</el-button>
+          </footer>
+        </article>
+      </div>
+    </div>
+
+    <!-- Add 2FA Dialog -->
+    <el-dialog v-model="addDialog" title="添加 GPT 2FA" width="min(520px, 94vw)" destroy-on-close>
+      <el-tabs v-model="addTab">
+        <el-tab-pane label="单个添加" name="single">
+          <el-form label-position="top" @submit.prevent="submitAdd">
+            <el-form-item label="GPT 邮箱" required>
+              <el-input v-model="addForm.email" placeholder="user@example.com" autocomplete="off" />
+            </el-form-item>
+            <el-form-item label="2FA 密钥（支持 Base32、otpauth:// 或 https://2fa.live/tok/... 自动去网址）" required>
+              <el-input v-model="addForm.totp_secret" placeholder="例如 JBSWY3DPEHPK3PXP 或 https://2fa.live/tok/JBSWY3DPEHPK3PXP" autocomplete="off" />
+            </el-form-item>
+            <el-form-item label="GPT 密码（可选，填了以后可直接点一下更换新 2FA）">
+              <el-input v-model="addForm.password" type="password" show-password autocomplete="new-password" placeholder="可选，AES-256-GCM 加密保存" />
+            </el-form-item>
+            <el-form-item label="备注（可选）">
+              <el-input v-model="addForm.note" placeholder="例如 主号 / Plus" maxlength="64" />
+            </el-form-item>
+          </el-form>
+        </el-tab-pane>
+
+        <el-tab-pane label="批量粘贴" name="paste">
+          <p class="dim" style="margin: 0 0 8px">
+            直接粘贴整段文本，例如 <code>user@example.com----密码----https://2fa.live/tok/JBSWY3DPEHPK3PXP</code>，自动忽略网址与无关文字。
+          </p>
+          <el-input
+            v-model="pasteText"
+            type="textarea"
+            :rows="5"
+            aria-label="智能粘贴 GPT 2FA"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="粘贴一行或多行账号文本..."
+          />
+          <div style="margin-top: 8px">
+            <el-button size="small" :loading="previewing" :disabled="!pasteText.trim()" @click="previewPaste">预览识别结果</el-button>
+          </div>
+          <div v-if="parsePreview" style="margin-top: 10px">
+            <p class="dim" style="margin: 0 0 6px">已识别 {{ parsePreview.accounts.length }} 个，忽略 {{ parsePreview.skipped }} 行。</p>
+            <el-alert v-if="parsePreview.issues?.length" type="warning" :closable="false" :title="parsePreview.issues.join('；')" />
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+      <template #footer>
+        <el-button @click="addDialog = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="submitAdd">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Password Prompt Dialog (only if rotating an entry without saved password) -->
+    <el-dialog v-model="rotatePwdDialog" title="输入密码以更换 2FA" width="min(420px, 94vw)" destroy-on-close>
+      <p class="dim" style="margin-top: 0">
+        账号 <strong>{{ rotatePwdTarget?.email }}</strong> 尚未保存登录密码，输入密码后网关将自动完成 2FA 更换并加密保存。
+      </p>
+      <el-input
+        v-model="rotatePwdInput"
+        type="password"
+        show-password
+        autocomplete="new-password"
+        placeholder="输入 GPT 登录密码"
+        @keyup.enter="confirmRotateWithPassword"
+      />
+      <template #footer>
+        <el-button @click="rotatePwdDialog = false">取消</el-button>
+        <el-button type="primary" :disabled="!rotatePwdInput" @click="confirmRotateWithPassword">开始更换 2FA</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- QR & Recovery Code Detail Dialog -->
+    <el-dialog v-model="secretDialog" title="2FA 二维码与详情" width="min(460px, 94vw)" destroy-on-close>
       <div v-loading="secretLoading">
         <template v-if="secretData">
-          <p><strong>账号：</strong>{{ secretData.email }}</p>
+          <p style="margin-top: 0"><strong>账号：</strong>{{ secretData.email }}</p>
           <template v-if="secretData.totp_secret">
-            <p><strong>当前 6 位验证码：</strong><span class="totp-digits">{{ secretData.code }}</span>（剩余 {{ secretData.remaining_seconds }}s）</p>
+            <p>
+              <strong>当前验证码：</strong>
+              <span class="otp-digits-inline">{{ formatCode(secretData.code || '') }}</span>
+              <span class="dim">（剩余 {{ secretData.remaining_seconds }}s）</span>
+            </p>
             <el-alert v-if="secretRefreshError" type="warning" :closable="false" :title="secretRefreshError" style="margin-bottom: 10px" />
             <div class="secret-line" style="margin-bottom: 12px">
               <code>{{ secretData.totp_secret }}</code>
@@ -766,9 +767,10 @@ onUnmounted(() => {
             </div>
             <img v-if="secretData.qr_data_url" :src="secretData.qr_data_url" width="200" height="200" alt="GPT 2FA 二维码" class="qr-img" style="display:block;margin:10px auto" />
           </template>
-          <p v-else class="dim">该账号尚未绑定 2FA，可点击「一键换绑 2FA」直接开启绑定。</p>
+          <p v-else class="dim">尚未绑定 2FA，可点击卡片上的「绑定新的 2FA」开启。</p>
           <div v-if="secretData.recovery_code" class="secret-line" style="margin-top: 10px">
-            <span>恢复码：</span><code>{{ secretData.recovery_code }}</code>
+            <span class="dim">恢复码：</span>
+            <code>{{ secretData.recovery_code }}</code>
             <el-button size="small" :icon="CopyDocument" @click="copyText(secretData.recovery_code, '恢复码')">复制</el-button>
           </div>
         </template>
@@ -779,33 +781,134 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.section-card { padding: 18px 20px; margin-bottom: 16px; }
-.section-card h3 { margin: 0 0 8px; }
-.toolbar-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-.preview-box { margin-top: 14px; }
-.opts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 10px; }
-.option-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; }
-.table-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
-.job-title { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.code-cell { display: flex; align-items: center; gap: 8px; }
-.totp-digits { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 16px; letter-spacing: 1px; color: var(--el-color-primary); }
-.row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.new-2fa-card { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding: 14px; border: 1px solid var(--el-color-success-light-5); background: var(--el-color-success-light-9); border-radius: 10px; margin-bottom: 12px; }
-.new-2fa-card-warn { border-color: var(--el-color-danger-light-3); background: var(--el-color-danger-light-9); }
-.warn-text { margin: 0 0 8px; color: var(--el-color-danger); font-size: 13px; }
-.new-2fa-info { flex: 1 1 260px; min-width: 0; }
-.new-2fa-info h4 { margin: 0 0 8px; }
+.header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.inline-row { display: flex; gap: 8px; align-items: center; }
+
+.filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.search-input { width: min(320px, 100%); }
+.countdown-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--el-fill-color-light); font-size: 13px; color: var(--el-text-color-secondary); }
+.countdown-pill.urgent { color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
+.countdown-pill .sep { opacity: 0.5; }
+
+.auth-grid-wrap { min-height: 180px; }
+.auth-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
+
+.auth-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-light);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  min-width: 0;
+}
+.auth-card:hover {
+  border-color: var(--el-color-primary-light-5);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.07);
+}
+
+.auth-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.auth-identity { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.auth-email { font-size: 15px; font-weight: 600; color: var(--el-text-color-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.auth-note { display: inline-block; width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 1px 8px; border-radius: 999px; background: var(--el-fill-color); color: var(--el-text-color-secondary); }
+.auth-icon-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+
+.auth-otp-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; }
+.otp-button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 4px 8px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+.otp-button:hover { background: var(--el-fill-color-light); }
+.otp-digits {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: 2px;
+  color: var(--el-color-primary);
+}
+.otp-digits.urgent { color: var(--el-color-danger); }
+.otp-digits-inline {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  color: var(--el-color-primary);
+}
+.otp-copy-hint { font-size: 11px; color: var(--el-text-color-secondary); }
+.otp-empty { font-size: 14px; color: var(--el-text-color-secondary); padding: 10px 0; }
+
+.ring-timer { position: relative; width: 38px; height: 38px; flex-shrink: 0; color: var(--el-color-primary); }
+.ring-timer.urgent { color: var(--el-color-danger); }
+.ring-timer svg { transform: rotate(-90deg); display: block; }
+.ring-track { fill: none; stroke: var(--el-border-color-lighter); stroke-width: 3.2; }
+.ring-progress { fill: none; stroke: currentColor; stroke-width: 3.2; stroke-linecap: round; transition: stroke-dashoffset 0.35s linear; }
+.ring-seconds { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.auth-secret-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--el-fill-color-lighter);
+  border: 1px solid var(--el-border-color-extra-light);
+  min-width: 0;
+}
+.secret-tag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary);
+  flex-shrink: 0;
+}
+.secret-value {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  color: var(--el-text-color-regular);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-card-foot { padding-top: 2px; }
+.rotate-btn { width: 100%; }
+
+.empty-box { padding: 40px 24px; text-align: center; }
+.empty-title { font-size: 16px; font-weight: 600; margin: 0 0 6px; }
+
+.job-card { padding: 16px 18px; margin-bottom: 16px; }
+.job-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }
+.job-title { display: flex; align-items: center; gap: 8px; }
+.job-row { display: flex; flex-direction: column; gap: 8px; }
+.job-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.new-2fa-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--el-color-success-light-5); background: var(--el-color-success-light-9); }
+.new-2fa-banner-warn { border-color: var(--el-color-danger-light-3); background: var(--el-color-danger-light-9); }
+.new-2fa-text { flex: 1 1 240px; min-width: 0; }
+.new-2fa-heading { margin-bottom: 8px; font-size: 14px; }
 .secret-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .secret-line code { padding: 4px 8px; border-radius: 6px; background: var(--el-bg-color); border: 1px solid var(--el-border-color); font-size: 13px; overflow-wrap: anywhere; }
 .qr-img { border-radius: 8px; background: #fff; padding: 6px; border: 1px solid var(--el-border-color); }
-.exports-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.export-block { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 12px; min-width: 0; }
-.log-pre { margin: 8px 0 0; max-height: 200px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: var(--el-fill-color-light); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-@media (max-width: 820px) {
-  .opts-grid, .exports-grid { grid-template-columns: 1fr; }
-}
 @media (max-width: 480px) {
-  .section-card { padding: 14px; }
+  .auth-grid { grid-template-columns: 1fr; }
+  .auth-card { padding: 15px 16px; }
+  .otp-digits { font-size: 28px; }
 }
 </style>

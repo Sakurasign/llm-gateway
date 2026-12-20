@@ -35,12 +35,9 @@ const adminNavigation = [
 const userNavigation = [{ label: '工作台', links: [
   { path: '/portal/dashboard', label: '仪表盘', icon: DataBoard },
   { path: '/portal/keys', label: 'API 密钥', icon: Key },
-  { path: '/portal/usage', label: '使用记录', icon: DataAnalysis },
-  { path: '/portal/security', label: '两步验证', icon: Key }
+  { path: '/portal/usage', label: '使用记录', icon: DataAnalysis }
 ] }]
-const userLinks = computed(() => userNavigation.map(group => ({ ...group,
-  links: group.links.filter(link => link.path !== '/portal/security' || consoleSession.value?.portal_mfa)
-})))
+const userLinks = computed(() => userNavigation)
 const navigation = computed(() => canManage.value ? [...userLinks.value, ...adminNavigation.map(group => ({
   ...group, links: group.links.filter(link => link.path !== '/reconciliation' || canReconcile.value)
 }))] : userLinks.value)

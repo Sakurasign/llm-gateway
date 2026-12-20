@@ -34,7 +34,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/portal/login', redirect: '/login' },
   { path: '/portal', redirect: '/portal/dashboard' },
   { path: '/portal/dashboard', name: 'portal-dashboard', component: Portal, meta: { portal: true } },
-  { path: '/portal/security', component: () => import('./views/Security.vue'), meta: { portal: true } },
+  { path: '/portal/security', redirect: '/portal/dashboard' },
   { path: '/portal/keys', name: 'portal-keys', component: Portal, meta: { portal: true } },
   { path: '/portal/usage', name: 'portal-usage', component: Portal, meta: { portal: true } },
   { path: '/groups', component: Groups },

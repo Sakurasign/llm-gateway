@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Delete, Download, Key, Refresh, Upload } from '@element-plus/icons-vue'
 import {
@@ -12,6 +13,7 @@ import {
   type SubscriptionPool
 } from '../api/client'
 
+const router = useRouter()
 const activeTab = ref<'extract' | 'transfer'>('extract')
 const pools = ref<SubscriptionPool[]>([])
 const codexPools = computed(() => pools.value.filter(p => p.provider === 'codex_subscription'))
@@ -29,7 +31,7 @@ const form = ref({
   pool_group_id: 0, // 0 = 自动写入默认 Codex 账号池（若无则自动创建）；-1 = 仅导出不写入网关
   rotate_2fa: false,
   keep_session: true,
-  save_to_vault: false,
+  save_to_vault: true,
   show_browser: true,
   include_sensitive: false
 })
@@ -464,7 +466,7 @@ onUnmounted(() => {
     <div class="page-heading">
       <div>
         <h1 id="codex-tools-heading">GPT 账号工具</h1>
-        <p>只需粘贴 GPT 邮箱、密码与 2FA，<strong>网关全自动后台完成登录授权（无需你手动登录）</strong>，默认先自动添加到本网关 Codex 账号池，并可直接一键导出 Sub2API / Cockpit Tools 配置文件。</p>
+        <p>输入或粘贴 GPT 账号、密码与 2FA，<strong>自动导入网关 Codex 账号池</strong>，可选同时自动更换新的 2FA（新 2FA 自动显示并同步到「GPT 2FA 管理」），完成后可直接导出 <strong>Sub2API</strong> 与 <strong>Cockpit Tools</strong> 配置文件。</p>
       </div>
       <div class="export-actions">
         <el-button type="primary" plain :icon="Download" :loading="exporting" title="导出当前网关全站已授权 Codex 账号的 Sub2API 配置" @click="quickExportStored('sub2api')">导出全站 Sub2API</el-button>
@@ -537,24 +539,24 @@ onUnmounted(() => {
 
             <div class="option-panel">
               <el-checkbox v-model="form.rotate_2fa">
-                <strong>同时全自动更换 2FA（后台自动完成，免人工登录）</strong>
-                <span class="dim"> — 后台自动解绑旧 2FA、绑定新 2FA 生成二维码并完成账号导入</span>
+                <strong>同时自动更换新的 2FA</strong>
+                <span class="dim"> — 后台自动解绑旧 2FA、绑定新 2FA 并展示新密钥与二维码，同时自动更新到「GPT 2FA 管理」</span>
               </el-checkbox>
+              <el-checkbox v-model="form.save_to_vault">自动同步保存到「GPT 2FA 管理」（默认开启，可在验证器页查看动态码和更换 2FA）</el-checkbox>
+              <el-checkbox v-model="form.include_sensitive">Cockpit Tools 导出附带密码与 2FA 密钥</el-checkbox>
               <el-checkbox v-if="inputMode === 'single' && !form.rotate_2fa" v-model="form.keep_session">
                 完成后保留后台会话 5 分钟（方便稍后点一下直接换绑 2FA）
               </el-checkbox>
-              <el-checkbox v-model="form.save_to_vault">同步加密保存到「GPT 2FA 管理」页（后续可随时一键换绑新 2FA 或查看动态码）</el-checkbox>
-              <el-checkbox v-model="form.include_sensitive">Cockpit Tools 配置附带密码与 2FA 密钥</el-checkbox>
               <el-checkbox v-model="form.show_browser" :disabled="headlessOnly">
-                {{ headlessOnly ? '无头容器模式（服务端已强制无头 Chromium）' : '后台自动运行时显示浏览器画面（方便仅在遇人机验证时点一下）' }}
+                {{ headlessOnly ? '无头容器模式（服务端已强制无头 Chromium）' : '后台运行时显示浏览器窗口（遇人机验证时便于手动点一下）' }}
               </el-checkbox>
             </div>
 
             <div class="action-bar">
               <el-button type="primary" native-type="submit" :loading="starting" :disabled="jobActive">
-                {{ form.rotate_2fa ? '全自动添加网关、换绑 2FA 并生成配置' : '全自动添加到网关并生成 Sub2 / Cockpit 配置' }}
+                {{ form.rotate_2fa ? '自动导入网关并更换新 2FA' : '自动导入网关并生成导出配置' }}
               </el-button>
-              <span class="dim">{{ form.save_to_vault ? '已勾选加密保存到「GPT 2FA 管理」页（AES-256-GCM 加密存库）。' : '默认仅在当前内存会话使用，不落盘、不写入数据库。' }}</span>
+              <span class="dim">{{ form.save_to_vault ? '账号与新 2FA 将通过 AES-256-GCM 加密同步到「GPT 2FA 管理」。' : '仅在当前内存会话使用，不写入 2FA 管理。' }}</span>
             </div>
           </el-form>
         </section>
@@ -709,6 +711,7 @@ onUnmounted(() => {
             <code>{{ res.new_totp_secret }}</code>
             <el-button size="small" :icon="CopyDocument" @click="copyText(res.new_totp_secret || '', '新 2FA 密钥')">复制密钥</el-button>
             <el-button size="small" :icon="Key" @click="checkTOTP(res.new_totp_secret || '', res.email)">查看当前 6 位码</el-button>
+            <el-button v-if="res.vault_saved === true" size="small" type="primary" plain @click="router.push('/gpt-2fa')">去 2FA 管理查看</el-button>
           </div>
           <div v-if="res.recovery_code" class="secret-line" style="margin-top: 8px">
             <span>恢复码：</span>
