@@ -22,8 +22,7 @@ const adminNavigation = [
     { path: '/channels', label: '渠道管理', icon: Connection },
     { path: '/models', label: '模型映射', icon: SetUp },
     { path: '/pricing', label: '模型定价', icon: Coin },
-    { path: '/logs', label: '全站使用记录', icon: DataAnalysis },
-    { path: '/reconciliation', label: '账务对账', icon: Coin }
+    { path: '/logs', label: '全站使用记录', icon: DataAnalysis }
   ] },
   { label: '网关工具', links: [
     { path: '/codex-tools', label: 'GPT 账号工具', icon: Key },

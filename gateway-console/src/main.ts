@@ -47,7 +47,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/models', component: Models },
   { path: '/pricing', component: Pricing },
   { path: '/logs', component: Logs },
-  { path: '/reconciliation', component: () => import('./views/Reconciliation.vue'), meta: { reconciliation: true } },
+  { path: '/reconciliation', redirect: '/dashboard' },
   { path: '/keys', component: Keys },
   { path: '/playground', redirect: '/dashboard' }
 ]
