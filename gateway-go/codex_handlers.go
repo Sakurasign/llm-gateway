@@ -222,7 +222,7 @@ func (s *Server) handleCreateCodexJob(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	proxy, err := validateCodexProxy(req.Proxy)
+	proxy, err := s.resolveCodexProxy(r.Context(), req.ProxyID, req.Proxy)
 	if err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "invalid_proxy", err.Error())
 		return

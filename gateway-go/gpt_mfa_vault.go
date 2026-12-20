@@ -492,6 +492,7 @@ func (s *Server) handleRotateGPTVaultAccount(w http.ResponseWriter, r *http.Requ
 		AlsoExtract      bool   `json:"also_extract"`
 		IncludeSensitive bool   `json:"include_sensitive"`
 		Headless         bool   `json:"headless"`
+		ProxyID          int64  `json:"proxy_id"`
 		Proxy            string `json:"proxy"`
 		PoolGroupID      int64  `json:"pool_group_id"`
 		AutoAddToGateway bool   `json:"auto_add_to_gateway"`
@@ -500,7 +501,7 @@ func (s *Server) handleRotateGPTVaultAccount(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求参数无效")
 		return
 	}
-	proxy, err := validateCodexProxy(req.Proxy)
+	proxy, err := s.resolveCodexProxy(r.Context(), req.ProxyID, req.Proxy)
 	if err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "invalid_proxy", err.Error())
 		return
@@ -588,6 +589,7 @@ func (s *Server) handleExtractGPTVaultAccount(w http.ResponseWriter, r *http.Req
 		IncludeSensitive bool   `json:"include_sensitive"`
 		Headless         bool   `json:"headless"`
 		KeepSession      bool   `json:"keep_session"`
+		ProxyID          int64  `json:"proxy_id"`
 		Proxy            string `json:"proxy"`
 		PoolGroupID      int64  `json:"pool_group_id"`
 		AutoAddToGateway bool   `json:"auto_add_to_gateway"`
@@ -596,7 +598,7 @@ func (s *Server) handleExtractGPTVaultAccount(w http.ResponseWriter, r *http.Req
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求参数无效")
 		return
 	}
-	proxy, err := validateCodexProxy(req.Proxy)
+	proxy, err := s.resolveCodexProxy(r.Context(), req.ProxyID, req.Proxy)
 	if err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "invalid_proxy", err.Error())
 		return

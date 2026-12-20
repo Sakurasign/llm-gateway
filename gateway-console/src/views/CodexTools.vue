@@ -12,10 +12,12 @@ import {
   type CodexTOTPPreview,
   type SubscriptionPool
 } from '../api/client'
+import type { AccountProxy } from '../api/types'
 
 const router = useRouter()
 const activeTab = ref<'extract' | 'transfer'>('extract')
 const pools = ref<SubscriptionPool[]>([])
+const proxies = ref<AccountProxy[]>([])
 const codexPools = computed(() => pools.value.filter(p => p.provider === 'codex_subscription'))
 const headlessOnly = computed(() => Boolean(consoleSession?.value?.browser_headless_only))
 let unmounted = false
@@ -27,6 +29,7 @@ const form = ref({
   password: '',
   totp_secret: '',
   batch_text: '',
+  proxy_id: 0, // 0 = 直连；>0 = IP 管理中的出站代理 ID；-1 = 手动输入临时代理
   proxy: '',
   pool_group_id: 0, // 0 = 自动写入默认 Codex 账号池（若无则自动创建）；-1 = 仅导出不写入网关
   rotate_2fa: false,
@@ -106,6 +109,22 @@ async function loadPools() {
   } catch {
     // Non-fatal: pools may not exist yet or user may only want Sub2/Cockpit export.
   }
+}
+
+async function loadProxies() {
+  try {
+    proxies.value = (await api.proxies()).data
+    if (form.value.proxy_id > 0 && !proxies.value.some(p => p.id === form.value.proxy_id)) {
+      form.value.proxy_id = 0
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+function formatProxyLabel(p: AccountProxy): string {
+  const host = p.host.includes(':') ? `[${p.host}]` : p.host
+  return `${p.name}（${p.protocol}://${host}:${p.port}）`
 }
 
 async function checkTOTP(secret: string, email = '') {
@@ -204,6 +223,8 @@ async function startJob() {
     const headless = headlessOnly.value || !form.value.show_browser
     const targetPoolId = form.value.pool_group_id > 0 ? form.value.pool_group_id : 0
     const autoAddToGateway = form.value.pool_group_id >= 0
+    const proxyId = form.value.proxy_id > 0 ? form.value.proxy_id : 0
+    const rawProxy = form.value.proxy_id === -1 ? form.value.proxy.trim() : ''
     const payload = inputMode.value === 'single'
       ? {
           mode,
@@ -212,7 +233,8 @@ async function startJob() {
             password: form.value.password,
             totp_secret: form.value.totp_secret.trim()
           }],
-          proxy: form.value.proxy.trim(),
+          proxy_id: proxyId,
+          proxy: rawProxy,
           headless,
           include_sensitive: form.value.include_sensitive,
           keep_session: !form.value.rotate_2fa && form.value.keep_session,
@@ -223,7 +245,8 @@ async function startJob() {
       : {
           mode,
           batch_text: form.value.batch_text,
-          proxy: form.value.proxy.trim(),
+          proxy_id: proxyId,
+          proxy: rawProxy,
           headless,
           include_sensitive: form.value.include_sensitive,
           keep_session: false,
@@ -454,7 +477,10 @@ async function runImportToPool() {
   }
 }
 
-onMounted(loadPools)
+onMounted(() => {
+  void loadPools()
+  void loadProxies()
+})
 onUnmounted(() => {
   unmounted = true
   stopPolling()
@@ -471,7 +497,7 @@ onUnmounted(() => {
       <div class="export-actions">
         <el-button type="primary" plain :icon="Download" :loading="exporting" title="导出当前网关全站已授权 Codex 账号的 Sub2API 配置" @click="quickExportStored('sub2api')">导出全站 Sub2API</el-button>
         <el-button type="primary" plain :icon="Download" :loading="exporting" title="导出当前网关全站已授权 Codex 账号的 Cockpit Tools 配置" @click="quickExportStored('cockpit')">导出全站 Cockpit</el-button>
-        <el-button :icon="Refresh" @click="loadPools">刷新分组</el-button>
+        <el-button :icon="Refresh" @click="loadPools(); loadProxies()">刷新</el-button>
       </div>
     </div>
 
@@ -525,8 +551,26 @@ onUnmounted(() => {
             </el-alert>
 
             <div class="tool-grid">
-              <el-form-item label="出站代理（可选）">
-                <el-input v-model="form.proxy" aria-label="提取出站代理" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890" autocomplete="off" />
+              <el-form-item>
+                <template #label>
+                  <div style="display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px">
+                    <span>出站代理（可选）</span>
+                    <el-button link type="primary" size="small" @click="router.push('/ips')">管理代理 IP</el-button>
+                  </div>
+                </template>
+                <el-select v-model="form.proxy_id" aria-label="选择出站代理" style="width: 100%">
+                  <el-option :value="0" label="直连（不使用代理）" />
+                  <el-option v-for="p in proxies" :key="p.id" :value="p.id" :label="formatProxyLabel(p)" />
+                  <el-option :value="-1" label="手动输入临时代理地址..." />
+                </el-select>
+                <el-input
+                  v-if="form.proxy_id === -1"
+                  v-model="form.proxy"
+                  style="margin-top: 8px"
+                  aria-label="提取出站代理"
+                  placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890"
+                  autocomplete="off"
+                />
               </el-form-item>
               <el-form-item label="自动添加到本网关 Codex 账号池（默认开启）">
                 <el-select v-model="form.pool_group_id" aria-label="目标 Sakura 分组" style="width: 100%">

@@ -290,6 +290,7 @@ export const api = {
     mode: CodexJobMode
     accounts?: { email: string; password: string; totp_secret?: string; note?: string }[]
     batch_text?: string
+    proxy_id?: number
     proxy?: string
     headless?: boolean
     include_sensitive?: boolean
@@ -320,9 +321,9 @@ export const api = {
     request<{ saved: number; skipped: number; ids: number[] }>('/admin/api/v1/gpt-2fa/accounts', body('POST', input)),
   getGPTVaultSecret: (id: number) => request<GPTVaultSecret>(`/admin/api/v1/gpt-2fa/accounts/${id}/secret`),
   deleteGPTVaultAccount: (id: number) => request<{ deleted: boolean }>(`/admin/api/v1/gpt-2fa/accounts/${id}`, body('DELETE')),
-  rotateGPTVaultAccount: (id: number, input: { password?: string; also_extract?: boolean; include_sensitive?: boolean; headless?: boolean; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
+  rotateGPTVaultAccount: (id: number, input: { password?: string; also_extract?: boolean; include_sensitive?: boolean; headless?: boolean; proxy_id?: number; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
     request<CodexJobSnapshot>(`/admin/api/v1/gpt-2fa/accounts/${id}/rotate`, body('POST', input)),
-  extractGPTVaultAccount: (id: number, input: { include_sensitive?: boolean; headless?: boolean; keep_session?: boolean; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
+  extractGPTVaultAccount: (id: number, input: { include_sensitive?: boolean; headless?: boolean; keep_session?: boolean; proxy_id?: number; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
     request<CodexJobSnapshot>(`/admin/api/v1/gpt-2fa/accounts/${id}/extract`, body('POST', input)),
   pendingReconciliation: (offset: number) => request<{ data: PendingReconciliation[] }>(`/admin/api/v1/reconciliation?offset=${offset}`),
   reconcile: (id: string, payload: { action: 'settle' | 'refund'; evidence: string; cost_micro?: number; legacy_posting?: 'posted' | 'unposted' | 'uncharged' }) =>

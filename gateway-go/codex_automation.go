@@ -130,6 +130,7 @@ type codexJobRequest struct {
 	Mode             codexJobMode      `json:"mode"`
 	Accounts         []GPTAccountInput `json:"accounts"`
 	BatchText        string            `json:"batch_text"`
+	ProxyID          int64             `json:"proxy_id"`
 	Proxy            string            `json:"proxy"`
 	Headless         bool              `json:"headless"`
 	IncludeSensitive bool              `json:"include_sensitive"`

@@ -10,8 +10,11 @@ import {
   type GPTVaultAccount,
   type GPTVaultSecret
 } from '../api/client'
+import type { AccountProxy } from '../api/types'
 
 const accounts = ref<GPTVaultAccount[]>([])
+const proxies = ref<AccountProxy[]>([])
+const selectedProxyId = ref<number>(0)
 const search = ref('')
 const loading = ref(false)
 const remaining = ref(30)
@@ -68,7 +71,22 @@ watch(addDialog, open => {
 const rotatePwdDialog = ref(false)
 const rotatePwdTarget = ref<GPTVaultAccount>()
 const rotatePwdInput = ref('')
-const rotateProxy = ref('')
+
+function formatProxyLabel(p: AccountProxy): string {
+  const host = p.host.includes(':') ? `[${p.host}]` : p.host
+  return `${p.name}（${p.protocol}://${host}:${p.port}）`
+}
+
+async function loadProxies() {
+  try {
+    proxies.value = (await api.proxies()).data
+    if (selectedProxyId.value > 0 && !proxies.value.some(p => p.id === selectedProxyId.value)) {
+      selectedProxyId.value = 0
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
 
 // QR / detail modal
 const secretDialog = ref(false)
@@ -381,7 +399,7 @@ async function executeRotate(row: GPTVaultAccount, password: string) {
       also_extract: false,
       include_sensitive: false,
       headless: headlessOnly.value,
-      proxy: rotateProxy.value.trim(),
+      proxy_id: selectedProxyId.value > 0 ? selectedProxyId.value : 0,
       pool_group_id: 0,
       auto_add_to_gateway: false
     })
@@ -462,6 +480,7 @@ async function copyText(text: string, label: string) {
 
 onMounted(() => {
   void loadAccounts()
+  void loadProxies()
   countdownTimer = setInterval(() => {
     if (unmounted) return
     if (remaining.value > 1) {
@@ -579,16 +598,28 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <!-- Search & Global Countdown Bar -->
+    <!-- Search, Proxy & Global Countdown Bar -->
     <div v-if="accounts.length > 0" class="filter-bar">
-      <el-input
-        v-model="search"
-        :prefix-icon="Search"
-        placeholder="搜索 GPT 邮箱或备注..."
-        aria-label="搜索 2FA 账号"
-        clearable
-        class="search-input"
-      />
+      <div class="header-actions" style="flex: 1 1 320px">
+        <el-input
+          v-model="search"
+          :prefix-icon="Search"
+          placeholder="搜索 GPT 邮箱或备注..."
+          aria-label="搜索 2FA 账号"
+          clearable
+          class="search-input"
+        />
+        <el-select
+          v-if="proxies.length > 0"
+          v-model="selectedProxyId"
+          aria-label="换绑出站代理"
+          placeholder="换绑出站代理"
+          style="width: min(260px, 100%)"
+        >
+          <el-option :value="0" label="换绑代理：直连" />
+          <el-option v-for="p in proxies" :key="p.id" :value="p.id" :label="formatProxyLabel(p)" />
+        </el-select>
+      </div>
       <div class="countdown-pill" :class="{ urgent: countdownUrgent }">
         <span>共 {{ filteredAccounts.length }} 个 2FA</span>
         <span class="sep">·</span>
