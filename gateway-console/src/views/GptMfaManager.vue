@@ -13,10 +13,11 @@ import {
 } from '../api/client'
 import type { AccountProxy } from '../api/types'
 import CodexRemoteScreen from '../components/CodexRemoteScreen.vue'
+import { usePersistedRef } from '../utils/prefs'
 
 const accounts = ref<GPTVaultAccount[]>([])
 const proxies = ref<AccountProxy[]>([])
-const selectedProxyId = ref<number>(0)
+const selectedProxyId = usePersistedRef<number>('codex.proxy_id', 0, (v): v is number => typeof v === 'number' && v >= 0)
 const search = ref('')
 const loading = ref(false)
 const remaining = ref(30)
@@ -79,7 +80,7 @@ const countdownUrgent = computed(() => remaining.value <= 5)
 
 // Add 2FA modal (supports single form OR smart paste with https://2fa.live/tok/... stripping)
 const addDialog = ref(false)
-const addTab = ref<'single' | 'paste'>('single')
+const addTab = usePersistedRef<'single' | 'paste'>('gpt2fa.add_tab', 'single', (v): v is 'single' | 'paste' => v === 'single' || v === 'paste')
 const addForm = ref({ email: '', totp_secret: '', password: '', note: '' })
 const pasteText = ref('')
 const saving = ref(false)

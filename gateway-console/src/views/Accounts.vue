@@ -9,6 +9,7 @@ import CodexWakeupDialog from '../components/CodexWakeupDialog.vue'
 import { accountRoutingModes, displayModelName, displayTime } from '../api/display'
 import { accountPlatforms, protocols } from '../api/protocols'
 import type { AccountGroup, AccountMapping, AccountOptions, AccountProxy, UpstreamAccount } from '../api/types'
+import { usePersistedRef } from '../utils/prefs'
 
 type Provider = UpstreamAccount['provider']
 const providers = Object.keys(accountPlatforms) as Provider[]
@@ -16,7 +17,7 @@ const router = useRouter()
 const rows = ref<UpstreamAccount[]>([])
 const groups = ref<AccountGroup[]>([])
 const proxies = ref<AccountProxy[]>([])
-const authProxy = ref(0)
+const authProxy = usePersistedRef<number>('codex.proxy_id', 0, (v): v is number => typeof v === 'number' && v >= 0)
 const filterGroup = ref<number>()
 const dispatchDialog = ref(false)
 const wakeupDialog = ref(false)
@@ -32,7 +33,7 @@ const dispatchAccounts = computed(() => {
     Number(b.id === preferred) - Number(a.id === preferred) || rank(a.id) - rank(b.id) || a.priority - b.priority || a.id - b.id)
 })
 const page = ref(1)
-const pageSize = ref(20)
+const pageSize = usePersistedRef<number>('accounts.page_size', 20, (v): v is number => typeof v === 'number' && v > 0)
 const selected = ref<UpstreamAccount[]>([])
 const extraColumns = ref<string[]>([])
 const sort = ref({ prop: 'name', order: 'ascending' })
@@ -430,13 +431,12 @@ async function loadSubscriptions() {
 // Inline export & one-pass 2FA rotation right inside Accounts (Go mode)
 const exportDialog = ref(false)
 const exportTargetId = ref<number>()
-const exportFormat = ref<'sub2api' | 'cockpit' | 'auth_json'>('sub2api')
+const exportFormat = usePersistedRef<'sub2api' | 'cockpit' | 'auth_json'>('accounts.export_format', 'sub2api', (v): v is 'sub2api' | 'cockpit' | 'auth_json' => v === 'sub2api' || v === 'cockpit' || v === 'auth_json')
 const exportJson = ref('')
 const exportLoading = ref(false)
 
 async function openSubExport(id: number) {
   exportTargetId.value = id
-  exportFormat.value = 'sub2api'
   exportJson.value = ''
   exportDialog.value = true
   await loadSubExport()

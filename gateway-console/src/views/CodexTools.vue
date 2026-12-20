@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Delete, Download, Key, Refresh, Upload } from '@element-plus/icons-vue'
@@ -15,9 +15,16 @@ import {
 } from '../api/client'
 import type { AccountProxy } from '../api/types'
 import CodexRemoteScreen from '../components/CodexRemoteScreen.vue'
+import { loadPref, savePref, usePersistedRef } from '../utils/prefs'
+
+const isExportFmt = (v: unknown): v is 'sub2api' | 'cockpit' | 'cpa' | 'auth_json' =>
+  v === 'sub2api' || v === 'cockpit' || v === 'cpa' || v === 'auth_json'
+const isToolsTab = (v: unknown): v is 'extract' | 'transfer' | 'integrations' =>
+  v === 'extract' || v === 'transfer' || v === 'integrations'
+const isInputMode = (v: unknown): v is 'single' | 'batch' => v === 'single' || v === 'batch'
 
 const router = useRouter()
-const activeTab = ref<'extract' | 'transfer' | 'integrations'>('extract')
+const activeTab = usePersistedRef<'extract' | 'transfer' | 'integrations'>('codex.active_tab', 'extract', isToolsTab)
 const pools = ref<SubscriptionPool[]>([])
 const proxies = ref<AccountProxy[]>([])
 const codexPools = computed(() => pools.value.filter(p => p.provider === 'codex_subscription'))
@@ -36,27 +43,46 @@ const mailForm = ref({ base_url: '', admin_key: '', has_key: false, domains_text
 
 // Tab 2: Three-way config converter (Cockpit <-> Sub2API <-> CPA <-> auth.json)
 const convertInput = ref('')
-const convertTarget = ref<'sub2api' | 'cockpit' | 'cpa' | 'auth_json'>('sub2api')
+const convertTarget = usePersistedRef<'sub2api' | 'cockpit' | 'cpa' | 'auth_json'>('codex.convert_target', 'sub2api', isExportFmt)
 const convertIncludeSensitive = ref(false)
 const converting = ref(false)
 const convertResult = ref<CodexConvertResult>()
 
 // Unified Tab 1: Single-login Extract Sub2API / Cockpit Tools Config & Optional 2FA Rotation
-const inputMode = ref<'single' | 'batch'>('single')
+const inputMode = usePersistedRef<'single' | 'batch'>('codex.input_mode', 'single', isInputMode)
 const form = ref({
   email: '',
   password: '',
   totp_secret: '',
   batch_text: '',
-  proxy_id: 0, // 0 = 直连；>0 = IP 管理中的出站代理 ID；-1 = 手动输入临时代理
-  proxy: '',
-  pool_group_id: 0, // 0 = 自动写入默认 Codex 账号池（若无则自动创建）；-1 = 仅导出不写入网关
-  rotate_2fa: false,
-  keep_session: true,
-  save_to_vault: true,
+  proxy_id: loadPref<number>('codex.proxy_id', 0), // 0 = 直连；>0 = IP 管理中的出站代理 ID；-1 = 手动输入临时代理
+  proxy: loadPref<string>('codex.manual_proxy', ''),
+  pool_group_id: loadPref<number>('codex.pool_group_id', 0), // 0 = 自动写入默认 Codex 账号池；-1 = 仅导出不写入网关
+  rotate_2fa: loadPref<boolean>('codex.rotate_2fa', false),
+  keep_session: loadPref<boolean>('codex.keep_session', true),
+  save_to_vault: loadPref<boolean>('codex.save_to_vault', true),
   show_browser: true,
   include_sensitive: false
 })
+
+watch(
+  () => [
+    form.value.proxy_id,
+    form.value.proxy,
+    form.value.pool_group_id,
+    form.value.rotate_2fa,
+    form.value.keep_session,
+    form.value.save_to_vault
+  ] as const,
+  ([proxyId, manualProxy, poolGroupId, rotate2fa, keepSession, saveToVault]) => {
+    savePref('codex.proxy_id', proxyId)
+    savePref('codex.manual_proxy', manualProxy)
+    savePref('codex.pool_group_id', poolGroupId)
+    savePref('codex.rotate_2fa', rotate2fa)
+    savePref('codex.keep_session', keepSession)
+    savePref('codex.save_to_vault', saveToVault)
+  }
+)
 
 // TOTP quick preview helper
 const totpPreview = ref<CodexTOTPPreview>()
@@ -75,14 +101,14 @@ let pollEpoch = 0
 let pollFailCount = 0
 
 // Tab 2: Stored account export & Sub2 / Cockpit / CPA import
-const exportFormat = ref<'sub2api' | 'cockpit' | 'cpa' | 'auth_json'>('sub2api')
+const exportFormat = usePersistedRef<'sub2api' | 'cockpit' | 'cpa' | 'auth_json'>('codex.export_format', 'sub2api', isExportFmt)
 const exportedJson = ref('')
 const exportedCount = ref(0)
 const exporting = ref(false)
 
-const importPoolId = ref<number>()
+const importPoolId = usePersistedRef<number | undefined>('codex.import_pool_id', undefined, (v): v is number | undefined => v === undefined || typeof v === 'number')
 const importText = ref('')
-const importReplace = ref(false)
+const importReplace = usePersistedRef<boolean>('codex.import_replace', false)
 const importing = ref(false)
 const importSummary = ref('')
 
@@ -122,6 +148,12 @@ const statusTagType = (status: string): 'success' | 'warning' | 'danger' | 'info
 async function loadPools() {
   try {
     pools.value = (await api.subscriptionPools()).data
+    if (form.value.pool_group_id > 0 && !codexPools.value.some(p => p.id === form.value.pool_group_id)) {
+      form.value.pool_group_id = 0
+    }
+    if (importPoolId.value && !codexPools.value.some(p => p.id === importPoolId.value)) {
+      importPoolId.value = undefined
+    }
     if (!importPoolId.value && codexPools.value.length > 0) {
       importPoolId.value = codexPools.value[0].id
     }
