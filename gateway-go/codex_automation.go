@@ -145,12 +145,16 @@ type codexAccountResult struct {
 	Email          string                 `json:"email"`
 	Status         string                 `json:"status"` // pending, running, waiting_human, waiting_email_code, success, failed, cancelled
 	Step           string                 `json:"step"`
+	Progress       int                    `json:"progress"`
 	Message        string                 `json:"message,omitempty"`
 	AccountID      string                 `json:"chatgpt_account_id,omitempty"`
 	UserID         string                 `json:"chatgpt_user_id,omitempty"`
 	PlanType       string                 `json:"plan_type,omitempty"`
 	ExpiresAt      int64                  `json:"expires_at,omitempty"`
 	ImportedToPool bool                   `json:"imported_to_pool,omitempty"`
+	RefreshToken   string                 `json:"refresh_token,omitempty"`
+	CPAFilename    string                 `json:"cpa_filename,omitempty"`
+	CPAJSON        string                 `json:"cpa_json,omitempty"`
 	NewTOTPSecret  string                 `json:"new_totp_secret,omitempty"`
 	OTPAuthURI     string                 `json:"otpauth_uri,omitempty"`
 	QRDataURL      string                 `json:"qr_data_url,omitempty"`
@@ -208,22 +212,25 @@ type codexJob struct {
 }
 
 type codexJobSnapshot struct {
-	ID             string               `json:"id"`
-	Mode           codexJobMode         `json:"mode"`
-	Status         string               `json:"status"`
-	Prompt         string               `json:"prompt,omitempty"`
-	CreatedAt      string               `json:"created_at"`
-	UpdatedAt      string               `json:"updated_at"`
-	Total          int                  `json:"total"`
-	Succeeded      int                  `json:"succeeded"`
-	Failed         int                  `json:"failed"`
-	Results        []codexAccountResult `json:"results"`
-	Logs           []codexLogEntry      `json:"logs"`
-	Sub2APIJSON    string               `json:"sub2api_json,omitempty"`
-	CockpitJSON    string               `json:"cockpit_json,omitempty"`
-	AuthJSON       string               `json:"auth_json,omitempty"`
-	ExtractedCount int                  `json:"extracted_count"`
-	HasLiveSession bool                 `json:"has_live_session"`
+	ID               string               `json:"id"`
+	Mode             codexJobMode         `json:"mode"`
+	Status           string               `json:"status"`
+	Progress         int                  `json:"progress"`
+	Prompt           string               `json:"prompt,omitempty"`
+	CreatedAt        string               `json:"created_at"`
+	UpdatedAt        string               `json:"updated_at"`
+	Total            int                  `json:"total"`
+	Succeeded        int                  `json:"succeeded"`
+	Failed           int                  `json:"failed"`
+	Results          []codexAccountResult `json:"results"`
+	Logs             []codexLogEntry      `json:"logs"`
+	Sub2APIJSON      string               `json:"sub2api_json,omitempty"`
+	CockpitJSON      string               `json:"cockpit_json,omitempty"`
+	AuthJSON         string               `json:"auth_json,omitempty"`
+	CPAJSON          string               `json:"cpa_json,omitempty"`
+	ExtractedCount   int                  `json:"extracted_count"`
+	HasActiveSession bool                 `json:"has_active_session"`
+	HasLiveSession   bool                 `json:"has_live_session"`
 }
 
 type codexAutomationManager struct {
@@ -279,7 +286,10 @@ func (j *codexJob) clearActiveSession(sess *cdpSession) {
 func (j *codexJob) remoteSession() (*cdpSession, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.deleted || j.Status != "waiting_human" || j.activeSess == nil {
+	if j.deleted || j.activeSess == nil {
+		return nil, false
+	}
+	if j.Status != "running" && j.Status != "waiting_human" && j.Status != "waiting_email_code" {
 		return nil, false
 	}
 	return j.activeSess, true
@@ -549,6 +559,8 @@ func (m *codexAutomationManager) finalizeDeletedJob(job *codexJob) {
 	// Clear all sensitive fields and anti-replay map in memory (P1-03).
 	job.usedTOTPSteps = nil
 	for i := range job.Results {
+		job.Results[i].RefreshToken = ""
+		job.Results[i].CPAJSON = ""
 		job.Results[i].NewTOTPSecret = ""
 		job.Results[i].OTPAuthURI = ""
 		job.Results[i].QRDataURL = ""
@@ -582,6 +594,17 @@ func (j *codexJob) addLog(account, message string) {
 		Account: account,
 		Message: message,
 	})
+}
+
+func (j *codexJob) setAccountProgress(idx int, progress int) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if idx >= 0 && idx < len(j.Results) {
+		if progress > j.Results[idx].Progress || progress == 100 {
+			j.Results[idx].Progress = progress
+		}
+		j.UpdatedAt = time.Now()
+	}
 }
 
 func (j *codexJob) setAccountState(idx int, status, step, message, jobStatus, prompt string) {
@@ -628,8 +651,10 @@ func (j *codexJob) snapshot(includeSecrets bool) codexJobSnapshot {
 	results := make([]codexAccountResult, len(j.Results))
 	copy(results, j.Results)
 	if !includeSecrets {
-		// Summary list DTO must never expose 2FA secrets, QR data, or recovery codes (P0-01).
+		// Summary list DTO must never expose 2FA secrets, QR data, recovery codes, or tokens (P0-01).
 		for i := range results {
+			results[i].RefreshToken = ""
+			results[i].CPAJSON = ""
 			results[i].NewTOTPSecret = ""
 			results[i].OTPAuthURI = ""
 			results[i].QRDataURL = ""
@@ -642,32 +667,49 @@ func (j *codexJob) snapshot(includeSecrets bool) codexJobSnapshot {
 
 	var extracted []CodexExtractedAccount
 	succeeded, failed := 0, 0
-	for _, r := range j.Results {
+	totalProgress := 0
+	for i, r := range j.Results {
 		switch r.Status {
 		case "success":
 			succeeded++
-		case "failed":
-			failed++
+			totalProgress += 100
+			results[i].Progress = 100
+		case "failed", "cancelled":
+			if r.Status == "failed" {
+				failed++
+			}
+			totalProgress += 100
+		default:
+			totalProgress += r.Progress
 		}
 		if r.Extracted != nil {
 			extracted = append(extracted, *r.Extracted)
 		}
 	}
+	overallProgress := 0
+	if len(j.Results) > 0 {
+		overallProgress = totalProgress / len(j.Results)
+	}
+	if j.Status == "completed" {
+		overallProgress = 100
+	}
 
 	snap := codexJobSnapshot{
-		ID:             j.ID,
-		Mode:           j.Mode,
-		Status:         j.Status,
-		Prompt:         j.Prompt,
-		CreatedAt:      j.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:      j.UpdatedAt.Format(time.RFC3339),
-		Total:          len(j.Results),
-		Succeeded:      succeeded,
-		Failed:         failed,
-		Results:        results,
-		Logs:           logs,
-		ExtractedCount: len(extracted),
-		HasLiveSession: j.liveSess != nil && !j.rotating && !j.deleted && time.Now().Before(j.liveExpires),
+		ID:               j.ID,
+		Mode:             j.Mode,
+		Status:           j.Status,
+		Progress:         overallProgress,
+		Prompt:           j.Prompt,
+		CreatedAt:        j.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:        j.UpdatedAt.Format(time.RFC3339),
+		Total:            len(j.Results),
+		Succeeded:        succeeded,
+		Failed:           failed,
+		Results:          results,
+		Logs:             logs,
+		ExtractedCount:   len(extracted),
+		HasActiveSession: !j.deleted && j.activeSess != nil && (j.Status == "running" || j.Status == "waiting_human" || j.Status == "waiting_email_code"),
+		HasLiveSession:   j.liveSess != nil && !j.rotating && !j.deleted && time.Now().Before(j.liveExpires),
 	}
 
 	if includeSecrets && len(extracted) > 0 {
@@ -677,10 +719,20 @@ func (j *codexJob) snapshot(includeSecrets bool) codexJobSnapshot {
 		if b, err := json.MarshalIndent(BuildCockpitToolsExport(extracted, j.IncludeSensitive), "", "  "); err == nil {
 			snap.CockpitJSON = string(b)
 		}
-		// Official ~/.codex/auth.json is strictly single-account; never masquerade an array as auth.json (P1-08).
 		if len(extracted) == 1 {
 			if b, err := json.MarshalIndent(BuildOfficialAuthJSON(extracted[0]), "", "  "); err == nil {
 				snap.AuthJSON = string(b)
+			}
+			if b, err := json.MarshalIndent(BuildCPAExport(extracted[0]), "", "  "); err == nil {
+				snap.CPAJSON = string(b)
+			}
+		} else {
+			cpaList := make([]map[string]any, 0, len(extracted))
+			for _, ex := range extracted {
+				cpaList = append(cpaList, BuildCPAExport(ex))
+			}
+			if b, err := json.MarshalIndent(cpaList, "", "  "); err == nil {
+				snap.CPAJSON = string(b)
 			}
 		}
 	}
@@ -1073,13 +1125,14 @@ func (m *codexAutomationManager) performOAuthInSession(
 	authURL := ep.AuthorizeURL + "?" + params.Encode()
 
 	sess.ResetCallbackMatch(fmt.Sprintf("localhost:%d/auth/callback", callbackPort))
+	job.setAccountProgress(idx, 20)
 	job.setAccountState(idx, "running", "打开 OpenAI OAuth 登录页", "", "running", "")
 	job.addLog(acc.Email, "正在导航至 OpenAI OAuth 授权地址")
 	if err := sess.Navigate(ctx, authURL); err != nil {
 		return fmt.Errorf("打开授权页失败: %w", err)
 	}
 
-	callbackURL, err := m.driveOAuthLoginUntilCallback(ctx, ep, sess, listener, job, idx, acc, redirectURI)
+	callbackURL, err := m.driveOAuthLoginUntilCallback(ctx, s, ep, sess, listener, job, idx, acc, redirectURI)
 	if err != nil {
 		return err
 	}
@@ -1089,6 +1142,7 @@ func (m *codexAutomationManager) performOAuthInSession(
 		return fmt.Errorf("OAuth 回调参数校验失败: %w", err)
 	}
 
+	job.setAccountProgress(idx, 80)
 	job.setAccountState(idx, "running", "换取 OAuth Token", "", "running", "")
 	job.addLog(acc.Email, "已获取授权码，正在换取 access_token 与 refresh_token")
 
@@ -1096,6 +1150,7 @@ func (m *codexAutomationManager) performOAuthInSession(
 	if err != nil {
 		return fmt.Errorf("换取 OAuth Token 失败: %w", err)
 	}
+	job.setAccountProgress(idx, 90)
 
 	importedToPool := false
 	targetPoolID := req.PoolGroupID
@@ -1129,20 +1184,50 @@ func (m *codexAutomationManager) performOAuthInSession(
 		}
 	}
 
+	// Auto-upload to CPA / Sub2API if enabled in integrations (ported from gpt-token-extractor).
+	if s != nil && s.store != nil {
+		if _, cpaCfg, subCfg, cfgErr := s.store.loadAllCodexIntegrations(ctx); cfgErr == nil {
+			if cpaCfg.Enabled && cpaCfg.BaseURL != "" && cpaCfg.ManagementKey != "" {
+				if upErr := uploadTokenToCPA(ctx, s.client, cpaCfg, extracted); upErr != nil {
+					job.addLog(acc.Email, "[CPA] 自动上传失败: "+upErr.Error())
+				} else {
+					job.addLog(acc.Email, "[CPA] 已自动上传凭证到 CPA 后端")
+				}
+			}
+			if subCfg.Enabled && subCfg.BaseURL != "" && subCfg.AdminEmail != "" && subCfg.AdminPassword != "" {
+				if upErr := uploadTokenToSub2API(ctx, s.client, subCfg, extracted); upErr != nil {
+					job.addLog(acc.Email, "[Sub2API] 自动上传失败: "+upErr.Error())
+				} else {
+					job.addLog(acc.Email, "[Sub2API] 已自动上传账号到 Sub2API 实例")
+				}
+			}
+		}
+	}
+
+	cpaFilename := BuildCPACredentialFilename(extracted.Email)
+	cpaJSON := ""
+	if b, err := json.MarshalIndent(BuildCPAExport(extracted), "", "  "); err == nil {
+		cpaJSON = string(b)
+	}
+
 	job.mu.Lock()
 	job.Results[idx].Status = "success"
+	job.Results[idx].Progress = 100
 	job.Results[idx].Step = "提取完成"
-	job.Results[idx].Message = "已生成 Sub2API 与 Cockpit Tools 导入配置"
+	job.Results[idx].Message = "已生成 Sub2API、Cockpit Tools 与 CPA 导入配置"
 	job.Results[idx].AccountID = extracted.AccountID
 	job.Results[idx].UserID = extracted.UserID
 	job.Results[idx].PlanType = extracted.PlanType
 	job.Results[idx].ExpiresAt = extracted.ExpiresAt
 	job.Results[idx].ImportedToPool = importedToPool
+	job.Results[idx].RefreshToken = extracted.RefreshToken
+	job.Results[idx].CPAFilename = cpaFilename
+	job.Results[idx].CPAJSON = cpaJSON
 	job.Results[idx].Extracted = &extracted
 	job.Prompt = ""
 	job.UpdatedAt = time.Now()
 	job.mu.Unlock()
-	job.addLog(acc.Email, "OAuth Token 提取成功，Sub2API / Cockpit Tools 配置已就绪")
+	job.addLog(acc.Email, "OAuth Token 提取成功，Sub2API / Cockpit Tools / CPA 配置已就绪")
 	return nil
 }
 
@@ -1270,6 +1355,7 @@ type authPageState struct {
 	IsTOTP              bool   `json:"isTotp"`
 	IsEmailCode         bool   `json:"isEmailCode"`
 	HasSwitchToPassword bool   `json:"hasSwitchToPassword"`
+	HasSwitchToCode     bool   `json:"hasSwitchToCode"`
 	HasConsent          bool   `json:"hasConsent"`
 	HasLoginButton      bool   `json:"hasLoginButton"`
 	IsChatGPTReady      bool   `json:"isChatgptReady"`
@@ -1292,18 +1378,19 @@ const jsInspectAuthPage = `(() => {
   const title = String(document.title || '');
   const lowerTitle = title.toLowerCase();
 
+  const emailEl = qVis('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input#email-input');
+  const passwordEl = qVis('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
+  const codeEl = qVis('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i]');
+
+  const visibleChallengeEl = qVis('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-running, #cf-turnstile');
   const hasHumanChallenge = Boolean(
-    document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-running, #cf-turnstile, [name="cf-turnstile-response"]') ||
+    visibleChallengeEl ||
     lowerTitle.includes('just a moment') ||
     lower.includes('verify you are human') ||
     lower.includes('checking your browser') ||
     bodyText.includes('请确认您是真人') ||
     bodyText.includes('验证您是真人')
   );
-
-  const emailEl = qVis('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input#email-input');
-  const passwordEl = qVis('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
-  const codeEl = qVis('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i]');
 
   const isTotp = Boolean(codeEl) && (
     lowerUrl.includes('mfa') ||
@@ -1332,6 +1419,10 @@ const jsInspectAuthPage = `(() => {
   const hasSwitchToPassword = buttons.some(b => {
     const t = btnText(b).toLowerCase();
     return t.includes('password') && (t.includes('log in') || t.includes('sign in') || t.includes('continue') || t.includes('use')) || btnText(b).includes('密码登录');
+  });
+  const hasSwitchToCode = buttons.some(b => {
+    const t = btnText(b).toLowerCase();
+    return t.includes('one-time code') || t.includes('email code') || t.includes('send code') || (t.includes('code') && (t.includes('log in') || t.includes('sign in') || t.includes('use'))) || btnText(b).includes('验证码登录') || btnText(b).includes('一次性验证码');
   });
 
   const hasConsent = !emailEl && !passwordEl && !codeEl && (
@@ -1380,6 +1471,7 @@ const jsInspectAuthPage = `(() => {
     isTotp,
     isEmailCode,
     hasSwitchToPassword,
+    hasSwitchToCode,
     hasConsent,
     hasLoginButton,
     isChatgptReady,
@@ -1443,33 +1535,64 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 		const texts = %s.map(s => s.toLowerCase());
 		const selectors = %s;
 		const candidates = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], a')).filter(isVisible);
+		let chosen = null;
 		for (const want of texts) {
 			for (const el of candidates) {
 				const txt = ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim().toLowerCase();
 				if (txt === want || txt.includes(want)) {
-					el.scrollIntoView({ block: 'center' });
-					el.click();
-					return true;
+					chosen = el;
+					break;
+				}
+			}
+			if (chosen) break;
+		}
+		if (!chosen) {
+			for (const sel of selectors) {
+				const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
+				if (el) {
+					chosen = el;
+					break;
 				}
 			}
 		}
-		for (const sel of selectors) {
-			const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
-			if (el) {
-				el.scrollIntoView({ block: 'center' });
-				el.click();
-				return true;
-			}
+		if (!chosen) return { found: false, x: 0, y: 0 };
+		chosen.scrollIntoView({ block: 'center', inline: 'center' });
+		const r = chosen.getBoundingClientRect();
+		const x = r.left + r.width / 2;
+		const y = r.top + r.height / 2;
+		if (r.width > 0 && r.height > 0 && x >= 0 && y >= 0) {
+			return { found: true, x, y };
 		}
-		return false;
+		chosen.click();
+		return { found: true, x: -1, y: -1 };
 	})()`, string(textsJSON), string(cssJSON))
-	var clicked bool
-	err := sess.EvalJSON(ctx, js, &clicked)
-	return clicked, err
+	var res struct {
+		Found bool    `json:"found"`
+		X     float64 `json:"x"`
+		Y     float64 `json:"y"`
+	}
+	if err := sess.EvalJSON(ctx, js, &res); err != nil || !res.Found {
+		return false, err
+	}
+	if res.X >= 0 && res.Y >= 0 {
+		if err := sess.DispatchMouseClick(ctx, res.X, res.Y); err == nil {
+			return true, nil
+		}
+	}
+	return true, nil
+}
+
+func sanitizeLogURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + u.Path
 }
 
 func (m *codexAutomationManager) driveOAuthLoginUntilCallback(
 	ctx context.Context,
+	s *Server,
 	ep codexAutomationEndpoints,
 	sess *cdpSession,
 	listener *localCallbackListener,
@@ -1478,11 +1601,12 @@ func (m *codexAutomationManager) driveOAuthLoginUntilCallback(
 	acc GPTAccountInput,
 	redirectURI string,
 ) (string, error) {
-	return m.driveLoginLoop(ctx, ep, sess, listener, job, idx, acc, redirectURI, false)
+	return m.driveLoginLoop(ctx, s, ep, sess, listener, job, idx, acc, redirectURI, false)
 }
 
 func (m *codexAutomationManager) driveLoginLoop(
 	ctx context.Context,
+	s *Server,
 	ep codexAutomationEndpoints,
 	sess *cdpSession,
 	listener *localCallbackListener,
@@ -1495,11 +1619,30 @@ func (m *codexAutomationManager) driveLoginLoop(
 	emailSubmitted := false
 	passwordSubmitted := false
 	switchPasswordClicked := false
+	switchCodeClicked := false
 	totpAttempts := 0
 	consentClicks := 0
 	humanNotified := false
 	codePrompted := false
 	lastErr := ""
+	lastPageKey := ""
+	usedEmailCodes := make(map[string]bool)
+
+	var mailCfg codexMailConfig
+	if s != nil && s.store != nil {
+		if mc, _, _, err := s.store.loadAllCodexIntegrations(ctx); err == nil {
+			mailCfg = mc
+		}
+	}
+	var mailPollCancel context.CancelFunc
+	mailCodeCh := make(chan string, 1)
+	stopMailPoll := func() {
+		if mailPollCancel != nil {
+			mailPollCancel()
+			mailPollCancel = nil
+		}
+	}
+	defer stopMailPoll()
 
 	for {
 		if ctx.Err() != nil {
@@ -1546,6 +1689,18 @@ func (m *codexAutomationManager) driveLoginLoop(
 		// Strict origin verification before touching any form or credentials (P1-04).
 		if !isTrustedAutomationURL(st.URL, ep) {
 			return "", errors.New("浏览器跳转到非受信来源页面，已中止登录以保护凭据安全")
+		}
+
+		if cleanURL := sanitizeLogURL(st.URL); cleanURL != "" {
+			pageKey := cleanURL + "|" + strings.TrimSpace(st.Title)
+			if pageKey != lastPageKey {
+				lastPageKey = pageKey
+				if title := strings.TrimSpace(st.Title); title != "" {
+					job.addLog(acc.Email, fmt.Sprintf("当前页面: %s | 标题: %s", cleanURL, sanitizeUpstreamMessage(title)))
+				} else {
+					job.addLog(acc.Email, "当前页面: "+cleanURL)
+				}
+			}
 		}
 
 		if stopOnChatGPTReady && st.IsChatGPTReady {
@@ -1600,6 +1755,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 		}
 
 		if st.HasEmail && !emailSubmitted {
+			job.setAccountProgress(idx, 35)
 			job.setAccountState(idx, "running", "输入 GPT 邮箱", "", "running", "")
 			ok, err := cdpFillInput(ctx, sess, []string{
 				`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input#email-input`,
@@ -1620,7 +1776,23 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasPassword && !passwordSubmitted {
+		// Passwordless one-time code mode (ported from gpt-token-extractor): if password is blank, switch to email code login.
+		if st.HasPassword && acc.Password == "" && st.HasSwitchToCode && !switchCodeClicked {
+			switchCodeClicked = true
+			job.setAccountProgress(idx, 48)
+			job.setAccountState(idx, "running", "切换为邮箱验证码登录", "", "running", "")
+			job.addLog(acc.Email, "未填写密码，自动切换为邮箱一次性验证码（one-time code）登录")
+			_, _ = cdpClickButton(ctx, sess, []string{"log in with a one-time code", "one-time code", "email code", "send code", "验证码登录", "一次性验证码"}, nil)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(900 * time.Millisecond):
+				continue
+			}
+		}
+
+		if st.HasPassword && acc.Password != "" && !passwordSubmitted {
+			job.setAccountProgress(idx, 50)
 			job.setAccountState(idx, "running", "输入 GPT 密码", "", "running", "")
 			ok, err := cdpFillInput(ctx, sess, []string{
 				`input[type="password"]`, `input[name="password"]`, `input[autocomplete="current-password"]`,
@@ -1652,6 +1824,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 
 		if st.HasCode {
 			if (st.IsTOTP || (!st.IsEmailCode && acc.TOTPSecret != "")) && acc.TOTPSecret != "" && totpAttempts < 3 {
+				job.setAccountProgress(idx, 62)
 				job.setAccountState(idx, "running", "生成并填写 2FA 验证码", "", "running", "")
 				code, err := job.nextTOTPCode(ctx, acc.TOTPSecret)
 				if err != nil {
@@ -1675,19 +1848,61 @@ func (m *codexAutomationManager) driveLoginLoop(
 			} else {
 				if !codePrompted {
 					codePrompted = true
+					job.setAccountProgress(idx, 58)
 					job.drainInput()
 					job.setAwaitingInput(true)
-					msg := "OpenAI 要求输入邮箱或一次性验证码：可在下方输入验证码提交，或直接在浏览器窗口中填写"
-					job.setAccountState(idx, "waiting_email_code", "等待输入验证码", msg, "waiting_email_code", msg)
+					autoMail := mailConfigMatchesEmail(mailCfg, acc.Email)
+					msg := "OpenAI 要求输入邮箱或一次性验证码：可在下方输入验证码提交，或直接打开实时浏览器画面填写"
+					if autoMail {
+						msg = "正在自动轮询邮箱 API 获取 6 位验证码（也可在下方手动输入立即提交）"
+						stopMailPoll()
+						pollCtx, pollCancel := context.WithCancel(ctx)
+						mailPollCancel = pollCancel
+						skipCopy := make(map[string]bool, len(usedEmailCodes))
+						for k, v := range usedEmailCodes {
+							skipCopy[k] = v
+						}
+						go func(pCtx context.Context, cfg codexMailConfig, emailAddr string, skip map[string]bool) {
+							code, err := pollMailAPIForCode(pCtx, s.client, cfg, emailAddr, skip, func(line string) {
+								job.addLog(emailAddr, line)
+							})
+							if err == nil && code != "" {
+								select {
+								case mailCodeCh <- code:
+								default:
+								}
+							}
+						}(pollCtx, mailCfg, acc.Email, skipCopy)
+					}
+					job.setAccountState(idx, "waiting_email_code", "等待邮箱验证码", msg, "waiting_email_code", msg)
 					job.addLog(acc.Email, msg)
 				}
 				select {
 				case <-ctx.Done():
+					stopMailPoll()
 					job.setAwaitingInput(false)
 					return "", ctx.Err()
+				case autoCode := <-mailCodeCh:
+					stopMailPoll()
+					job.setAwaitingInput(false)
+					if autoCode != "" {
+						usedEmailCodes[autoCode] = true
+						job.setAccountState(idx, "running", "提交邮箱 API 验证码", "", "running", "")
+						ok, err := cdpFillInput(ctx, sess, []string{
+							`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
+							`input[id*="code" i]`, `input[id*="otp" i]`, `input[aria-label*="code" i]`, `input[aria-label*="验证" i]`,
+						}, autoCode)
+						if err == nil && ok {
+							job.addLog(acc.Email, "已自动填入邮箱 API 验证码并提交")
+							_, _ = cdpClickButton(ctx, sess, []string{"continue", "verify", "继续", "验证"}, []string{`button[type="submit"]`})
+							codePrompted = false
+						}
+					}
 				case manualCode := <-job.inputCh:
+					stopMailPoll()
 					job.setAwaitingInput(false)
 					if manualCode != "" {
+						usedEmailCodes[manualCode] = true
 						job.setAccountState(idx, "running", "提交输入的验证码", "", "running", "")
 						ok, err := cdpFillInput(ctx, sess, []string{
 							`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
@@ -1704,12 +1919,14 @@ func (m *codexAutomationManager) driveLoginLoop(
 				continue
 			}
 		} else if codePrompted {
+			stopMailPoll()
 			codePrompted = false
 			job.setAwaitingInput(false)
 		}
 
 		if !stopOnChatGPTReady && st.HasConsent && consentClicks < 4 {
 			consentClicks++
+			job.setAccountProgress(idx, 72)
 			job.setAccountState(idx, "running", "确认 Codex OAuth 授权", "", "running", "")
 			job.addLog(acc.Email, "正在确认 OAuth 授权页面")
 			_, _ = cdpClickButton(ctx, sess, []string{"allow", "authorize", "continue", "codex", "允许", "授权", "继续"}, []string{`button[type="submit"]`})
@@ -1759,8 +1976,9 @@ const jsInspectMFAPage = `(() => {
   const lower = bodyText.toLowerCase();
   const url = String(window.location.href || '');
 
+  const visibleChallengeEl = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')).find(isVisible);
   const hasHumanChallenge = Boolean(
-    document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]') ||
+    visibleChallengeEl ||
     lower.includes('verify you are human') ||
     bodyText.includes('请确认您是真人')
   );
@@ -2098,7 +2316,7 @@ func (m *codexAutomationManager) runRotate2FASingle(
 	if err := sess.Navigate(ctx, ep.ChatGPTLoginURL); err != nil {
 		return fmt.Errorf("打开 ChatGPT 登录页失败: %w", err)
 	}
-	if _, err := m.driveLoginLoop(ctx, ep, sess, nil, job, idx, acc, "", true); err != nil {
+	if _, err := m.driveLoginLoop(ctx, s, ep, sess, nil, job, idx, acc, "", true); err != nil {
 		return fmt.Errorf("登录 ChatGPT 失败: %w", err)
 	}
 	job.addLog(acc.Email, "已登录 ChatGPT，正在进入安全设置（Security）")

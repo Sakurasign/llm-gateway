@@ -422,6 +422,12 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 	}
 	_ = sess.Call(ctx, "Network.enable", nil, nil)
 	_ = sess.Call(ctx, "Runtime.enable", nil, nil)
+	_ = sess.Call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
+		"width":             1280,
+		"height":            900,
+		"deviceScaleFactor": 1,
+		"mobile":            false,
+	}, nil)
 	return sess, nil
 }
 

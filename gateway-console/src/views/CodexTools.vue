@@ -16,12 +16,21 @@ import type { AccountProxy } from '../api/types'
 import CodexRemoteScreen from '../components/CodexRemoteScreen.vue'
 
 const router = useRouter()
-const activeTab = ref<'extract' | 'transfer'>('extract')
+const activeTab = ref<'extract' | 'transfer' | 'integrations'>('extract')
 const pools = ref<SubscriptionPool[]>([])
 const proxies = ref<AccountProxy[]>([])
 const codexPools = computed(() => pools.value.filter(p => p.provider === 'codex_subscription'))
 const headlessOnly = computed(() => Boolean(consoleSession?.value?.browser_headless_only))
 let unmounted = false
+const showLiveScreen = ref(false)
+const uploadingTarget = ref<string>('')
+
+// Tab 3: Ported from lytxsy/gpt-token-extractor (CPA / Sub2API direct push + Mail API auto OTP)
+const intLoading = ref(false)
+const intSaving = ref(false)
+const cpaForm = ref({ base_url: '', management_key: '', has_key: false, enabled: false })
+const sub2Form = ref({ base_url: '', admin_email: '', admin_password: '', has_password: false, enabled: false })
+const mailForm = ref({ base_url: '', admin_key: '', has_key: false, domains_text: '', enabled: false })
 
 // Unified Tab 1: Single-login Extract Sub2API / Cockpit Tools Config & Optional 2FA Rotation
 const inputMode = ref<'single' | 'batch'>('single')
@@ -56,8 +65,8 @@ let pollTimer: ReturnType<typeof setTimeout> | null = null
 let pollEpoch = 0
 let pollFailCount = 0
 
-// Tab 2: Stored account export & Sub2 / Cockpit import
-const exportFormat = ref<'sub2api' | 'cockpit' | 'auth_json'>('sub2api')
+// Tab 2: Stored account export & Sub2 / Cockpit / CPA import
+const exportFormat = ref<'sub2api' | 'cockpit' | 'cpa' | 'auth_json'>('sub2api')
 const exportedJson = ref('')
 const exportedCount = ref(0)
 const exporting = ref(false)
@@ -120,6 +129,123 @@ async function loadProxies() {
     }
   } catch {
     // Non-fatal.
+  }
+}
+
+async function loadIntegrations() {
+  intLoading.value = true
+  try {
+    const cfg = await api.getCodexIntegrations()
+    if (unmounted) return
+    cpaForm.value = {
+      base_url: cfg.cpa.base_url || '',
+      management_key: '',
+      has_key: cfg.cpa.has_management_key,
+      enabled: cfg.cpa.enabled
+    }
+    sub2Form.value = {
+      base_url: cfg.sub2api.base_url || '',
+      admin_email: cfg.sub2api.admin_email || '',
+      admin_password: '',
+      has_password: cfg.sub2api.has_admin_password,
+      enabled: cfg.sub2api.enabled
+    }
+    mailForm.value = {
+      base_url: cfg.mail.base_url || '',
+      admin_key: '',
+      has_key: cfg.mail.has_admin_key,
+      domains_text: (cfg.mail.auto_mail_domains || []).join(', '),
+      enabled: cfg.mail.enabled
+    }
+  } catch {
+    // Non-fatal.
+  } finally {
+    intLoading.value = false
+  }
+}
+
+async function saveIntegration(kind: 'cpa' | 'sub2api' | 'mail') {
+  intSaving.value = true
+  try {
+    const payload: Parameters<typeof api.saveCodexIntegrations>[0] = {}
+    if (kind === 'cpa') {
+      payload.cpa = {
+        base_url: cpaForm.value.base_url.trim(),
+        management_key: cpaForm.value.management_key || undefined,
+        enabled: cpaForm.value.enabled
+      }
+    } else if (kind === 'sub2api') {
+      payload.sub2api = {
+        base_url: sub2Form.value.base_url.trim(),
+        admin_email: sub2Form.value.admin_email.trim(),
+        admin_password: sub2Form.value.admin_password || undefined,
+        enabled: sub2Form.value.enabled
+      }
+    } else {
+      const domains = mailForm.value.domains_text
+        .split(/[\s,，;；]+/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      payload.mail = {
+        base_url: mailForm.value.base_url.trim(),
+        admin_key: mailForm.value.admin_key || undefined,
+        auto_mail_domains: domains,
+        enabled: mailForm.value.enabled
+      }
+    }
+    const cfg = await api.saveCodexIntegrations(payload)
+    if (unmounted) return
+    cpaForm.value.has_key = cfg.cpa.has_management_key
+    cpaForm.value.management_key = ''
+    sub2Form.value.has_password = cfg.sub2api.has_admin_password
+    sub2Form.value.admin_password = ''
+    mailForm.value.has_key = cfg.mail.has_admin_key
+    mailForm.value.admin_key = ''
+    ElMessage.success('配置已加密保存')
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    intSaving.value = false
+  }
+}
+
+async function uploadJobToTarget(target: 'cpa' | 'sub2api', email = '') {
+  if (!activeJob.value || uploadingTarget.value) return
+  const key = `${target}:${email || 'all'}`
+  uploadingTarget.value = key
+  try {
+    const res = await api.uploadCodexJob(activeJob.value.id, target, email)
+    const label = target === 'cpa' ? 'CPA' : 'Sub2API'
+    if (res.failed === 0) {
+      ElMessage.success(`已成功推送 ${res.success} 个账号到 ${label}`)
+    } else {
+      const firstErr = res.details.find(d => d.status === 'error')?.error || ''
+      ElMessage.warning(`${label} 推送完成：成功 ${res.success}，失败 ${res.failed}${firstErr ? `（${firstErr}）` : ''}`)
+    }
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    uploadingTarget.value = ''
+  }
+}
+
+async function uploadAllStoredToTarget(target: 'cpa' | 'sub2api') {
+  if (uploadingTarget.value) return
+  const key = `stored:${target}`
+  uploadingTarget.value = key
+  try {
+    const res = await api.uploadStoredCodexAccounts(target)
+    const label = target === 'cpa' ? 'CPA' : 'Sub2API'
+    if (res.failed === 0) {
+      ElMessage.success(`已成功推送本网关全部 ${res.success} 个账号到 ${label}`)
+    } else {
+      const firstErr = res.details.find(d => d.status === 'error')?.error || ''
+      ElMessage.warning(`${label} 批量推送：成功 ${res.success}，失败 ${res.failed}${firstErr ? `（${firstErr}）` : ''}`)
+    }
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    uploadingTarget.value = ''
   }
 }
 
@@ -209,12 +335,16 @@ function resumePolling() {
 async function startJob() {
   if (starting.value) return
   if (inputMode.value === 'single') {
-    if (!form.value.email.trim() || !form.value.password) {
-      ElMessage.warning('请输入 GPT 邮箱和密码')
+    if (!form.value.email.trim()) {
+      ElMessage.warning('请输入 GPT 邮箱')
+      return
+    }
+    if (form.value.rotate_2fa && !form.value.password) {
+      ElMessage.warning('同时更换 2FA 时需要填写 GPT 登录密码')
       return
     }
   } else if (!form.value.batch_text.trim()) {
-    ElMessage.warning('请粘贴至少一行账号（邮箱----密码----2FA密钥）')
+    ElMessage.warning('请粘贴至少一行账号（支持 邮箱----密码----2FA 或每行纯邮箱走验证码登录）')
     return
   }
 
@@ -354,6 +484,7 @@ async function clearJob() {
   }
   if (unmounted || activeJob.value?.id !== id) return
   activeJob.value = undefined
+  showLiveScreen.value = false
   pollError.value = ''
   form.value.password = ''
   form.value.totp_secret = ''
@@ -481,6 +612,7 @@ async function runImportToPool() {
 onMounted(() => {
   void loadPools()
   void loadProxies()
+  void loadIntegrations()
 })
 onUnmounted(() => {
   unmounted = true
@@ -519,8 +651,8 @@ onUnmounted(() => {
                 <el-form-item label="GPT 邮箱" required>
                   <el-input v-model="form.email" aria-label="提取 GPT 邮箱" placeholder="user@example.com" autocomplete="off" />
                 </el-form-item>
-                <el-form-item label="GPT 密码" required>
-                  <el-input v-model="form.password" aria-label="提取 GPT 密码" type="password" show-password autocomplete="new-password" placeholder="输入 GPT 登录密码" />
+                <el-form-item :label="form.rotate_2fa ? 'GPT 密码' : 'GPT 密码（可留空，留空自动走邮箱验证码登录）'" :required="form.rotate_2fa">
+                  <el-input v-model="form.password" aria-label="提取 GPT 密码" type="password" show-password autocomplete="new-password" placeholder="输入密码，或留空走一次性邮箱验证码登录" />
                 </el-form-item>
               </div>
               <el-form-item label="2FA 密钥（支持纯 Base32、otpauth:// 或 https://2fa.live/tok/... 自动去掉网址前缀，无 2FA 可留空）">
@@ -618,6 +750,7 @@ onUnmounted(() => {
                 <el-radio-group v-model="exportFormat" aria-label="导出目标格式">
                   <el-radio-button value="sub2api">Sub2API (sub2api-data v1)</el-radio-button>
                   <el-radio-button value="cockpit">Cockpit Tools</el-radio-button>
+                  <el-radio-button value="cpa">CPA JSON</el-radio-button>
                   <el-radio-button value="auth_json">Codex auth.json</el-radio-button>
                 </el-radio-group>
               </el-form-item>
@@ -664,6 +797,72 @@ onUnmounted(() => {
           </section>
         </div>
       </el-tab-pane>
+
+      <!-- Tab 3: Direct Upload to Sub2API / CPA & Auto Mail API OTP (ported from gpt-token-extractor) -->
+      <el-tab-pane label="自动推送 & 邮箱接码" name="integrations">
+        <div class="transfer-grid">
+          <section class="console-card tool-card" v-loading="intLoading">
+            <h3>Sub2API 一键上传配置</h3>
+            <p class="dim">提取 Token 后可直接调用 Sub2API 管理接口自动创建 OpenAI OAuth 账号，也支持一键批量推送全站已存账号。</p>
+            <el-form label-position="top" @submit.prevent="saveIntegration('sub2api')">
+              <el-form-item label="Sub2API 地址">
+                <el-input v-model="sub2Form.base_url" placeholder="http://127.0.0.1:8080" autocomplete="off" />
+              </el-form-item>
+              <el-form-item label="管理员邮箱">
+                <el-input v-model="sub2Form.admin_email" placeholder="admin@sub2api.local" autocomplete="off" />
+              </el-form-item>
+              <el-form-item :label="sub2Form.has_password ? '管理员密码（已加密保存，留空保持不变）' : '管理员密码'">
+                <el-input v-model="sub2Form.admin_password" type="password" show-password autocomplete="new-password" placeholder="输入 Sub2API 管理员密码" />
+              </el-form-item>
+              <el-checkbox v-model="sub2Form.enabled" style="margin-bottom: 12px">提取成功后自动上传到 Sub2API</el-checkbox>
+              <div class="export-actions">
+                <el-button type="primary" native-type="submit" :loading="intSaving">保存 Sub2API 配置</el-button>
+                <el-button :loading="uploadingTarget === 'stored:sub2api'" @click="uploadAllStoredToTarget('sub2api')">一键推送全站到 Sub2API</el-button>
+              </div>
+            </el-form>
+          </section>
+
+          <section class="console-card tool-card" v-loading="intLoading">
+            <h3>CPA 一键上传配置</h3>
+            <p class="dim">提取后自动生成 <code>codex-邮箱-plus.json</code> 并通过 <code>/v0/management/auth-files</code> 上传至 CPA 后端。</p>
+            <el-form label-position="top" @submit.prevent="saveIntegration('cpa')">
+              <el-form-item label="CPA 后端地址">
+                <el-input v-model="cpaForm.base_url" placeholder="https://cpa.example.com" autocomplete="off" />
+              </el-form-item>
+              <el-form-item :label="cpaForm.has_key ? 'Management Key（已加密保存，留空保持不变）' : 'Management Key'">
+                <el-input v-model="cpaForm.management_key" type="password" show-password autocomplete="new-password" placeholder="只需填 Key，不需要 Bearer 前缀" />
+              </el-form-item>
+              <el-checkbox v-model="cpaForm.enabled" style="margin-bottom: 12px">提取成功后自动上传到 CPA</el-checkbox>
+              <div class="export-actions">
+                <el-button type="primary" native-type="submit" :loading="intSaving">保存 CPA 配置</el-button>
+                <el-button :loading="uploadingTarget === 'stored:cpa'" @click="uploadAllStoredToTarget('cpa')">一键推送全站到 CPA</el-button>
+              </div>
+            </el-form>
+          </section>
+        </div>
+
+        <section class="console-card tool-card" style="margin-top: 16px" v-loading="intLoading">
+          <h3>邮箱验证码自动轮询（兼容 gpt-token-extractor 邮件 API）</h3>
+          <p class="dim">启用后，遇到 OpenAI 邮箱一次性验证码且邮箱域名命中下方列表时，后台自动轮询 <code>/admin/mails?limit=50</code> 提取 6 位验证码并自动提交（仍可随时手动输入覆盖）。</p>
+          <el-form label-position="top" @submit.prevent="saveIntegration('mail')">
+            <div class="tool-grid">
+              <el-form-item label="Mail API 地址">
+                <el-input v-model="mailForm.base_url" placeholder="https://your-mail-api.example.com" autocomplete="off" />
+              </el-form-item>
+              <el-form-item :label="mailForm.has_key ? 'Admin Key（已加密保存，留空保持不变）' : 'Admin Key（x-admin-auth）'">
+                <el-input v-model="mailForm.admin_key" type="password" show-password autocomplete="new-password" placeholder="输入邮件 API 管理密钥" />
+              </el-form-item>
+            </div>
+            <el-form-item label="自动接码邮箱域名（逗号分隔，留空表示匹配全部邮箱）">
+              <el-input v-model="mailForm.domains_text" placeholder="example.com, your-domain.xyz" autocomplete="off" />
+            </el-form-item>
+            <el-checkbox v-model="mailForm.enabled" style="margin-bottom: 12px">启用邮箱 API 自动轮询验证码</el-checkbox>
+            <div>
+              <el-button type="primary" native-type="submit" :loading="intSaving">保存接码配置</el-button>
+            </div>
+          </el-form>
+        </section>
+      </el-tab-pane>
     </el-tabs>
 
     <!-- Live Job Monitor & Export Output -->
@@ -676,6 +875,12 @@ onUnmounted(() => {
         </div>
         <div class="export-actions">
           <el-button
+            v-if="activeJob.has_active_session && activeJob.status !== 'waiting_human'"
+            size="small"
+            plain
+            @click="showLiveScreen = !showLiveScreen"
+          >{{ showLiveScreen ? '隐藏实时画面' : '查看实时画面' }}</el-button>
+          <el-button
             v-if="activeJob.has_live_session && !jobActive"
             type="warning"
             size="small"
@@ -687,6 +892,13 @@ onUnmounted(() => {
           <el-button v-else :icon="Delete" size="small" @click="clearJob">结束会话并清除结果</el-button>
         </div>
       </div>
+
+      <el-progress
+        v-if="typeof activeJob.progress === 'number'"
+        :percentage="activeJob.progress"
+        :status="activeJob.status === 'completed' ? 'success' : activeJob.status === 'failed' ? 'exception' : undefined"
+        style="margin-bottom: 14px"
+      />
 
       <el-alert v-if="pollError" type="warning" show-icon :closable="false" style="margin-bottom: 12px">
         <template #title>
@@ -705,7 +917,11 @@ onUnmounted(() => {
         :title="activeJob.prompt || '检测到人机验证，请在下方远程浏览器画面中手动点击完成后自动继续。'"
         style="margin-bottom: 12px"
       />
-      <CodexRemoteScreen v-if="activeJob.status === 'waiting_human'" :job-id="activeJob.id" :active="true" />
+      <CodexRemoteScreen
+        v-if="activeJob.status === 'waiting_human' || (showLiveScreen && activeJob.has_active_session)"
+        :job-id="activeJob.id"
+        :active="true"
+      />
 
       <div v-if="activeJob.status === 'waiting_email_code'" class="otp-box">
         <el-alert type="warning" show-icon :closable="false" :title="activeJob.prompt || 'OpenAI 要求输入验证码'" />
@@ -725,15 +941,47 @@ onUnmounted(() => {
         <el-table-column prop="step" label="当前步骤" min-width="150" />
         <el-table-column prop="chatgpt_account_id" label="Account ID" min-width="140" show-overflow-tooltip />
         <el-table-column prop="message" label="说明" min-width="180" show-overflow-tooltip />
-        <el-table-column v-if="activeJob.has_live_session" label="操作" width="135">
+        <el-table-column label="快捷操作" min-width="220">
           <template #default="{ row }">
-            <el-button
-              v-if="row.status === 'success' && !row.new_totp_secret"
-              type="primary"
-              link
-              :loading="rotatingLive"
-              @click="rotateInCurrentSession"
-            >同会话换 2FA</el-button>
+            <div class="export-actions">
+              <el-button
+                v-if="row.refresh_token"
+                type="primary"
+                link
+                size="small"
+                @click="copyText(row.refresh_token, 'Refresh Token (RT)')"
+              >复制 RT</el-button>
+              <el-button
+                v-if="row.cpa_json"
+                link
+                size="small"
+                @click="downloadJson(row.cpa_json, row.cpa_filename || `codex-${row.email}-plus.json`)"
+              >下载 CPA</el-button>
+              <el-button
+                v-if="row.refresh_token"
+                type="warning"
+                link
+                size="small"
+                :loading="uploadingTarget === `sub2api:${row.email}`"
+                @click="uploadJobToTarget('sub2api', row.email)"
+              >推 Sub2API</el-button>
+              <el-button
+                v-if="row.cpa_json"
+                type="success"
+                link
+                size="small"
+                :loading="uploadingTarget === `cpa:${row.email}`"
+                @click="uploadJobToTarget('cpa', row.email)"
+              >推 CPA</el-button>
+              <el-button
+                v-if="activeJob.has_live_session && row.status === 'success' && !row.new_totp_secret"
+                type="primary"
+                link
+                size="small"
+                :loading="rotatingLive"
+                @click="rotateInCurrentSession"
+              >同会话换 2FA</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -797,6 +1045,38 @@ onUnmounted(() => {
           </div>
           <el-input :model-value="activeJob.cockpit_json" type="textarea" :rows="8" readonly class="mono-textarea" />
         </div>
+      </div>
+
+      <div v-if="activeJob.cpa_json" class="export-block" style="margin-top: 12px">
+        <div class="export-head">
+          <div>
+            <strong>CPA 凭证格式（codex-邮箱-plus.json）</strong>
+            <div class="dim">兼容 gpt-token-extractor 与 CLI Proxy API，支持一键推送至 CPA / Sub2API</div>
+          </div>
+          <div class="export-actions">
+            <el-button
+              type="warning"
+              size="small"
+              :icon="Upload"
+              :loading="uploadingTarget === 'sub2api:all'"
+              @click="uploadJobToTarget('sub2api')"
+            >一键推送 Sub2API</el-button>
+            <el-button
+              type="success"
+              size="small"
+              :icon="Upload"
+              :loading="uploadingTarget === 'cpa:all'"
+              @click="uploadJobToTarget('cpa')"
+            >一键推送 CPA</el-button>
+            <el-button size="small" :icon="CopyDocument" @click="copyText(activeJob.cpa_json || '', 'CPA JSON')">复制</el-button>
+            <el-button
+              size="small"
+              :icon="Download"
+              @click="downloadJson(activeJob.cpa_json || '', activeJob.results[0]?.cpa_filename || 'codex-cpa.json')"
+            >下载</el-button>
+          </div>
+        </div>
+        <el-input :model-value="activeJob.cpa_json" type="textarea" :rows="6" readonly class="mono-textarea" />
       </div>
 
       <div v-if="activeJob.auth_json" class="export-block" style="margin-top: 12px">

@@ -205,12 +205,16 @@ export interface CodexAccountResult {
   email: string
   status: 'pending' | 'running' | 'waiting_human' | 'waiting_email_code' | 'success' | 'failed' | 'cancelled'
   step: string
+  progress?: number
   message?: string
   chatgpt_account_id?: string
   chatgpt_user_id?: string
   plan_type?: string
   expires_at?: number
   imported_to_pool?: boolean
+  refresh_token?: string
+  cpa_filename?: string
+  cpa_json?: string
   new_totp_secret?: string
   otpauth_uri?: string
   qr_data_url?: string
@@ -223,6 +227,7 @@ export interface CodexJobSnapshot {
   id: string
   mode: CodexJobMode
   status: 'running' | 'waiting_human' | 'waiting_email_code' | 'completed' | 'failed' | 'cancelled'
+  progress?: number
   prompt?: string
   created_at: string
   updated_at: string
@@ -234,8 +239,37 @@ export interface CodexJobSnapshot {
   sub2api_json?: string
   cockpit_json?: string
   auth_json?: string
+  cpa_json?: string
   extracted_count: number
+  has_active_session?: boolean
   has_live_session?: boolean
+}
+
+export interface CodexIntegrationsConfig {
+  mail: {
+    base_url: string
+    has_admin_key: boolean
+    auto_mail_domains: string[]
+    enabled: boolean
+  }
+  cpa: {
+    base_url: string
+    has_management_key: boolean
+    enabled: boolean
+  }
+  sub2api: {
+    base_url: string
+    admin_email: string
+    has_admin_password: boolean
+    enabled: boolean
+  }
+}
+
+export interface CodexUploadResult {
+  ok: boolean
+  success: number
+  failed: number
+  details: { email: string; status: 'ok' | 'error'; error?: string }[]
 }
 
 export interface CodexTOTPPreview {
@@ -316,8 +350,19 @@ export const api = {
   parseCodexAccounts: (text: string) =>
     request<{ accounts: { email: string; has_password: boolean; has_2fa: boolean; totp_secret: string }[]; skipped: number; issues: string[] }>(
       '/admin/api/v1/codex-tools/parse', body('POST', { text })),
-  exportCodexAccounts: (format: 'sub2api' | 'cockpit' | 'auth_json', accountIds: number[] = []) =>
+  exportCodexAccounts: (format: 'sub2api' | 'cockpit' | 'cpa' | 'auth_json', accountIds: number[] = []) =>
     request<{ format: string; count: number; skipped?: number; json: string }>('/admin/api/v1/codex-tools/export', body('POST', { format, account_ids: accountIds })),
+  getCodexIntegrations: () =>
+    request<CodexIntegrationsConfig>('/admin/api/v1/codex-tools/integrations'),
+  saveCodexIntegrations: (input: {
+    mail?: { base_url: string; admin_key?: string; clear_admin_key?: boolean; auto_mail_domains: string[]; enabled: boolean }
+    cpa?: { base_url: string; management_key?: string; clear_management_key?: boolean; enabled: boolean }
+    sub2api?: { base_url: string; admin_email: string; admin_password?: string; clear_admin_password?: boolean; enabled: boolean }
+  }) => request<CodexIntegrationsConfig>('/admin/api/v1/codex-tools/integrations', body('PUT', input)),
+  uploadCodexJob: (id: string, target: 'cpa' | 'sub2api', email = '') =>
+    request<CodexUploadResult>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/upload`, body('POST', { target, email })),
+  uploadStoredCodexAccounts: (target: 'cpa' | 'sub2api', accountIds: number[] = []) =>
+    request<CodexUploadResult>('/admin/api/v1/codex-tools/upload-stored', body('POST', { target, account_ids: accountIds })),
   gptVaultAccounts: () => request<{ data: GPTVaultAccount[]; remaining_seconds: number }>('/admin/api/v1/gpt-2fa/accounts'),
   saveGPTVaultAccounts: (input: { raw_text?: string; accounts?: { email: string; password?: string; totp_secret?: string; note?: string }[] }) =>
     request<{ saved: number; skipped: number; ids: number[] }>('/admin/api/v1/gpt-2fa/accounts', body('POST', input)),

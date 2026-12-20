@@ -366,6 +366,49 @@ func BuildOfficialAuthJSON(acc CodexExtractedAccount) map[string]any {
 	}
 }
 
+// BuildCPAExport generates the CPA (CLI Proxy API) JSON credential format matching gpt-token-extractor.
+func BuildCPAExport(acc CodexExtractedAccount) map[string]any {
+	acc.normalize()
+	tz := time.FixedZone("CST", 8*3600)
+	now := time.Now().In(tz)
+	expired := ""
+	if acc.ExpiresAt > 0 {
+		expired = time.Unix(acc.ExpiresAt, 0).In(tz).Format("2006-01-02T15:04:05+08:00")
+	}
+	return map[string]any{
+		"access_token":  acc.AccessToken,
+		"account_id":    acc.AccountID,
+		"disabled":      false,
+		"email":         acc.Email,
+		"expired":       expired,
+		"id_token":      acc.IDToken,
+		"last_refresh":  now.Format("2006-01-02T15:04:05+08:00"),
+		"refresh_token": acc.RefreshToken,
+		"type":          "codex",
+	}
+}
+
+// BuildCPACredentialFilename returns a safe codex-{email}-plus.json filename matching gpt-token-extractor.
+func BuildCPACredentialFilename(email string) string {
+	clean := strings.TrimSpace(email)
+	if clean == "" {
+		clean = "account"
+	}
+	var b strings.Builder
+	for _, r := range clean {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '@' || r == '.' || r == '-' || r == '_' || r == '+' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), ".")
+	if out == "" {
+		out = "account"
+	}
+	return "codex-" + out + "-plus.json"
+}
+
 // ParseCodexImportJSON strictly parses Sub2API export, Cockpit Tools export, official auth.json, or Sakura raw array.
 func ParseCodexImportJSON(raw []byte) ([]subscriptionCredential, string, error) {
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))

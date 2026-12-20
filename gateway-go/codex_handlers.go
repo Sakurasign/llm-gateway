@@ -184,12 +184,13 @@ func (s *Server) handleCreateCodexJob(w http.ResponseWriter, r *http.Request) {
 
 	var accounts []GPTAccountInput
 	seen := make(map[string]bool)
+	allowPasswordless := req.Mode == codexModeExtract
 	appendUnique := func(in GPTAccountInput) {
 		in.Email = strings.TrimSpace(in.Email)
 		// Never trim passwords so passwords with leading/trailing spaces are preserved verbatim (P2-02).
 		in.TOTPSecret = strings.TrimSpace(in.TOTPSecret)
 		in.Note = strings.TrimSpace(in.Note)
-		if in.Email == "" || !strings.Contains(in.Email, "@") || in.Password == "" {
+		if in.Email == "" || !strings.Contains(in.Email, "@") || (!allowPasswordless && in.Password == "") {
 			return
 		}
 		key := strings.ToLower(in.Email)
@@ -211,9 +212,22 @@ func (s *Server) handleCreateCodexJob(w http.ResponseWriter, r *http.Request) {
 		for _, a := range parsed {
 			appendUnique(a)
 		}
+		// In passwordless extract mode, also accept plain email-per-line lists (like gpt-token-extractor).
+		if allowPasswordless && len(parsed) == 0 {
+			for _, rawLine := range strings.Split(strings.ReplaceAll(req.BatchText, "\r\n", "\n"), "\n") {
+				cand := strings.TrimSpace(rawLine)
+				if looksLikeEmail(cand) {
+					appendUnique(GPTAccountInput{Email: cand})
+				}
+			}
+		}
 	}
 	if len(accounts) == 0 {
-		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请至少提供一个有效的 GPT 邮箱和密码")
+		if allowPasswordless {
+			writeAPIError(w, 400, "invalid_request_error", "bad_request", "请至少提供一个有效的 GPT 邮箱")
+		} else {
+			writeAPIError(w, 400, "invalid_request_error", "bad_request", "请至少提供一个有效的 GPT 邮箱和密码")
+		}
 		return
 	}
 	if len(accounts) > 100 {
@@ -258,25 +272,33 @@ func (s *Server) handleCreateCodexJob(w http.ResponseWriter, r *http.Request) {
 	var onRotated func(email, newSecret, recoveryCode string) (bool, error)
 	// Strictly respect SaveToVault opt-in: when save_to_vault is false, never read or mutate the vault (P1-07).
 	if req.SaveToVault && s.store != nil {
-		beforeLaunch = func() error {
-			_, b, err := s.store.upsertGPTVaultAccountsBatch(r.Context(), ownerID, accounts)
-			if err != nil {
-				return err
+		vaultAccounts := make([]GPTAccountInput, 0, len(accounts))
+		for _, a := range accounts {
+			if a.Password != "" || strings.TrimSpace(a.TOTPSecret) != "" {
+				vaultAccounts = append(vaultAccounts, a)
 			}
-			bindings = b
-			return nil
 		}
-		onRotated = func(accEmail, newSecret, recoveryCode string) (bool, error) {
-			b, ok := bindings[strings.ToLower(strings.TrimSpace(accEmail))]
-			if !ok {
-				return false, nil
+		if len(vaultAccounts) > 0 {
+			beforeLaunch = func() error {
+				_, b, err := s.store.upsertGPTVaultAccountsBatch(r.Context(), ownerID, vaultAccounts)
+				if err != nil {
+					return err
+				}
+				bindings = b
+				return nil
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := s.store.updateGPTVaultRotated2FAByID(ctx, b.ID, ownerID, b.Version, accEmail, newSecret, recoveryCode); err != nil {
-				return false, err
+			onRotated = func(accEmail, newSecret, recoveryCode string) (bool, error) {
+				b, ok := bindings[strings.ToLower(strings.TrimSpace(accEmail))]
+				if !ok {
+					return false, nil
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if err := s.store.updateGPTVaultRotated2FAByID(ctx, b.ID, ownerID, b.Version, accEmail, newSecret, recoveryCode); err != nil {
+					return false, err
+				}
+				return true, nil
 			}
-			return true, nil
 		}
 	}
 
@@ -493,8 +515,8 @@ func (s *Server) handleExportStoredCodexAccounts(w http.ResponseWriter, r *http.
 	if req.Format == "" {
 		req.Format = "sub2api"
 	}
-	if req.Format != "sub2api" && req.Format != "cockpit" && req.Format != "auth_json" {
-		writeAPIError(w, 400, "invalid_request_error", "bad_request", "导出格式须为 sub2api、cockpit 或 auth_json")
+	if req.Format != "sub2api" && req.Format != "cockpit" && req.Format != "auth_json" && req.Format != "cpa" {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "导出格式须为 sub2api、cockpit、cpa 或 auth_json")
 		return
 	}
 
@@ -556,6 +578,16 @@ func (s *Server) handleExportStoredCodexAccounts(w http.ResponseWriter, r *http.
 		payload = BuildSub2APIExport(accounts)
 	case "cockpit":
 		payload = BuildCockpitToolsExport(accounts, false)
+	case "cpa":
+		if len(accounts) == 1 {
+			payload = BuildCPAExport(accounts[0])
+		} else {
+			items := make([]map[string]any, 0, len(accounts))
+			for _, a := range accounts {
+				items = append(items, BuildCPAExport(a))
+			}
+			payload = items
+		}
 	case "auth_json":
 		payload = BuildOfficialAuthJSON(accounts[0])
 	}

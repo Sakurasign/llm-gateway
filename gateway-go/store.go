@@ -156,7 +156,7 @@ ALTER TABLE balance_ledger DROP CONSTRAINT IF EXISTS balance_ledger_kind_check;
 ALTER TABLE balance_ledger ADD CONSTRAINT balance_ledger_kind_check CHECK (kind IN ('LEGACY_OPENING','ADMIN_CREDIT','RESERVE','SETTLE_REFUND','SETTLE_EXTRA','SETTLE_EXACT','FULL_REFUND'));
 ALTER TABLE balance_ledger ADD COLUMN IF NOT EXISTS reconciled_by BIGINT REFERENCES users(id);
 CREATE INDEX IF NOT EXISTS idx_balance_ledger_user_id ON balance_ledger(user_id);
-` + subscriptionSchema + legacyBillsSchema + legacySubscriptionSchema + mfaSchema + gptVaultSchema + proxySchema
+` + subscriptionSchema + legacyBillsSchema + legacySubscriptionSchema + mfaSchema + gptVaultSchema + proxySchema + codexIntegrationsSchema
 
 type User struct {
 	ID                int64     `json:"id"`
