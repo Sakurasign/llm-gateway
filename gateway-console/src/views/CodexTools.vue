@@ -44,7 +44,7 @@ const mailForm = ref({ base_url: '', admin_key: '', has_key: false, domains_text
 // Tab 2: Three-way config converter (Cockpit <-> Sub2API <-> CPA <-> auth.json)
 const convertInput = ref('')
 const convertTarget = usePersistedRef<'sub2api' | 'cockpit' | 'cpa' | 'auth_json'>('codex.convert_target', 'sub2api', isExportFmt)
-const convertIncludeSensitive = ref(false)
+const convertIncludeSensitive = usePersistedRef<boolean>('codex.convert_include_sensitive', false)
 const converting = ref(false)
 const convertResult = ref<CodexConvertResult>()
 
@@ -879,6 +879,9 @@ onUnmounted(() => {
                     <el-radio-button value="auth_json">Codex auth.json</el-radio-button>
                   </el-radio-group>
                 </el-form-item>
+                <el-checkbox v-if="convertTarget === 'cockpit'" v-model="convertIncludeSensitive" style="margin-bottom: 10px">
+                  保留源文件中的密码与 2FA 密钥备注（如有）
+                </el-checkbox>
                 <div>
                   <el-button type="primary" :loading="converting" :disabled="!convertInput.trim()" @click="runConvertConfig">立即互转</el-button>
                   <el-button v-if="convertInput" @click="convertInput = ''; convertResult = undefined">清空</el-button>
@@ -1028,7 +1031,10 @@ onUnmounted(() => {
               <el-form-item :label="cockpitForm.has_key ? 'API Key / Bearer Token（已加密保存，留空保持不变）' : 'API Key / Bearer Token（可选）'">
                 <el-input v-model="cockpitForm.api_key" type="password" show-password autocomplete="new-password" placeholder="可选，将作为 Authorization: Bearer 发送" />
               </el-form-item>
-              <el-checkbox v-model="cockpitForm.enabled" style="margin-bottom: 12px">提取成功后自动上传到 Cockpit</el-checkbox>
+              <div class="option-panel" style="margin: 0 0 12px">
+                <el-checkbox v-model="cockpitForm.include_sensitive">推送时附带密码与 2FA 密钥备注（如有）</el-checkbox>
+                <el-checkbox v-model="cockpitForm.enabled">提取成功后自动上传到 Cockpit</el-checkbox>
+              </div>
               <div class="export-actions">
                 <el-button type="primary" native-type="submit" :loading="intSaving">保存 Cockpit 配置</el-button>
                 <el-button :loading="uploadingTarget === 'stored:cockpit'" @click="uploadAllStoredToTarget('cockpit')">一键推送全站到 Cockpit</el-button>
