@@ -16,7 +16,7 @@ export interface ApiEnvelope<T> {
 export interface LoginResponse {
   token: string
   username: string
-  role: string
+  role: 'USER' | 'ADMIN' | 'SUPER_ADMIN'
   expiresIn: number
 }
 
@@ -28,7 +28,7 @@ export interface StatsOverview {
   input_tokens: number
   output_tokens: number
   cost_micro: number
-  avg_ms: number
+  avg_ms: number | null
   successRate: number
 }
 
@@ -44,7 +44,7 @@ export interface ChannelStat {
   channel_name: string
   requests: number
   errors: number
-  avg_ms: number
+  avg_ms: number | null
   cost_micro: number
 }
 
@@ -71,6 +71,8 @@ export interface ChannelInfo {
   apiKeyInQuery: boolean
   hasCredential: boolean
   passthrough: boolean
+  virtualModel?: string
+  upstreamModel?: string
   enabled: boolean
 }
 
@@ -348,7 +350,9 @@ export interface GatewayKey {
 }
 
 export type GatewayKeyInput = Pick<GatewayKey, 'name' | 'enabled' | 'ipAllow' | 'ipDeny'> & {
-  groupIds: number[]
+  groupIds?: number[]
+  channelOnly?: boolean
+  ownerUserId?: number
   customKey?: string
   expiresAt: number
   rpmLimit: number

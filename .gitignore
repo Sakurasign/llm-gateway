@@ -45,6 +45,8 @@ yarn-error.log*
 .env
 .env.*
 !.env.example
+Sakura网关交接.md
+*.exe
 *.local.yml
 *.local.yaml
 application-local.yml

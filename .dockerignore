@@ -1,8 +1,12 @@
-# 构建产物
+# 构建产物与已弃用的 Java 目录（Docker 仅构建 Go + Vue）
 **/target/
 **/dist/
 build/
 *.jar
+gateway-server/
+mock-upstream/
+pom.xml
+Dockerfile.mock
 
 # 依赖
 **/node_modules/

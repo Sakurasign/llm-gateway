@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowUp, Box, CircleCheck, Connection, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
-import { api } from '../api/client'
+import { api, consoleSession } from '../api/client'
 import { protocols } from '../api/protocols'
 import type { ChannelInfo, ChannelPayload, ChannelProtocol } from '../api/types'
 
@@ -17,7 +17,10 @@ const dialog = ref(false)
 const importing = ref(false)
 const yaml = ref('')
 const editing = ref<number>()
-const defaults = (): ChannelPayload => ({ name: '', protocol: 'OPENAI_RESPONSES', baseUrl: '', apiKey: '', priority: 100,
+type ChannelForm = ChannelPayload & { virtualModel: string; upstreamModel: string }
+const goGateway = computed(() => consoleSession.value?.subscription_pools === true)
+const offeredProtocols = computed(() => Object.entries(protocols).filter(([key]) => !goGateway.value || !['WORKBUDDY', 'CODEX_SUBSCRIPTION'].includes(key)))
+const defaults = (): ChannelForm => ({ name: '', virtualModel: '', upstreamModel: '', protocol: 'OPENAI_RESPONSES', baseUrl: '', apiKey: '', priority: 100,
   weight: 100, maxInflight: 200, timeoutMs: 60000, passthrough: true, enabled: true, apiKeyInQuery: false })
 const form = ref(defaults())
 const managed = computed(() => ['WORKBUDDY','CODEX_SUBSCRIPTION'].includes(form.value.protocol))
@@ -40,7 +43,7 @@ async function load() {
 }
 function edit(channel?: ChannelInfo) {
   editing.value = channel?.id
-  form.value = channel ? { ...channel, apiKey: '' } : defaults()
+  form.value = channel ? { ...channel, apiKey: '', virtualModel: channel.virtualModel ?? '', upstreamModel: channel.upstreamModel ?? '' } : defaults()
   dialog.value = true
 }
 async function action(run: () => Promise<unknown>, message: string) {
@@ -51,7 +54,13 @@ async function action(run: () => Promise<unknown>, message: string) {
 }
 async function save() {
   if (!form.value.name.trim() || !form.value.baseUrl.trim()) { ElMessage.warning('请填写渠道名称和上游地址'); return }
-  if (await action(() => api.saveChannel(version.value, form.value, editing.value), '渠道已发布')) dialog.value = false
+  if (goGateway.value && (!form.value.virtualModel.trim() || !form.value.upstreamModel.trim())) {
+    ElMessage.warning('请填写客户端模型和上游模型')
+    return
+  }
+  if (await action(() => goGateway.value && !editing.value
+    ? api.saveCustomProvider(version.value, form.value)
+    : api.saveChannel(version.value, form.value, editing.value), '渠道已发布')) dialog.value = false
 }
 async function remove(row: ChannelInfo) {
   try { await ElMessageBox.confirm(`删除渠道「${row.name}」？仍有关联模型时，需先移除绑定。`, '删除渠道', { type: 'warning' }) }
@@ -68,10 +77,10 @@ onMounted(load)
 <template>
   <section class="workspace-page" aria-labelledby="channels-heading">
     <div class="page-heading">
-      <div><h1 id="channels-heading">上游渠道</h1><p>配置提供方、连接凭证和请求优先级。</p></div>
+      <div><h1 id="channels-heading">上游渠道</h1><p>{{ goGateway ? '配置上游、凭证和模型，再使用「通用渠道」密钥接入。' : '配置上游和凭证后，在「模型映射」中绑定模型，并创建用途为「通用渠道」的网关密钥。' }}</p></div>
       <div class="page-actions">
         <router-link class="el-button" to="/models">通用模型配置</router-link>
-        <el-button :icon="Upload" @click="importing = true">导入 YAML</el-button>
+        <el-button v-if="!goGateway" :icon="Upload" @click="importing = true">导入 YAML</el-button>
         <el-button type="primary" :icon="Plus" @click="edit()">新增渠道</el-button>
       </div>
     </div>
@@ -115,18 +124,22 @@ onMounted(load)
       <el-form label-position="top" @submit.prevent="save">
         <div class="form-grid">
           <el-form-item label="渠道名称" required><el-input v-model="form.name" maxlength="64" placeholder="例如 WorkBuddy" /></el-form-item>
-          <el-form-item label="协议" required><el-select v-model="form.protocol"><el-option v-for="(item, key) in protocols" :key="key" :label="item.name" :value="key" /></el-select></el-form-item>
+          <el-form-item label="协议" required><el-select v-model="form.protocol"><el-option v-for="[key, item] in offeredProtocols" :key="key" :label="item.name" :value="key" /></el-select></el-form-item>
         </div>
-        <el-form-item label="上游根地址" required><el-input v-model="form.baseUrl" :disabled="managed" placeholder="https://api.openai.com" /></el-form-item>
+        <el-form-item label="上游根地址" required><el-input v-model="form.baseUrl" :disabled="managed" placeholder="https://api.openai.com" /><span class="form-hint">可填写服务根地址或包含 /v1 的地址。</span></el-form-item>
         <el-form-item v-if="!managed" label="上游 API Key"><el-input v-model="form.apiKey" type="password" show-password :placeholder="editing ? '留空保留现有凭证' : '写入后加密保存'" /></el-form-item>
         <p v-else class="form-hint">在 <router-link to="/accounts" @click="dialog = false">账号池</router-link> 添加授权账号。</p>
-        <div class="form-grid">
+        <div v-if="goGateway" class="form-grid">
+          <el-form-item label="客户端模型" required><el-input v-model="form.virtualModel" aria-label="客户端模型" /></el-form-item>
+          <el-form-item label="上游模型" required><el-input v-model="form.upstreamModel" aria-label="上游模型" /></el-form-item>
+        </div>
+        <div v-else class="form-grid">
           <el-form-item label="优先级"><el-input-number v-model="form.priority" :min="0" /></el-form-item>
           <el-form-item label="权重"><el-input-number v-model="form.weight" :min="1" /></el-form-item>
           <el-form-item label="并发上限"><el-input-number v-model="form.maxInflight" :min="1" :max="100000" /></el-form-item>
           <el-form-item label="超时（毫秒）"><el-input-number v-model="form.timeoutMs" :min="100" :max="600000" :step="1000" /></el-form-item>
         </div>
-        <div class="checkboxes"><el-checkbox v-model="form.enabled">启用渠道</el-checkbox><el-checkbox v-model="form.passthrough">允许透传</el-checkbox><el-checkbox v-if="form.protocol === 'GEMINI'" v-model="form.apiKeyInQuery">Query 鉴权</el-checkbox></div>
+        <div class="checkboxes"><el-checkbox v-model="form.enabled">启用渠道</el-checkbox><el-checkbox v-if="!goGateway" v-model="form.passthrough">允许透传</el-checkbox><el-checkbox v-if="!goGateway && form.protocol === 'GEMINI'" v-model="form.apiKeyInQuery">Query 鉴权</el-checkbox></div>
       </el-form>
       <template #footer><el-button @click="dialog = false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存并发布</el-button></template>
     </el-dialog>

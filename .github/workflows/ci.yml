@@ -8,31 +8,31 @@ on:
 
 jobs:
   backend:
-    name: Backend (Java 17)
+    name: Backend (Go)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: gateway-go
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
-          java-version: '17'
-          distribution: 'temurin'
-          cache: maven
+          go-version-file: gateway-go/go.mod
+          cache-dependency-path: gateway-go/go.sum
 
-      - name: Build and test
-        run: mvn -B clean package
+      - name: Vet and build
+        run: |
+          go vet -mod=readonly ./...
+          go build -mod=readonly -trimpath -o /tmp/gateway-go .
 
-      - name: Upload test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: surefire-reports
-          path: '**/target/surefire-reports/*.txt'
-          retention-days: 7
+      - name: Unit tests
+        run: |
+          go test -mod=readonly -count=1 -v -run 'TestCodexFormats|TestCodexSecurity|TestCodexWave2Regressions|TestChinaSubscriptionPricing|TestSSELineBoundaries|TestOfficialPricing|TestFirstTen|TestAffinity|TestAnthropicSSE|TestInvalidOrUnterminated|TestChatDoesNotReuse|TestWorkBuddyAuthorization|TestSubscriptionAuthorization|TestLegacyJavaConfigKeyPadding|TestAESGCM|TestBilling' ./...
 
   frontend:
-    name: Frontend (Node 20)
+    name: Frontend (Node 24)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -40,10 +40,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node 20
+      - name: Set up Node 24
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: npm
           cache-dependency-path: gateway-console/package-lock.json
 
@@ -57,35 +57,28 @@ jobs:
         run: npm run build:only
 
   docker:
-    name: Docker build
+    name: Docker Compose (Go + PostgreSQL 18)
     runs-on: ubuntu-latest
-    needs: [backend]
+    needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v4
 
       - name: Build and start the Compose stack
         run: |
-          export MYSQL_ROOT_PASSWORD="$(openssl rand -hex 24)"
-          export RABBIT_PASS="$(openssl rand -hex 24)"
-          export ADMIN_USERNAME=ci-admin
-          export ADMIN_PASSWORD="$(openssl rand -hex 24)"
-          export ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
-          printf '::add-mask::%s\n' "$MYSQL_ROOT_PASSWORD" "$RABBIT_PASS" "$ADMIN_PASSWORD" "$ADMIN_JWT_SECRET"
-          docker compose up -d --build --wait --wait-timeout 180
-          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 3 --max-time 5 \
-            http://127.0.0.1:18081/actuator/health
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export SAKURA_DATA_KEY="$(openssl rand -hex 32)"
+          export SAKURA_ADMIN_USERNAME=ci-admin
+          export SAKURA_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+          printf '::add-mask::%s\n' "$POSTGRES_PASSWORD" "$SAKURA_DATA_KEY" "$SAKURA_ADMIN_PASSWORD"
+          docker compose up -d --build --wait --wait-timeout 240
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 2 --max-time 5 \
+            http://127.0.0.1:18081/healthz | grep -F '"status":"UP"'
           curl --fail --silent --show-error --location --max-time 10 \
-            --header 'Accept: text/html' --dump-header /tmp/gateway-console.headers \
-            --output /tmp/gateway-console.html http://127.0.0.1:18081/
-          if ! grep -F '<title>Sakura Gateway</title>' /tmp/gateway-console.html; then
-            head -n 1 /tmp/gateway-console.headers
-            grep -iE '^content-type:|^location:' /tmp/gateway-console.headers || true
-            head -c 500 /tmp/gateway-console.html
-            exit 1
-          fi
+            --header 'Accept: text/html' --output /tmp/gateway-console.html http://127.0.0.1:18081/
+          grep -F '<title>Sakura Gateway</title>' /tmp/gateway-console.html
 
       - name: Diagnose the gateway container
         if: failure()
         run: |
-          docker inspect lg-gateway --format '{{json .State}}' || true
-          docker logs --timestamps --tail 100 lg-gateway || true
+          docker inspect sakura-gateway --format '{{json .State}}' || true
+          docker logs --timestamps --tail 100 sakura-gateway || true

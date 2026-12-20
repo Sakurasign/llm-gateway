@@ -1,0 +1,814 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { CopyDocument, Delete, Download, Key, Refresh, Upload } from '@element-plus/icons-vue'
+import {
+  ApiError,
+  api,
+  consoleSession,
+  type CodexAccountResult,
+  type CodexJobSnapshot,
+  type CodexTOTPPreview,
+  type SubscriptionPool
+} from '../api/client'
+
+const activeTab = ref<'extract' | 'transfer'>('extract')
+const pools = ref<SubscriptionPool[]>([])
+const codexPools = computed(() => pools.value.filter(p => p.provider === 'codex_subscription'))
+const headlessOnly = computed(() => Boolean(consoleSession?.value?.browser_headless_only))
+let unmounted = false
+
+// Unified Tab 1: Single-login Extract Sub2API / Cockpit Tools Config & Optional 2FA Rotation
+const inputMode = ref<'single' | 'batch'>('single')
+const form = ref({
+  email: '',
+  password: '',
+  totp_secret: '',
+  batch_text: '',
+  proxy: '',
+  pool_group_id: 0, // 0 = 自动写入默认 Codex 账号池（若无则自动创建）；-1 = 仅导出不写入网关
+  rotate_2fa: false,
+  keep_session: true,
+  save_to_vault: false,
+  show_browser: true,
+  include_sensitive: false
+})
+
+// TOTP quick preview helper
+const totpPreview = ref<CodexTOTPPreview>()
+const totpLoading = ref(false)
+
+// Active job & serialized polling (prevents overlapping/out-of-order responses)
+const starting = ref(false)
+const rotatingLive = ref(false)
+const activeJob = ref<CodexJobSnapshot>()
+const manualCode = ref('')
+const submittingCode = ref(false)
+const pollError = ref('')
+let clearingJobId: string | null = null
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollEpoch = 0
+let pollFailCount = 0
+
+// Tab 2: Stored account export & Sub2 / Cockpit import
+const exportFormat = ref<'sub2api' | 'cockpit' | 'auth_json'>('sub2api')
+const exportedJson = ref('')
+const exportedCount = ref(0)
+const exporting = ref(false)
+
+const importPoolId = ref<number>()
+const importText = ref('')
+const importReplace = ref(false)
+const importing = ref(false)
+const importSummary = ref('')
+
+const jobActive = computed(() =>
+  activeJob.value != null &&
+  ['running', 'waiting_human', 'waiting_email_code'].includes(activeJob.value.status)
+)
+
+const statusLabels: Record<string, string> = {
+  pending: '排队中',
+  running: '执行中',
+  waiting_human: '等待人机验证',
+  waiting_email_code: '等待验证码',
+  completed: '已完成',
+  success: '成功',
+  failed: '失败',
+  cancelled: '已取消'
+}
+
+const statusTagType = (status: string): 'success' | 'warning' | 'danger' | 'info' | 'primary' => {
+  switch (status) {
+    case 'completed':
+    case 'success':
+      return 'success'
+    case 'waiting_human':
+    case 'waiting_email_code':
+      return 'warning'
+    case 'failed':
+      return 'danger'
+    case 'running':
+      return 'primary'
+    default:
+      return 'info'
+  }
+}
+
+async function loadPools() {
+  try {
+    pools.value = (await api.subscriptionPools()).data
+    if (!importPoolId.value && codexPools.value.length > 0) {
+      importPoolId.value = codexPools.value[0].id
+    }
+  } catch {
+    // Non-fatal: pools may not exist yet or user may only want Sub2/Cockpit export.
+  }
+}
+
+async function checkTOTP(secret: string, email = '') {
+  const trimmed = secret.trim()
+  if (!trimmed) {
+    ElMessage.warning('请先输入 2FA 密钥或 otpauth 链接')
+    return
+  }
+  totpLoading.value = true
+  try {
+    totpPreview.value = await api.previewCodexTOTP(trimmed, email.trim())
+  } catch (e) {
+    totpPreview.value = undefined
+    ElMessage.error((e as Error).message)
+  } finally {
+    totpLoading.value = false
+  }
+}
+
+function stopPolling() {
+  pollEpoch++
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function startPolling(jobId: string) {
+  if (unmounted) return
+  stopPolling()
+  const epoch = pollEpoch
+  pollFailCount = 0
+  pollError.value = ''
+  const schedule = () => {
+    if (unmounted || epoch !== pollEpoch) return
+    pollTimer = setTimeout(async () => {
+      if (unmounted || epoch !== pollEpoch) return
+      try {
+        const snap = await api.getCodexJob(jobId)
+        if (unmounted || epoch !== pollEpoch || activeJob.value?.id !== jobId) return
+        pollFailCount = 0
+        pollError.value = ''
+        activeJob.value = snap
+        if (['running', 'waiting_human', 'waiting_email_code'].includes(snap.status)) {
+          schedule()
+        } else {
+          stopPolling()
+          void loadPools()
+        }
+      } catch (e) {
+        if (unmounted || epoch !== pollEpoch || activeJob.value?.id !== jobId) return
+        if (e instanceof ApiError && e.status === 404) {
+          stopPolling()
+          if (activeJob.value?.id === jobId) {
+            activeJob.value = { ...activeJob.value, status: 'failed', prompt: '' }
+          }
+          pollError.value = '服务端任务已过期或不存在。'
+          ElMessage.warning(pollError.value)
+          return
+        }
+        pollFailCount++
+        if (pollFailCount <= 3) {
+          pollError.value = `轮询任务状态遇到网络波动，正在自动重试（${pollFailCount}/3）...`
+          schedule()
+        } else {
+          stopPolling()
+          pollError.value = `轮询任务状态连续失败：${(e as Error).message}`
+          ElMessage.error(pollError.value)
+        }
+      }
+    }, 1200)
+  }
+  schedule()
+}
+
+function resumePolling() {
+  if (!activeJob.value || unmounted) return
+  startPolling(activeJob.value.id)
+}
+
+async function startJob() {
+  if (starting.value) return
+  if (inputMode.value === 'single') {
+    if (!form.value.email.trim() || !form.value.password) {
+      ElMessage.warning('请输入 GPT 邮箱和密码')
+      return
+    }
+  } else if (!form.value.batch_text.trim()) {
+    ElMessage.warning('请粘贴至少一行账号（邮箱----密码----2FA密钥）')
+    return
+  }
+
+  starting.value = true
+  try {
+    const mode = form.value.rotate_2fa ? 'rotate_and_extract' as const : 'extract' as const
+    const headless = headlessOnly.value || !form.value.show_browser
+    const targetPoolId = form.value.pool_group_id > 0 ? form.value.pool_group_id : 0
+    const autoAddToGateway = form.value.pool_group_id >= 0
+    const payload = inputMode.value === 'single'
+      ? {
+          mode,
+          accounts: [{
+            email: form.value.email.trim(),
+            password: form.value.password,
+            totp_secret: form.value.totp_secret.trim()
+          }],
+          proxy: form.value.proxy.trim(),
+          headless,
+          include_sensitive: form.value.include_sensitive,
+          keep_session: !form.value.rotate_2fa && form.value.keep_session,
+          save_to_vault: form.value.save_to_vault,
+          auto_add_to_gateway: autoAddToGateway,
+          pool_group_id: targetPoolId
+        }
+      : {
+          mode,
+          batch_text: form.value.batch_text,
+          proxy: form.value.proxy.trim(),
+          headless,
+          include_sensitive: form.value.include_sensitive,
+          keep_session: false,
+          save_to_vault: form.value.save_to_vault,
+          auto_add_to_gateway: autoAddToGateway,
+          pool_group_id: targetPoolId
+        }
+    const snap = await api.createCodexJob(payload)
+    // Release sensitive form inputs immediately upon job acceptance (P2-04).
+    form.value.password = ''
+    form.value.totp_secret = ''
+    form.value.batch_text = ''
+    totpPreview.value = undefined
+    if (unmounted) return
+    activeJob.value = snap
+    manualCode.value = ''
+    pollError.value = ''
+    startPolling(snap.id)
+    ElMessage.success(
+      form.value.rotate_2fa
+        ? (autoAddToGateway ? '已启动全自动后台换绑 2FA、加入网关并生成配置（无需手动登录）' : '已启动全自动后台换绑 2FA 并提取配置（仅导出，不写入网关）')
+        : (autoAddToGateway ? '已启动全自动后台添加至网关并生成 Sub2 / Cockpit 配置（无需手动登录）' : '已启动全自动后台提取 Sub2 / Cockpit 配置（仅导出，不写入网关）')
+    )
+  } catch (e) {
+    if (!unmounted) {
+      ElMessage.error((e as Error).message)
+    }
+  } finally {
+    starting.value = false
+  }
+}
+
+async function rotateInCurrentSession() {
+  if (!activeJob.value || rotatingLive.value) return
+  const targetId = activeJob.value.id
+  rotatingLive.value = true
+  try {
+    const snap = await api.rotateCodexJobSession(targetId)
+    if (unmounted || activeJob.value?.id !== targetId) return
+    activeJob.value = snap
+    pollError.value = ''
+    startPolling(snap.id)
+    ElMessage.success('正在复用当前会话换绑 2FA（无需重新登录）')
+  } catch (e) {
+    if (!unmounted && activeJob.value?.id === targetId) {
+      ElMessage.error((e as Error).message)
+    }
+  } finally {
+    rotatingLive.value = false
+  }
+}
+
+async function sendInteractiveCode() {
+  if (!activeJob.value || !manualCode.value.trim() || submittingCode.value) return
+  submittingCode.value = true
+  try {
+    await api.submitCodexJobInput(activeJob.value.id, manualCode.value.trim())
+    if (unmounted) return
+    manualCode.value = ''
+    ElMessage.success('验证码已提交，正在继续')
+  } catch (e) {
+    if (!unmounted) {
+      ElMessage.error((e as Error).message)
+    }
+  } finally {
+    submittingCode.value = false
+  }
+}
+
+async function cancelJob() {
+  if (!activeJob.value) return
+  try {
+    await api.cancelCodexJob(activeJob.value.id)
+    if (!unmounted) {
+      ElMessage.info('已发送取消指令')
+    }
+  } catch (e) {
+    if (!unmounted) {
+      ElMessage.error((e as Error).message)
+    }
+  }
+}
+
+async function clearJob() {
+  if (!activeJob.value) return
+  const id = activeJob.value.id
+  if (clearingJobId === id) return
+  clearingJobId = id
+  stopPolling()
+  try {
+    await api.clearCodexJob(id)
+  } catch (e) {
+    // Only treat HTTP 404 as already cleared; never swallow 500/network errors based on message text (P2-01).
+    if (!(e instanceof ApiError && e.status === 404)) {
+      if (!unmounted && activeJob.value?.id === id) {
+        ElMessage.error(`清除服务端任务失败，请重试：${(e as Error).message}`)
+      }
+      return
+    }
+  } finally {
+    if (clearingJobId === id) {
+      clearingJobId = null
+    }
+  }
+  if (unmounted || activeJob.value?.id !== id) return
+  activeJob.value = undefined
+  pollError.value = ''
+  form.value.password = ''
+  form.value.totp_secret = ''
+  form.value.batch_text = ''
+  totpPreview.value = undefined
+  ElMessage.success('已关闭会话并从服务端内存清除本次凭据结果')
+}
+
+function hasCockpitSyncedSecret(res: CodexAccountResult): boolean {
+  const raw = activeJob.value?.cockpit_json
+  if (!raw || !res.new_totp_secret) return false
+  try {
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return false
+    const targetEmail = res.email.trim().toLowerCase()
+    return parsed.some(
+      (item: unknown) =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof (item as Record<string, unknown>).email === 'string' &&
+        ((item as Record<string, unknown>).email as string).trim().toLowerCase() === targetEmail &&
+        (item as Record<string, unknown>).two_factor_secret === res.new_totp_secret
+    )
+  } catch {
+    return false
+  }
+}
+
+async function copyText(text: string, label: string) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(`${label}已复制`)
+  } catch {
+    ElMessage.warning('无法访问剪贴板，请手动全选复制')
+  }
+}
+
+function downloadJson(content: string, filename: string) {
+  if (!content) return
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+async function quickExportStored(fmt: 'sub2api' | 'cockpit') {
+  if (exporting.value) return
+  exporting.value = true
+  try {
+    const res = await api.exportCodexAccounts(fmt)
+    downloadJson(res.json, fmt === 'sub2api' ? 'sub2api-gpt-accounts.json' : 'cockpit-tools-gpt-accounts.json')
+    ElMessage.success(`已导出本网关 ${res.count} 个 GPT 账号的 ${fmt === 'sub2api' ? 'Sub2API' : 'Cockpit Tools'} 配置`)
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    exporting.value = false
+  }
+}
+
+async function runExportStored() {
+  if (exporting.value) return
+  exporting.value = true
+  exportedJson.value = ''
+  exportedCount.value = 0
+  try {
+    const res = await api.exportCodexAccounts(exportFormat.value)
+    exportedJson.value = res.json
+    exportedCount.value = res.count
+    ElMessage.success(`已导出 ${res.count} 个 ChatGPT / Codex 账号`)
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    exporting.value = false
+  }
+}
+
+async function readImportFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (file.size > 4 * 1024 * 1024) {
+    ElMessage.error('文件不能超过 4 MB')
+    return
+  }
+  try {
+    importText.value = await file.text()
+    importSummary.value = ''
+  } catch {
+    ElMessage.error('无法读取文件')
+  }
+}
+
+async function runImportToPool() {
+  if (!importPoolId.value) {
+    ElMessage.warning('请先选择目标 ChatGPT / Codex 订阅分组')
+    return
+  }
+  if (!importText.value.trim()) {
+    ElMessage.warning('请上传或粘贴 Sub2API / Cockpit Tools JSON')
+    return
+  }
+  importing.value = true
+  importSummary.value = ''
+  try {
+    const res = await api.importSubscriptionPoolCodex(importPoolId.value, importText.value, importReplace.value)
+    const fmtLabel = res.format === 'sub2api' ? 'Sub2API' : res.format === 'auth_json' ? 'Codex auth.json' : 'Cockpit Tools / Codex'
+    importSummary.value = `已识别为 ${fmtLabel} 格式，成功导入 ${res.imported} 个账号。`
+    ElMessage.success(importSummary.value)
+    importText.value = ''
+    await loadPools()
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    importing.value = false
+  }
+}
+
+onMounted(loadPools)
+onUnmounted(() => {
+  unmounted = true
+  stopPolling()
+})
+</script>
+
+<template>
+  <section class="workspace-page" aria-labelledby="codex-tools-heading">
+    <div class="page-heading">
+      <div>
+        <h1 id="codex-tools-heading">GPT 账号工具</h1>
+        <p>只需粘贴 GPT 邮箱、密码与 2FA，<strong>网关全自动后台完成登录授权（无需你手动登录）</strong>，默认先自动添加到本网关 Codex 账号池，并可直接一键导出 Sub2API / Cockpit Tools 配置文件。</p>
+      </div>
+      <div class="export-actions">
+        <el-button type="primary" plain :icon="Download" :loading="exporting" title="导出当前网关全站已授权 Codex 账号的 Sub2API 配置" @click="quickExportStored('sub2api')">导出全站 Sub2API</el-button>
+        <el-button type="primary" plain :icon="Download" :loading="exporting" title="导出当前网关全站已授权 Codex 账号的 Cockpit Tools 配置" @click="quickExportStored('cockpit')">导出全站 Cockpit</el-button>
+        <el-button :icon="Refresh" @click="loadPools">刷新分组</el-button>
+      </div>
+    </div>
+
+    <el-tabs v-model="activeTab" class="codex-tabs">
+      <!-- Tab 1: Unified Extract & Single-Login 2FA Rotation -->
+      <el-tab-pane label="提取配置 & 换绑 2FA" name="extract">
+        <section class="console-card tool-card">
+          <div class="mode-switch">
+            <el-radio-group v-model="inputMode" aria-label="输入模式">
+              <el-radio-button value="single">单个 GPT 账号</el-radio-button>
+              <el-radio-button value="batch">批量导入（每行一个）</el-radio-button>
+            </el-radio-group>
+          </div>
+
+          <el-form label-position="top" @submit.prevent="startJob">
+            <template v-if="inputMode === 'single'">
+              <div class="tool-grid">
+                <el-form-item label="GPT 邮箱" required>
+                  <el-input v-model="form.email" aria-label="提取 GPT 邮箱" placeholder="user@example.com" autocomplete="off" />
+                </el-form-item>
+                <el-form-item label="GPT 密码" required>
+                  <el-input v-model="form.password" aria-label="提取 GPT 密码" type="password" show-password autocomplete="new-password" placeholder="输入 GPT 登录密码" />
+                </el-form-item>
+              </div>
+              <el-form-item label="2FA 密钥（支持纯 Base32、otpauth:// 或 https://2fa.live/tok/... 自动去掉网址前缀，无 2FA 可留空）">
+                <div class="inline-row">
+                  <el-input v-model="form.totp_secret" aria-label="提取 2FA 密钥" autocomplete="off" placeholder="例如 JBSWY3DPEHPK3PXP 或 https://2fa.live/tok/JBSWY3DPEHPK3PXP" />
+                  <el-button :icon="Key" :loading="totpLoading" @click="checkTOTP(form.totp_secret, form.email)">验证 2FA</el-button>
+                </div>
+              </el-form-item>
+            </template>
+
+            <template v-else>
+              <el-form-item label="智能粘贴 GPT 账号（自动忽略无关文字、多余字段与 https://2fa.live/tok/ 网址前缀，只提取账号、密码、2FA）" required>
+                <el-input
+                  v-model="form.batch_text"
+                  type="textarea"
+                  :rows="5"
+                  aria-label="批量 GPT 账号"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="可直接粘贴含无关信息的内容，例如：&#10;user1@example.com----password1----https://2fa.live/tok/JBSWY3DPEHPK3PXP&#10;user2@example.com----password2----GEZDGNBVGY3TQOJQ"
+                />
+              </el-form-item>
+            </template>
+
+            <el-alert v-if="totpPreview" type="info" :closable="true" style="margin-bottom: 14px" @close="totpPreview = undefined">
+              <template #title>
+                2FA 密钥有效 · 当前 6 位验证码：<strong>{{ totpPreview.code }}</strong>（剩余 {{ totpPreview.remaining_seconds }} 秒）
+              </template>
+            </el-alert>
+
+            <div class="tool-grid">
+              <el-form-item label="出站代理（可选）">
+                <el-input v-model="form.proxy" aria-label="提取出站代理" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7890" autocomplete="off" />
+              </el-form-item>
+              <el-form-item label="自动添加到本网关 Codex 账号池（默认开启）">
+                <el-select v-model="form.pool_group_id" aria-label="目标 Sakura 分组" style="width: 100%">
+                  <el-option :value="0" label="默认：自动加入 Codex 池" />
+                  <el-option v-for="pool in codexPools" :key="pool.id" :value="pool.id" :label="`写入分组：${pool.name}（${pool.active_count}/${pool.account_count}）`" />
+                  <el-option :value="-1" label="仅导出，不写入网关" />
+                </el-select>
+              </el-form-item>
+            </div>
+
+            <div class="option-panel">
+              <el-checkbox v-model="form.rotate_2fa">
+                <strong>同时全自动更换 2FA（后台自动完成，免人工登录）</strong>
+                <span class="dim"> — 后台自动解绑旧 2FA、绑定新 2FA 生成二维码并完成账号导入</span>
+              </el-checkbox>
+              <el-checkbox v-if="inputMode === 'single' && !form.rotate_2fa" v-model="form.keep_session">
+                完成后保留后台会话 5 分钟（方便稍后点一下直接换绑 2FA）
+              </el-checkbox>
+              <el-checkbox v-model="form.save_to_vault">同步加密保存到「GPT 2FA 管理」页（后续可随时一键换绑新 2FA 或查看动态码）</el-checkbox>
+              <el-checkbox v-model="form.include_sensitive">Cockpit Tools 配置附带密码与 2FA 密钥</el-checkbox>
+              <el-checkbox v-model="form.show_browser" :disabled="headlessOnly">
+                {{ headlessOnly ? '无头容器模式（服务端已强制无头 Chromium）' : '后台自动运行时显示浏览器画面（方便仅在遇人机验证时点一下）' }}
+              </el-checkbox>
+            </div>
+
+            <div class="action-bar">
+              <el-button type="primary" native-type="submit" :loading="starting" :disabled="jobActive">
+                {{ form.rotate_2fa ? '全自动添加网关、换绑 2FA 并生成配置' : '全自动添加到网关并生成 Sub2 / Cockpit 配置' }}
+              </el-button>
+              <span class="dim">{{ form.save_to_vault ? '已勾选加密保存到「GPT 2FA 管理」页（AES-256-GCM 加密存库）。' : '默认仅在当前内存会话使用，不落盘、不写入数据库。' }}</span>
+            </div>
+          </el-form>
+        </section>
+      </el-tab-pane>
+
+      <!-- Tab 2: Export Existing Sakura Accounts & Import Sub2/Cockpit JSON -->
+      <el-tab-pane label="Sub2 / Cockpit JSON 互导" name="transfer">
+        <div class="transfer-grid">
+          <section class="console-card tool-card">
+            <h3>从 Sakura 导出已有 GPT 账号</h3>
+            <p class="dim">将 Sakura 网关内已授权的 ChatGPT / Codex 订阅账号直接导出为可立即导入使用的配置文件。</p>
+            <el-form label-position="top">
+              <el-form-item label="目标格式">
+                <el-radio-group v-model="exportFormat" aria-label="导出目标格式">
+                  <el-radio-button value="sub2api">Sub2API (sub2api-data v1)</el-radio-button>
+                  <el-radio-button value="cockpit">Cockpit Tools</el-radio-button>
+                  <el-radio-button value="auth_json">Codex auth.json</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+              <el-button type="primary" :loading="exporting" @click="runExportStored">生成导出配置</el-button>
+            </el-form>
+
+            <div v-if="exportedJson" class="export-block" style="margin-top: 14px">
+              <div class="export-head">
+                <strong>已生成 {{ exportedCount }} 个账号配置</strong>
+                <div class="export-actions">
+                  <el-button size="small" :icon="CopyDocument" @click="copyText(exportedJson, '配置 JSON')">复制 JSON</el-button>
+                  <el-button size="small" :icon="Download" @click="downloadJson(exportedJson, `sakura-gpt-${exportFormat}.json`)">下载文件</el-button>
+                </div>
+              </div>
+              <el-input :model-value="exportedJson" type="textarea" :rows="8" readonly class="mono-textarea" />
+            </div>
+          </section>
+
+          <section class="console-card tool-card">
+            <h3>将 Sub2API / Cockpit JSON 导入 Sakura</h3>
+            <p class="dim">自动识别 Sub2API 导出包、Cockpit Tools 导出 JSON 或 Codex auth.json，写入选定的 ChatGPT / Codex 订阅分组。</p>
+            <el-form label-position="top" @submit.prevent="runImportToPool">
+              <el-form-item label="目标 ChatGPT / Codex 订阅分组" required>
+                <el-select v-model="importPoolId" aria-label="导入目标分组" placeholder="请选择 Codex 订阅分组" style="width: 100%">
+                  <el-option v-for="pool in codexPools" :key="pool.id" :value="pool.id" :label="`${pool.name}（有效 ${pool.active_count}/${pool.account_count}）`" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="选择 JSON 文件或直接粘贴">
+                <input type="file" accept=".json,application/json" aria-label="选择 Sub2 或 Cockpit JSON 文件" class="file-input" @change="readImportFile" />
+                <el-input
+                  v-model="importText"
+                  type="textarea"
+                  :rows="7"
+                  aria-label="粘贴 Sub2 或 Cockpit JSON"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="粘贴 Sub2API (sub2api-data) 或 Cockpit Tools 导出的 JSON"
+                />
+              </el-form-item>
+              <el-checkbox v-model="importReplace" style="margin-bottom: 12px">允许覆盖已存在的同 ID 账号凭据（默认不覆盖其他分组正在使用的凭据）</el-checkbox>
+              <el-alert v-if="importSummary" type="success" :title="importSummary" :closable="false" style="margin-bottom: 12px" />
+              <el-button type="primary" :icon="Upload" :loading="importing" :disabled="!importPoolId || !importText.trim()" @click="runImportToPool">立即导入分组</el-button>
+            </el-form>
+          </section>
+        </div>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- Live Job Monitor & Export Output -->
+    <section v-if="activeJob" class="console-card job-panel" aria-live="polite">
+      <div class="job-head">
+        <div class="job-title">
+          <h3>当前任务 · {{ activeJob.mode === 'extract' ? '提取配置' : '一次登录换绑 2FA 并提取配置' }}</h3>
+          <el-tag :type="statusTagType(activeJob.status)">{{ statusLabels[activeJob.status] || activeJob.status }}</el-tag>
+          <span class="dim">成功 {{ activeJob.succeeded }} / {{ activeJob.total }}</span>
+        </div>
+        <div class="export-actions">
+          <el-button
+            v-if="activeJob.has_live_session && !jobActive"
+            type="warning"
+            size="small"
+            :icon="Key"
+            :loading="rotatingLive"
+            @click="rotateInCurrentSession"
+          >同会话换绑 2FA（免重登）</el-button>
+          <el-button v-if="jobActive" type="danger" plain size="small" @click="cancelJob">取消任务</el-button>
+          <el-button v-else :icon="Delete" size="small" @click="clearJob">结束会话并清除结果</el-button>
+        </div>
+      </div>
+
+      <el-alert v-if="pollError" type="warning" show-icon :closable="false" style="margin-bottom: 12px">
+        <template #title>
+          <div class="export-actions">
+            <span>{{ pollError }}</span>
+            <el-button v-if="jobActive" size="small" type="primary" plain @click="resumePolling">恢复轮询</el-button>
+          </div>
+        </template>
+      </el-alert>
+
+      <el-alert
+        v-if="activeJob.status === 'waiting_human'"
+        type="warning"
+        show-icon
+        :closable="false"
+        :title="activeJob.prompt || '检测到人机验证，请在弹出的浏览器窗口中手动完成后自动继续。'"
+        style="margin-bottom: 12px"
+      />
+
+      <div v-if="activeJob.status === 'waiting_email_code'" class="otp-box">
+        <el-alert type="warning" show-icon :closable="false" :title="activeJob.prompt || 'OpenAI 要求输入验证码'" />
+        <div class="inline-row" style="margin-top: 10px">
+          <el-input v-model="manualCode" aria-label="输入邮箱验证码" placeholder="输入 6 位邮箱验证码" maxlength="12" @keyup.enter="sendInteractiveCode" />
+          <el-button type="primary" :loading="submittingCode" :disabled="!manualCode.trim()" @click="sendInteractiveCode">提交验证码</el-button>
+        </div>
+      </div>
+
+      <el-table :data="activeJob.results" size="small" style="margin-bottom: 16px">
+        <el-table-column prop="email" label="GPT 邮箱" min-width="180" />
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag size="small" :type="statusTagType(row.status)">{{ statusLabels[row.status] || row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="step" label="当前步骤" min-width="150" />
+        <el-table-column prop="chatgpt_account_id" label="Account ID" min-width="140" show-overflow-tooltip />
+        <el-table-column prop="message" label="说明" min-width="180" show-overflow-tooltip />
+        <el-table-column v-if="activeJob.has_live_session" label="操作" width="135">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.status === 'success' && !row.new_totp_secret"
+              type="primary"
+              link
+              :loading="rotatingLive"
+              @click="rotateInCurrentSession"
+            >同会话换 2FA</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <!-- Rotated 2FA Cards -->
+      <div
+        v-for="res in activeJob.results.filter(r => r.new_totp_secret)"
+        :key="res.email"
+        :class="['new-2fa-card', { 'new-2fa-card-warn': res.vault_saved === false }]"
+      >
+        <div class="new-2fa-info">
+          <h4 v-if="res.vault_saved === false">警告：新 GPT 2FA 已在外部生效，但回写加密库失败（{{ res.email }}）</h4>
+          <h4 v-else-if="res.vault_saved === true">新 GPT 2FA 密钥已生效并自动回写加密库（{{ res.email }}）</h4>
+          <h4 v-else>新 GPT 2FA 密钥（{{ res.email }}）</h4>
+          <p v-if="res.vault_saved === false" class="warn-text">
+            请立即复制或扫码备份下方新密钥！回写失败原因：{{ res.vault_error || '数据库写入失败' }}
+          </p>
+          <p v-else-if="hasCockpitSyncedSecret(res)" class="dim">已同步更新到下方 Cockpit Tools 配置的 <code>two_factor_secret</code>。请妥善保存或扫码备份，清除后不再显示。</p>
+          <p v-else class="dim">新 2FA 密钥已生效，请妥善保存或扫码备份，清除后不再显示（未写入该账号的 Cockpit 配置）。</p>
+          <div class="secret-line">
+            <code>{{ res.new_totp_secret }}</code>
+            <el-button size="small" :icon="CopyDocument" @click="copyText(res.new_totp_secret || '', '新 2FA 密钥')">复制密钥</el-button>
+            <el-button size="small" :icon="Key" @click="checkTOTP(res.new_totp_secret || '', res.email)">查看当前 6 位码</el-button>
+          </div>
+          <div v-if="res.recovery_code" class="secret-line" style="margin-top: 8px">
+            <span>恢复码：</span>
+            <code>{{ res.recovery_code }}</code>
+            <el-button size="small" :icon="CopyDocument" @click="copyText(res.recovery_code || '', '恢复码')">复制恢复码</el-button>
+          </div>
+        </div>
+        <img v-if="res.qr_data_url" :src="res.qr_data_url" width="168" height="168" alt="新 GPT 2FA 二维码" class="qr-img" />
+      </div>
+
+      <!-- Ready-to-Import Sub2API & Cockpit Tools JSON -->
+      <div v-if="activeJob.sub2api_json || activeJob.cockpit_json" class="exports-grid">
+        <div v-if="activeJob.sub2api_json" class="export-block">
+          <div class="export-head">
+            <div>
+              <strong>Sub2API 导入配置（sub2api-data v1）</strong>
+              <div class="dim">在 Sub2API 管理后台「账号管理 → 导入数据」直接导入使用</div>
+            </div>
+            <div class="export-actions">
+              <el-button size="small" type="primary" :icon="CopyDocument" @click="copyText(activeJob.sub2api_json || '', 'Sub2API 配置')">复制</el-button>
+              <el-button size="small" :icon="Download" @click="downloadJson(activeJob.sub2api_json || '', 'sub2api-gpt-accounts.json')">下载</el-button>
+            </div>
+          </div>
+          <el-input :model-value="activeJob.sub2api_json" type="textarea" :rows="8" readonly class="mono-textarea" />
+        </div>
+
+        <div v-if="activeJob.cockpit_json" class="export-block">
+          <div class="export-head">
+            <div>
+              <strong>Cockpit Tools 导入配置（cockpit_tools）</strong>
+              <div class="dim">在 Cockpit Tools「添加账号 → JSON 导入」直接导入使用</div>
+            </div>
+            <div class="export-actions">
+              <el-button size="small" type="primary" :icon="CopyDocument" @click="copyText(activeJob.cockpit_json || '', 'Cockpit Tools 配置')">复制</el-button>
+              <el-button size="small" :icon="Download" @click="downloadJson(activeJob.cockpit_json || '', 'cockpit-tools-gpt-accounts.json')">下载</el-button>
+            </div>
+          </div>
+          <el-input :model-value="activeJob.cockpit_json" type="textarea" :rows="8" readonly class="mono-textarea" />
+        </div>
+      </div>
+
+      <div v-if="activeJob.auth_json" class="export-block" style="margin-top: 12px">
+        <div class="export-head">
+          <strong>Codex CLI（auth.json）</strong>
+          <div class="export-actions">
+            <el-button size="small" :icon="CopyDocument" @click="copyText(activeJob.auth_json || '', 'auth.json')">复制</el-button>
+            <el-button size="small" :icon="Download" @click="downloadJson(activeJob.auth_json || '', 'auth.json')">下载</el-button>
+          </div>
+        </div>
+        <el-input :model-value="activeJob.auth_json" type="textarea" :rows="5" readonly class="mono-textarea" />
+      </div>
+
+      <!-- Live Logs -->
+      <details v-if="activeJob.logs.length" class="log-box" open>
+        <summary>执行日志（{{ activeJob.logs.length }} 条）</summary>
+        <pre class="log-pre">{{ activeJob.logs.map(l => `[${l.at}]${l.account ? ` [${l.account}]` : ''} ${l.message}`).join('\n') }}</pre>
+      </details>
+    </section>
+  </section>
+</template>
+
+<style scoped>
+.tool-card { padding: 20px; }
+.mode-switch { margin-bottom: 16px; }
+.tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.inline-row { display: flex; gap: 8px; width: 100%; }
+.inline-row :first-child { flex: 1 1 auto; min-width: 0; }
+.option-panel { display: grid; gap: 8px; margin: 4px 0 16px; }
+.option-panel :deep(.el-checkbox) { height: auto; white-space: normal; align-items: flex-start; }
+.option-panel :deep(.el-checkbox__label) { white-space: normal; line-height: 1.5; }
+.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.transfer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.file-input { display: block; width: 100%; margin-bottom: 10px; }
+.job-panel { margin-top: 18px; padding: 20px; }
+.job-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+.job-title { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.job-title h3 { margin: 0; }
+.otp-box { margin-bottom: 14px; }
+.exports-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 14px; }
+.export-block { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 12px; background: var(--el-fill-color-blank); min-width: 0; }
+.export-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px; }
+.export-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.mono-textarea :deep(textarea) { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.new-2fa-card { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding: 16px; border: 1px solid var(--el-color-success-light-5); background: var(--el-color-success-light-9); border-radius: 10px; margin-bottom: 14px; }
+.new-2fa-card-warn { border-color: var(--el-color-danger-light-3); background: var(--el-color-danger-light-9); }
+.warn-text { margin: 0 0 8px; color: var(--el-color-danger); font-size: 13px; }
+.new-2fa-info { flex: 1 1 280px; min-width: 0; }
+.new-2fa-info h4 { margin: 0 0 6px; }
+.secret-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.secret-line code { padding: 4px 8px; border-radius: 6px; background: var(--el-bg-color); border: 1px solid var(--el-border-color); font-size: 13px; overflow-wrap: anywhere; }
+.qr-img { border-radius: 8px; background: #fff; padding: 6px; border: 1px solid var(--el-border-color); flex: 0 0 auto; }
+.log-box { margin-top: 14px; }
+.log-box summary { cursor: pointer; font-weight: 500; margin-bottom: 8px; }
+.log-pre { margin: 0; max-height: 220px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: var(--el-fill-color-light); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+@media (max-width: 820px) {
+  .tool-grid, .transfer-grid, .exports-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 480px) {
+  .inline-row { flex-direction: column; }
+  .tool-card, .job-panel { padding: 14px; }
+}
+</style>

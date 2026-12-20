@@ -162,7 +162,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <h1>使用记录</h1>
+  <h1>全站使用记录</h1>
 
   <div class="toolbar usage-filters">
     <el-input v-model="model" placeholder="模型" class="short-filter" clearable @keyup.enter="search" />
@@ -208,7 +208,7 @@ onMounted(() => {
       <template #default="{ row }"><el-tag v-if="row.group_id != null" size="small" effect="light">{{ groupLabel(row) }}</el-tag><span v-else>—</span></template>
     </el-table-column>
     <el-table-column label="类型" width="76">
-      <template #default="{ row }"><el-tag size="small" :type="row.gateway_stream ? 'primary' : 'info'">{{ row.gateway_stream ? '流式' : '非流式' }}</el-tag></template>
+      <template #default="{ row }"><el-tag size="small" :type="row.gateway_stream ? 'primary' : 'info'">{{ row.gateway_stream == null ? '—' : row.gateway_stream ? '流式' : '非流式' }}</el-tag></template>
     </el-table-column>
     <el-table-column label="计费模式" min-width="83">
       <template #default="{ row }"><el-tag v-if="row.billing_mode" size="small" effect="light" type="info">{{ billing(row) }}</el-tag><span v-else>—</span></template>

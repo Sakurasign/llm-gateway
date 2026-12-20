@@ -3,7 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
-import { api } from '../api/client'
+import { api, consoleSession } from '../api/client'
+import UserKeysAdmin from './UserKeysAdmin.vue'
 import IpRulesFields from '../components/IpRulesFields.vue'
 import { displayTime, parseIps } from '../api/display'
 import type { AccountGroup, GatewayKey, GatewayKeyInput, KeySpend } from '../api/types'
@@ -12,6 +13,7 @@ const route = useRoute()
 const router = useRouter()
 const rows = ref<GatewayKey[]>([])
 const groups = ref<AccountGroup[]>([])
+const users = ref<{ id: number; username: string }[]>([])
 const groupsById = computed(() => new Map(groups.value.map(group => [group.id, group])))
 const search = ref('')
 const groupFilter = ref<number>()
@@ -24,10 +26,11 @@ const spendFields = [
   { field: 'total', label: '总额度' }, { field: 'fiveHours', label: '5 小时' },
   { field: 'oneDay', label: '1 天' }, { field: 'sevenDays', label: '7 天' }
 ] as const
+const isChannelKey = (row: GatewayKey) => row.accountId == null && !row.groupIds.length
 const status = (row: GatewayKey) => !row.enabled ? '已停用'
   : row.expiresAt && row.expiresAt * 1000 <= Date.now() ? '已过期'
   : spendFields.some(({ field }) => row.spendLimits[field] > 0 && row.spendUsed[field] >= row.spendLimits[field]) ? '额度已用完'
-  : row.groupAvailable ? '已启用' : '无可用账号'
+  : row.groupAvailable ? '已启用' : isChannelKey(row) ? '无可用模型' : '无可用账号'
 const visible = computed(() => rows.value.filter(row =>
   (!groupFilter.value || row.groupIds.includes(groupFilter.value)) &&
   (!statusFilter.value || status(row) === statusFilter.value) &&
@@ -45,13 +48,13 @@ const emptySpend = (): KeySpend => ({ total: 0, fiveHours: 0, oneDay: 0, sevenDa
 const showSpend = ref(false)
 const usd = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 })
 const form = ref<{ name: string; enabled: boolean; groups: number[]; allow: string; deny: string;
-  customKey: string; expires: string | null; rpm: number; spend: KeySpend }>({
-  name: '', enabled: true, groups: [], allow: '', deny: '', customKey: '', expires: null, rpm: 0, spend: emptySpend()
+  customKey: string; expires: string | null; rpm: number; spend: KeySpend; channelOnly: boolean; ownerUserId?: number }>({
+  name: '', enabled: true, groups: [], allow: '', deny: '', customKey: '', expires: null, rpm: 0, spend: emptySpend(), channelOnly: false
 })
 const showIpRules = ref(false)
 const showCustomKey = ref(false)
 const legacyBinding = ref(false)
-const canSave = computed(() => Boolean(form.value.name.trim() && form.value.groups.length &&
+const canSave = computed(() => Boolean(form.value.name.trim() && (form.value.channelOnly || form.value.groups.length) &&
   (!showCustomKey.value || /^[A-Za-z0-9_-]{24,128}$/.test(form.value.customKey))))
 const showSwitch = ref(false)
 const keyUse = ref<Awaited<ReturnType<typeof api.useKey>>>()
@@ -74,9 +77,10 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [list, groupList] = await Promise.all([api.keys(), api.groups()])
+    const [list, groupList, userList] = await Promise.all([api.keys(), api.groups(), api.users()])
     rows.value = list.data
     groups.value = groupList.data
+    users.value = userList.data
   } catch (e) { error.value = (e as Error).message }
   finally { loading.value = false }
 }
@@ -86,7 +90,8 @@ function edit(row?: GatewayKey, groupId?: number) {
   form.value = { name: row?.name ?? '', enabled: row?.enabled ?? true,
     groups: row?.groupIds.length ? [...row.groupIds] : defaultGroup == null ? [] : [defaultGroup],
     allow: row?.ipAllow.join('\n') ?? '', deny: row?.ipDeny.join('\n') ?? '', customKey: '',
-    expires: row?.expiresAt ? String(row.expiresAt * 1000) : null, rpm: row?.rpmLimit ?? 0, spend: emptySpend() }
+    expires: row?.expiresAt ? String(row.expiresAt * 1000) : null, rpm: row?.rpmLimit ?? 0, spend: emptySpend(),
+    channelOnly: row ? isChannelKey(row) : false }
   showCustomKey.value = false
   showSpend.value = Boolean(row && spendFields.some(({ field }) => row.spendLimits[field] > 0))
   if (row && showSpend.value) {
@@ -104,13 +109,13 @@ async function perform(run: () => Promise<void>) {
   finally { busy.value = false }
 }
 function save(andImport = false) {
-  const { name, groups: groupIds, enabled, allow, deny, customKey, expires, rpm } = form.value
+  const { name, groups: groupIds, enabled, allow, deny, customKey, expires, rpm, channelOnly, ownerUserId } = form.value
   if (!canSave.value) return
   const spendLimits = emptySpend()
   if (showSpend.value) {
     for (const { field } of spendFields) spendLimits[field] = Math.round((form.value.spend[field] ?? 0) * 1000000)
   }
-  const input: GatewayKeyInput = { name: name.trim(), groupIds, enabled,
+  const input: GatewayKeyInput = { name: name.trim(), groupIds: channelOnly ? undefined : groupIds, channelOnly, ownerUserId, enabled,
     customKey: showCustomKey.value ? customKey : undefined, expiresAt: Math.floor(Number(expires) / 1000), rpmLimit: rpm ?? 0, spendLimits,
     ipAllow: showIpRules.value ? parseIps(allow) : [], ipDeny: showIpRules.value ? parseIps(deny) : [] }
   void perform(async () => {
@@ -164,6 +169,7 @@ async function bulk(action: { enabled?: boolean; groupId?: number }) {
   })
 }
 onMounted(async () => {
+  if (consoleSession.value?.subscription_pools) return
   await load()
   const group = groupsById.value.get(Number(route.query.group))
   if (group) {
@@ -174,9 +180,10 @@ onMounted(async () => {
 </script>
 
 <template>
-  <section class="workspace-page" aria-labelledby="keys-heading">
+  <UserKeysAdmin v-if="consoleSession?.subscription_pools" />
+  <section v-else class="workspace-page" aria-labelledby="keys-heading">
     <div class="page-heading">
-      <div><h1 id="keys-heading">我的密钥</h1><p>一把密钥可访问所选分组的模型。</p></div>
+      <div><h1 id="keys-heading">全站 API 密钥</h1><p>查看和管理网关的 API 密钥。</p></div>
       <el-button type="primary" :icon="Plus" @click="edit()">创建密钥</el-button>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" class="page-error" />
@@ -206,7 +213,8 @@ onMounted(async () => {
         <el-table-column label="名称 / 密钥" min-width="175"><template #default="{ row }"><strong>{{ row.name }}</strong><div class="mono dim">{{ row.prefix }}••••</div></template></el-table-column>
         <el-table-column label="分组" min-width="156"><template #default="{ row }">
           <el-tag v-for="id in row.groupIds" :key="id" effect="light" class="key-group">{{ groupsById.get(id)?.name ?? `#${id}` }}</el-tag>
-          <div v-if="row.accountId != null" class="dim">旧账号绑定 #{{ row.accountId }}</div>
+          <div v-if="isChannelKey(row)" class="dim">通用渠道</div>
+          <div v-else-if="row.accountId != null" class="dim">旧账号绑定 #{{ row.accountId }}</div>
         </template></el-table-column>
         <el-table-column label="IP 管理" min-width="126"><template #default="{ row }">
           <span v-if="row.ipAllow.length || row.ipDeny.length">允许 {{ row.ipAllow.length }} · 拒绝 {{ row.ipDeny.length }}</span>
@@ -242,7 +250,15 @@ onMounted(async () => {
     <el-dialog v-model="showForm" :title="keyId ? '编辑密钥' : '创建密钥'" width="min(520px, 94vw)" destroy-on-close>
       <el-form label-position="top" @submit.prevent="save()">
         <el-form-item label="密钥名称"><el-input v-model="form.name" placeholder="例如 Codex 本机" maxlength="64" /></el-form-item>
-        <el-form-item label="所属分组">
+        <el-form-item label="密钥用途">
+          <el-radio-group v-model="form.channelOnly"><el-radio :value="false">账号分组</el-radio><el-radio :value="true">通用渠道</el-radio></el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="!keyId" label="分配给用户">
+          <el-select v-model="form.ownerUserId" placeholder="选填。仅所选用户可在用户端使用此密钥" clearable filterable>
+            <el-option v-for="user in users" :key="user.id" :value="user.id" :label="user.username" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="!form.channelOnly" label="所属分组">
           <el-select v-model="form.groups" placeholder="按优先顺序选择分组" aria-label="所属分组" multiple filterable>
             <el-option v-for="group in groups" :key="group.id" :label="`${group.name} · ${group.enabled ? `${group.activeAccounts} 个可用账号` : '已停用'}`" :value="group.id" />
           </el-select>

@@ -2,11 +2,12 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
-import { api } from '../api/client'
+import { api, consoleSession } from '../api/client'
 import { protocols } from '../api/protocols'
 import type { ChannelInfo, ModelRouteInfo, RoutePayload, VirtualModelInfo } from '../api/types'
 
 const rows = ref<VirtualModelInfo[]>([])
+const goGateway = computed(() => consoleSession.value?.subscription_pools === true)
 const channels = ref<ChannelInfo[]>([])
 const version = ref(0)
 const loading = ref(true)
@@ -56,8 +57,9 @@ onMounted(load)
 <template>
   <section class="workspace-page" aria-labelledby="models-heading">
     <div class="page-heading">
-      <div><h1 id="models-heading">通用渠道模型</h1><p>账号专用的模型映射在账号管理中编辑。</p></div>
-      <el-button type="primary" :icon="Plus" :disabled="!channels.length" @click="edit()">新增绑定</el-button>
+      <div><h1 id="models-heading">通用渠道模型</h1><p>{{ goGateway ? '在渠道管理中编辑通用模型映射。' : '账号专用的模型映射在账号管理中编辑。' }}</p></div>
+      <router-link v-if="goGateway" class="el-button" to="/channels">渠道管理</router-link>
+      <el-button v-else type="primary" :icon="Plus" :disabled="!channels.length" @click="edit()">新增绑定</el-button>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" class="page-error" />
     <div class="panel">
@@ -70,7 +72,7 @@ onMounted(load)
         <el-table-column label="渠道" min-width="148"><template #default="{ row }">{{ row.channelName }}<span class="dim model-protocol">{{ protocols[row.protocol as keyof typeof protocols]?.name }}</span></template></el-table-column>
         <el-table-column prop="weight" label="权重" width="72" />
         <el-table-column label="状态" width="92"><template #default="{ row }"><span class="state-label" :class="{ enabled: row.enabled }"><i />{{ row.enabled ? '已启用' : '已停用' }}</span></template></el-table-column>
-        <el-table-column label="操作" width="115"><template #default="{ row }"><el-button link type="primary" @click="edit(row)">编辑</el-button><el-button link type="danger" @click="remove(row)">移除</el-button></template></el-table-column>
+        <el-table-column v-if="!goGateway" label="操作" width="115"><template #default="{ row }"><el-button link type="primary" @click="edit(row)">编辑</el-button><el-button link type="danger" @click="remove(row)">移除</el-button></template></el-table-column>
       </el-table>
     </div>
     <el-dialog v-model="dialog" :title="id ? '编辑模型绑定' : '新增模型绑定'" width="min(520px, 94vw)" destroy-on-close>
@@ -78,7 +80,7 @@ onMounted(load)
         <el-form-item label="客户端模型名称" required><el-input v-model="form.virtualModel" maxlength="64" placeholder="例如 gpt-work" /></el-form-item>
         <el-form-item label="上游渠道" required><el-select v-model="form.channelId" placeholder="选择上游渠道"><el-option v-for="row in channels" :key="row.id" :label="row.name" :value="row.id" /></el-select></el-form-item>
         <el-form-item label="上游模型 ID" required><el-input v-model="form.upstreamModel" maxlength="128" placeholder="填写提供方实际支持的型号" /></el-form-item>
-        <div class="form-grid"><el-form-item label="权重"><el-input-number v-model="form.weight" :min="1" /></el-form-item><el-form-item label="价格倍率"><el-input-number v-model="form.priceRatio" :min="0.01" :step="0.05" /></el-form-item></div>
+        <el-form-item label="权重"><el-input-number v-model="form.weight" :min="1" /></el-form-item>
       </el-form>
       <template #footer><el-button @click="dialog = false">取消</el-button><el-button type="primary" :loading="saving" :disabled="!form.virtualModel.trim() || !form.upstreamModel.trim() || !form.channelId" @click="save">保存并发布</el-button></template>
     </el-dialog>

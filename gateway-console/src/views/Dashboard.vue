@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
+import { Calendar, CircleCheck, Coin, DataAnalysis, Refresh, Timer } from '@element-plus/icons-vue'
 import { api } from '../api/client'
 import { useTheme } from '../composables/useTheme'
 import type { StatsOverview, ModelStat, ChannelStat, TimeseriesPoint } from '../api/types'
@@ -28,6 +29,10 @@ let lastSeries: TimeseriesPoint[] = []
 
 function fmtCost(micro: number): string {
   return '$' + (micro / 1_000_000).toFixed(6)
+}
+
+function fmtDuration(ms: number | null | undefined): string {
+  return ms == null ? '—' : `${ms.toFixed(0)} ms`
 }
 
 function fmtNum(n: number | undefined): string {
@@ -137,47 +142,30 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <h1>
-    概览
-    <span class="dim" style="font-size: 12px; font-weight: 400">近 24 小时 · 每 15s 刷新</span>
-  </h1>
+  <section class="workspace-page admin-dashboard">
+  <div class="page-heading">
+    <div><h1>管理概览</h1><p>近 24 小时网关运行数据</p></div>
+    <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
+  </div>
 
   <el-alert v-if="err" :title="err" type="error" :closable="false" style="margin-bottom: 14px" />
 
-  <div class="cards" v-loading="loading">
-    <div class="card">
-      <div class="label">请求总数</div>
-      <div class="value">{{ fmtNum(stats.requests) }}</div>
-    </div>
-    <div class="card">
-      <div class="label">成功率</div>
-      <div class="value" :style="{ color: stats.successRate >= 0.95 ? 'var(--ok)' : 'var(--warn)' }">
-        {{ (stats.successRate * 100).toFixed(1) }}%
-      </div>
-    </div>
-    <div class="card">
-      <div class="label">输入 / 输出 Token</div>
-      <div class="value small">{{ fmtNum(stats.input_tokens) }} / {{ fmtNum(stats.output_tokens) }}</div>
-    </div>
-    <div class="card">
-      <div class="label">累计成本</div>
-      <div class="value small">{{ fmtCost(stats.cost_micro) }}</div>
-    </div>
-    <div class="card">
-      <div class="label">平均耗时</div>
-      <div class="value small">{{ Number(stats.avg_ms ?? 0).toFixed(0) }} ms</div>
-    </div>
+  <div class="console-metrics" v-loading="loading">
+    <div class="console-metric"><span class="metric-icon blue"><el-icon><DataAnalysis /></el-icon></span><div>请求总数<strong>{{ fmtNum(stats.requests) }}</strong></div></div>
+    <div class="console-metric"><span class="metric-icon teal"><el-icon><CircleCheck /></el-icon></span><div>成功率<strong>{{ (stats.successRate * 100).toFixed(1) }}%</strong></div></div>
+    <div class="console-metric"><span class="metric-icon violet"><el-icon><Calendar /></el-icon></span><div>输入 / 输出 Token<strong>{{ fmtNum(stats.input_tokens) }} / {{ fmtNum(stats.output_tokens) }}</strong></div></div>
+    <div class="console-metric"><span class="metric-icon amber"><el-icon><Coin /></el-icon></span><div>累计成本<strong>{{ fmtCost(stats.cost_micro) }}</strong></div></div>
+    <div class="console-metric"><span class="metric-icon blue"><el-icon><Timer /></el-icon></span><div>平均耗时<strong>{{ fmtDuration(stats.avg_ms) }}</strong></div></div>
   </div>
 
-  <h2>请求趋势</h2>
-  <div
-    ref="chartEl"
-    style="width: 100%; height: 260px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px"
-  ></div>
+  <section class="console-card">
+    <div class="console-card-head"><h2>请求趋势</h2><router-link to="/logs">使用记录</router-link></div>
+    <div ref="chartEl" class="admin-trend"></div>
+  </section>
 
-  <el-row :gutter="16" style="margin-top: 18px">
-    <el-col :span="12">
-      <h2>按模型</h2>
+  <div class="admin-dashboard-grid">
+    <section class="console-card">
+      <div class="console-card-head"><h2>按模型</h2><router-link to="/models">模型映射</router-link></div>
       <el-table :data="byModel" size="small" stripe>
         <el-table-column prop="virtual_model" label="模型" min-width="150">
           <template #default="{ row }">
@@ -197,10 +185,9 @@ onBeforeUnmount(() => {
         </el-table-column>
         <template #empty><span class="dim">暂无数据</span></template>
       </el-table>
-    </el-col>
-
-    <el-col :span="12">
-      <h2>按渠道</h2>
+    </section>
+    <section class="console-card">
+      <div class="console-card-head"><h2>按渠道</h2><router-link to="/channels">渠道管理</router-link></div>
       <el-table :data="byChannel" size="small" stripe>
         <el-table-column prop="channel_name" label="渠道" min-width="140">
           <template #default="{ row }">
@@ -210,10 +197,11 @@ onBeforeUnmount(() => {
         <el-table-column prop="requests" label="请求" width="90" />
         <el-table-column prop="errors" label="错误" width="80" />
         <el-table-column label="平均耗时" width="110">
-          <template #default="{ row }">{{ Number(row.avg_ms ?? 0).toFixed(0) }} ms</template>
+          <template #default="{ row }">{{ fmtDuration(row.avg_ms) }}</template>
         </el-table-column>
         <template #empty><span class="dim">暂无数据</span></template>
       </el-table>
-    </el-col>
-  </el-row>
+    </section>
+  </div>
+  </section>
 </template>

@@ -2,7 +2,8 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
-import { api } from '../api/client'
+import { api, consoleSession } from '../api/client'
+import SubscriptionGroups from './SubscriptionGroups.vue'
 import { accountRoutingModes } from '../api/display'
 import { accountPlatforms } from '../api/protocols'
 import type { AccountGroup, AccountGroupInput, AccountRoutingMode, UpstreamAccount } from '../api/types'
@@ -63,11 +64,12 @@ async function remove(group: AccountGroup) {
   try { await api.deleteGroup(group.id); await load(); ElMessage.success('分组已删除') }
   catch (e) { ElMessage.error((e as Error).message) }
 }
-onMounted(load)
+onMounted(() => { if (!consoleSession.value?.subscription_pools) void load() })
 </script>
 
 <template>
-  <section class="workspace-page" aria-labelledby="groups-heading">
+  <SubscriptionGroups v-if="consoleSession?.subscription_pools" />
+  <section v-else class="workspace-page" aria-labelledby="groups-heading">
     <div class="page-heading">
       <h1 id="groups-heading">分组管理</h1>
       <el-button type="primary" :icon="Plus" @click="open()">创建分组</el-button>

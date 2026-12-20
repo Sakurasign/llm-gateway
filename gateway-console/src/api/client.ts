@@ -1,3 +1,4 @@
+import { computed, shallowRef } from 'vue'
 import type { AccountProxy, AccountProxyInput,
   ChannelInfo,
   CodexAccountStatus,
@@ -26,18 +27,47 @@ import type { AccountProxy, AccountProxyInput,
   VirtualModelInfo
 } from './types'
 
-const TOKEN_KEY = 'gw_admin_token'
+const TOKEN_KEY = 'gw_console_token'
 
-export function getToken(): string {
-  return localStorage.getItem(TOKEN_KEY) ?? ''
+export interface ConsoleSession {
+  username: string
+  role: 'USER' | 'ADMIN' | 'SUPER_ADMIN'
+  reconciliation?: boolean
+  subscription_pools?: boolean
+  portal_mfa?: boolean
+  browser_headless_only?: boolean
 }
 
-export function setToken(t: string): void {
-  localStorage.setItem(TOKEN_KEY, t)
+export const consoleSession = shallowRef<ConsoleSession | null>(null)
+export const canManage = computed(() => consoleSession.value?.role === 'ADMIN' || consoleSession.value?.role === 'SUPER_ADMIN')
+export const canReconcile = computed(() => consoleSession.value?.role === 'SUPER_ADMIN' && consoleSession.value.reconciliation === true)
+export const getToken = () => sessionStorage.getItem(TOKEN_KEY) ?? ''
+
+export function clearSession(): void {
+  sessionStorage.removeItem(TOKEN_KEY)
+  consoleSession.value = null
 }
 
-export function clearToken(): void {
-  localStorage.removeItem(TOKEN_KEY)
+export async function signIn(username: string, password: string, code: string): Promise<void> {
+  const result = await request<LoginResponse>('/portal/api/v1/login', body('POST', { username, password, code }))
+  sessionStorage.setItem(TOKEN_KEY, result.token)
+  consoleSession.value = { username: result.username, role: result.role }
+}
+
+export async function refreshSession(): Promise<void> {
+  const token = getToken()
+  if (!token) return
+  const result = await request<ConsoleSession>('/portal/api/v1/session')
+  if (token === getToken()) consoleSession.value = result
+}
+
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
 }
 
 /** 统一的请求封装。401 时清 token 并抛出可识别的错误。 */
@@ -53,12 +83,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   const res = await fetch(path, { ...options, headers })
   if (res.status === 401) {
-    clearToken()
-    throw new Error('UNAUTHORIZED')
+    if (token && token === getToken()) clearSession()
+    throw new ApiError('UNAUTHORIZED', 401)
   }
+  if (res.status === 403 && canManage.value && path.startsWith('/admin/')) void refreshSession().catch(() => {})
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
-    throw new Error(body.message || body.detail || (res.status === 409 ? '配置冲突，请刷新后重试。' : `请求失败（${res.status}）`))
+    const message = body.message || body.detail || body.error?.message || (res.status === 409 ? '配置冲突，请刷新后重试。' : `请求失败（${res.status}）`)
+    throw new ApiError(message, res.status)
   }
   return (await res.json()) as T
 }
@@ -70,12 +102,237 @@ interface DataList<T> {
 const body = (method: string, input?: unknown): RequestInit => ({ method, body: input === undefined ? undefined : JSON.stringify(input) })
 type VersionedList<T> = DataList<T> & { version: number }
 
+export interface PortalKey {
+  id: number
+  name: string
+  prefix: string
+  status: number
+  expires_at: number | null
+  managed: boolean
+  group_name: string | null
+}
+
+export interface PortalUsage {
+  summary: { requests: number; input_tokens: number; output_tokens: number; cost_micro: number }
+  data: { request_id: string; virtual_model: string; input_tokens: number; output_tokens: number;
+    cost_micro: number; status_code: number; created_at: string; created_at_epoch: number; key_name: string }[]
+  daily: { day: string; requests: number }[]
+  size: number
+}
+
+export const portal = {
+  mfa: () => request<{ enabled: boolean; remaining: number }>('/portal/api/v1/mfa'),
+  startMfa: (password: string, code: string) => request<{ secret: string; qr: string }>('/portal/api/v1/mfa/start', body('POST', { password, code })),
+  confirmMfa: (code: string) => request<{ codes: string[] }>('/portal/api/v1/mfa/confirm', body('POST', { code })),
+  balance: () => request<{ balance_micro: number }>('/portal/api/v1/balance'),
+  keys: () => request<DataList<PortalKey>>('/portal/api/v1/keys'),
+  groups: () => request<DataList<{ id: number; name: string }>>('/portal/api/v1/groups'),
+  createKey: (name: string, groupId: number) => request<{ apiKey: string; models: string[] }>('/portal/api/v1/keys', body('POST', { name, groupId })),
+  useKey: (id: number) => request<{ apiKey: string; models: string[] }>(`/portal/api/v1/keys/${id}/use`),
+  revokeKey: (id: number) => request<{ deleted: number }>(`/portal/api/v1/keys/${id}`, body('DELETE')),
+  usage: (page: number, filters: { from?: string; to?: string; keyId?: number; trend?: boolean } = {}) => {
+    const query = new URLSearchParams({ page: String(page) })
+    if (filters.from) query.set('from', filters.from)
+    if (filters.to) query.set('to', filters.to)
+    if (filters.keyId != null) query.set('keyId', String(filters.keyId))
+    if (filters.trend) query.set('trend', 'true')
+    return request<PortalUsage>(`/portal/api/v1/usage?${query}`)
+  }
+}
+
+export interface ManagedUser {
+  id: number
+  username: string
+  role: ConsoleSession['role']
+  created_at: number
+  last_login_at: number | null
+  active_keys: number
+  balance_micro: number
+  legacy_key_group_ids?: number[] | null
+}
+
+export interface ModelPrice {
+  model: string
+  upstream: string
+  protocol: string
+  source: 'MISSING' | 'OFFICIAL' | 'FREE'
+  sourceUrl: string | null
+  tiers: { inputTokensLte: number | null; inputPerMillion: number; outputPerMillion: number;
+    cacheReadPerMillion: number; cacheWritePerMillion: number }[]
+}
+
+export interface UserImportResult {
+  imported: number
+  issues: { line: number; message: string }[]
+}
+
+export interface PendingReconciliation {
+  request_id: string
+  user_id: number
+  channel_id: number | null
+  upstream_request_id: string
+  upstream_model: string
+  reason: string
+  http_status: number
+  reserved_micro: number
+  observed_cost_micro: number | null
+  created_at: string
+}
+
+export interface SubscriptionPool {
+  id: number
+  name: string
+  provider: 'codex_subscription' | 'workbuddy'
+  enabled: boolean
+  account_count: number
+  active_count: number
+  models: { model: string; upstreamModel: string }[]
+}
+
+export interface ManagedUserKey {
+  id: number
+  name: string
+  owner: string
+  prefix: string
+  group_name: string
+  revoked: boolean
+  expired: boolean
+}
+
+export type CodexJobMode = 'extract' | 'rotate_2fa' | 'rotate_and_extract'
+
+export interface CodexAccountResult {
+  email: string
+  status: 'pending' | 'running' | 'waiting_human' | 'waiting_email_code' | 'success' | 'failed' | 'cancelled'
+  step: string
+  message?: string
+  chatgpt_account_id?: string
+  chatgpt_user_id?: string
+  plan_type?: string
+  expires_at?: number
+  imported_to_pool?: boolean
+  new_totp_secret?: string
+  otpauth_uri?: string
+  qr_data_url?: string
+  recovery_code?: string
+  vault_saved?: boolean
+  vault_error?: string
+}
+
+export interface CodexJobSnapshot {
+  id: string
+  mode: CodexJobMode
+  status: 'running' | 'waiting_human' | 'waiting_email_code' | 'completed' | 'failed' | 'cancelled'
+  prompt?: string
+  created_at: string
+  updated_at: string
+  total: number
+  succeeded: number
+  failed: number
+  results: CodexAccountResult[]
+  logs: { at: string; account?: string; message: string }[]
+  sub2api_json?: string
+  cockpit_json?: string
+  auth_json?: string
+  extracted_count: number
+  has_live_session?: boolean
+}
+
+export interface CodexTOTPPreview {
+  secret: string
+  code: string
+  remaining_seconds: number
+  otpauth_uri: string
+  qr_data_url: string
+}
+
+export interface GPTVaultAccount {
+  id: number
+  email: string
+  note: string
+  has_2fa: boolean
+  has_recovery: boolean
+  current_code: string
+  remaining_seconds: number
+  last_rotated_at: string | null
+  updated_at: string
+}
+
+export interface GPTVaultSecret {
+  id: number
+  email: string
+  totp_secret: string
+  recovery_code: string
+  code?: string
+  remaining_seconds: number
+  otpauth_uri?: string
+  qr_data_url?: string
+}
+
 export const api = {
-  login: (username: string, password: string): Promise<LoginResponse> =>
-    request<LoginResponse>('/admin/api/v1/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password })
-    }),
+  managedUserKeys: () => request<{ data: ManagedUserKey[] }>('/admin/api/v1/keys'),
+  revokeManagedUserKey: (id: number) => request(`/admin/api/v1/keys/${id}`, body('DELETE')),
+  subscriptionAccounts: () => request<DataList<{ id: number; provider: string; groups: string[]; status: string; expires_at: string }>>('/admin/api/v1/subscription-accounts'),
+  subscriptionPools: () => request<{ data: SubscriptionPool[] }>('/admin/api/v1/subscription-pools'),
+  createSubscriptionPool: (input: Pick<SubscriptionPool, 'name' | 'provider' | 'models'> & { accounts: unknown[] }) =>
+    request<{ id: number }>('/admin/api/v1/subscription-pools', body('POST', input)),
+  beginSubscriptionOAuth: (id: number, realm: string) =>
+    request<{ url: string; state: string }>(`/admin/api/v1/subscription-pools/${id}/oauth/start`, body('POST', { realm })),
+  confirmSubscriptionOAuth: (id: number, state: string, callback: string) =>
+    request<{ authorized: boolean }>(`/admin/api/v1/subscription-pools/${id}/oauth/confirm`, body('POST', { state, callback })),
+  setSubscriptionPoolEnabled: (id: number, enabled: boolean) =>
+    request<{ id: number; enabled: boolean }>(`/admin/api/v1/subscription-pools/${id}/enabled`, body('PUT', { enabled })),
+  importSubscriptionPoolCodex: (id: number, rawJson: string, replace = false) =>
+    request<{ imported: number; format: string; replaced: boolean }>(`/admin/api/v1/subscription-pools/${id}/import${replace ? '?replace=true' : ''}`, { method: 'POST', body: rawJson }),
+  createCodexJob: (input: {
+    mode: CodexJobMode
+    accounts?: { email: string; password: string; totp_secret?: string; note?: string }[]
+    batch_text?: string
+    proxy?: string
+    headless?: boolean
+    include_sensitive?: boolean
+    keep_session?: boolean
+    save_to_vault?: boolean
+    auto_add_to_gateway?: boolean
+    pool_group_id?: number
+  }) => request<CodexJobSnapshot>('/admin/api/v1/codex-tools/jobs', body('POST', input)),
+  listCodexJobs: () => request<{ data: CodexJobSnapshot[] }>('/admin/api/v1/codex-tools/jobs'),
+  getCodexJob: (id: string) => request<CodexJobSnapshot>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}`),
+  submitCodexJobInput: (id: string, code: string) =>
+    request<{ accepted: boolean }>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/input`, body('POST', { code })),
+  rotateCodexJobSession: (id: string) =>
+    request<CodexJobSnapshot>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/rotate`, body('POST')),
+  cancelCodexJob: (id: string) =>
+    request<{ cancelled: boolean }>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/cancel`, body('POST')),
+  clearCodexJob: (id: string) =>
+    request<{ cleared: boolean }>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/clear`, body('POST')),
+  previewCodexTOTP: (secret: string, email = '') =>
+    request<CodexTOTPPreview>('/admin/api/v1/codex-tools/totp-preview', body('POST', { secret, email })),
+  parseCodexAccounts: (text: string) =>
+    request<{ accounts: { email: string; has_password: boolean; has_2fa: boolean; totp_secret: string }[]; skipped: number; issues: string[] }>(
+      '/admin/api/v1/codex-tools/parse', body('POST', { text })),
+  exportCodexAccounts: (format: 'sub2api' | 'cockpit' | 'auth_json', accountIds: number[] = []) =>
+    request<{ format: string; count: number; skipped?: number; json: string }>('/admin/api/v1/codex-tools/export', body('POST', { format, account_ids: accountIds })),
+  gptVaultAccounts: () => request<{ data: GPTVaultAccount[]; remaining_seconds: number }>('/admin/api/v1/gpt-2fa/accounts'),
+  saveGPTVaultAccounts: (input: { raw_text?: string; accounts?: { email: string; password: string; totp_secret?: string; note?: string }[] }) =>
+    request<{ saved: number; skipped: number; ids: number[] }>('/admin/api/v1/gpt-2fa/accounts', body('POST', input)),
+  getGPTVaultSecret: (id: number) => request<GPTVaultSecret>(`/admin/api/v1/gpt-2fa/accounts/${id}/secret`),
+  deleteGPTVaultAccount: (id: number) => request<{ deleted: boolean }>(`/admin/api/v1/gpt-2fa/accounts/${id}`, body('DELETE')),
+  rotateGPTVaultAccount: (id: number, input: { also_extract?: boolean; include_sensitive?: boolean; headless?: boolean; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
+    request<CodexJobSnapshot>(`/admin/api/v1/gpt-2fa/accounts/${id}/rotate`, body('POST', input)),
+  extractGPTVaultAccount: (id: number, input: { include_sensitive?: boolean; headless?: boolean; keep_session?: boolean; proxy?: string; pool_group_id?: number; auto_add_to_gateway?: boolean } = {}) =>
+    request<CodexJobSnapshot>(`/admin/api/v1/gpt-2fa/accounts/${id}/extract`, body('POST', input)),
+  pendingReconciliation: (offset: number) => request<{ data: PendingReconciliation[] }>(`/admin/api/v1/reconciliation?offset=${offset}`),
+  reconcile: (id: string, payload: { action: 'settle' | 'refund'; evidence: string; cost_micro?: number; legacy_posting?: 'posted' | 'unposted' | 'uncharged' }) =>
+    request<{ applied: boolean }>(`/admin/api/v1/reconciliation/${encodeURIComponent(id)}`, body('POST', payload)),
+  importUsers: (text: string) => request<UserImportResult>('/admin/api/v1/users/import', body('POST', { text })),
+  addCredit: (id: number, usd: number) => request<{ balance_micro: number }>(`/admin/api/v1/users/${id}/credit`, body('POST', { usd })),
+  prices: () => request<DataList<ModelPrice>>('/admin/api/v1/pricing'),
+  users: () => request<DataList<ManagedUser>>('/admin/api/v1/users'),
+  createUser: (username: string, password: string) => request<{ username: string }>('/admin/api/v1/users', body('POST', { username, password })),
+  setUserRole: (id: number, role: 'USER' | 'ADMIN') => request<{ role: 'USER' | 'ADMIN' }>(`/admin/api/v1/users/${id}/role`, body('PUT', { role })),
+  setLegacyKeyGroups: (id: number, groupIds: number[]) =>
+    request<{ groupIds: number[] }>(`/admin/api/v1/users/${id}/key-groups`, body('PUT', { groupIds })),
 
   overview: (): Promise<{ version: number; models: number; channels: number }> =>
     request('/admin/api/v1/overview'),
@@ -84,6 +341,9 @@ export const api = {
 
   models: (): Promise<VersionedList<VirtualModelInfo>> => request('/admin/api/v1/models'),
 
+  saveCustomProvider: (version: number, input: Pick<ChannelPayload, 'name' | 'protocol' | 'baseUrl' | 'apiKey'> &
+    { virtualModel: string; upstreamModel: string; enabled?: boolean }) =>
+    request<{ version: number }>(`/admin/api/v1/channels/custom-provider?version=${version}`, body('POST', input)),
   saveChannel: (version: number, input: ChannelPayload, id?: number) =>
     request<{ version: number }>(`/admin/api/v1/channels${id ? `/${id}` : ''}?version=${version}`, body(id ? 'PUT' : 'POST', input)),
   statusChannel: (version: number, id: number, enabled: boolean) =>
@@ -172,7 +432,7 @@ export const api = {
   },
 
   logDetail: (requestId: string): Promise<Record<string, unknown>> =>
-    request(`/admin/api/v1/logs/${requestId}`),
+    request(`/admin/api/v1/logs/${encodeURIComponent(requestId)}`),
 
   breaker: (channelId: number, model: string): Promise<{ state: string }> =>
     request(`/admin/api/v1/breaker/${channelId}/${encodeURIComponent(model)}`),

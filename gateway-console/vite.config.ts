@@ -13,6 +13,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/admin': { target: 'http://127.0.0.1:18081', changeOrigin: true },
+      '/portal/api': { target: 'http://127.0.0.1:18081', changeOrigin: true },
       '/v1': { target: 'http://127.0.0.1:18081', changeOrigin: true }
     }
   },

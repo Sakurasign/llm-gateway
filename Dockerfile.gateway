@@ -1,25 +1,57 @@
-FROM node:22-alpine AS console
+# =====================================================================
+# Sakura Gateway (Go-only) — Multi-stage Docker build
+# 包含：Vue 控制台 + Go 1.27 网关后端 + 无头 Chromium（用于 GPT OAuth 提取与 2FA 换绑）
+# 不含任何 Java / Maven / JDK 组件
+# =====================================================================
+
+# ---- Stage 1: Build Vue console ----
+FROM node:24-alpine AS console
 WORKDIR /console
 COPY gateway-console/package.json gateway-console/package-lock.json ./
 RUN npm ci
 COPY gateway-console ./
 RUN npm run build
 
-# ---- build stage ----
-FROM maven:3.9-eclipse-temurin-17 AS build
-WORKDIR /src
-COPY pom.xml .
-COPY gateway-server/pom.xml gateway-server/
-COPY mock-upstream/pom.xml mock-upstream/
-RUN mvn -q -B -pl gateway-server -am dependency:go-offline || true
-COPY gateway-server gateway-server
-COPY --from=console /console/dist/ gateway-console/dist/
-RUN mvn -q -B -pl gateway-server -am package -DskipTests
+# ---- Stage 2: Build Go gateway ----
+FROM golang:1.27.4-alpine AS builder
+WORKDIR /src/gateway-go
+ENV GOTOOLCHAIN=local
+COPY gateway-go/go.mod gateway-go/go.sum ./
+RUN go mod download
+COPY gateway-go ./
+RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /out/gateway-go .
 
-# ---- runtime stage ----
-FROM eclipse-temurin:17-jre-alpine
+# ---- Stage 3: Minimal Go + Chromium runtime ----
+FROM alpine:3.21
+RUN apk add --no-cache \
+      ca-certificates \
+      tzdata \
+      curl \
+      chromium \
+      nss \
+      freetype \
+      harfbuzz \
+      ttf-freefont \
+    && addgroup -S -g 10001 sakura \
+    && adduser -S -u 10001 -G sakura -h /home/sakura sakura
+
 WORKDIR /app
-COPY --from=build /src/gateway-server/target/gateway-server-*.jar app.jar
+COPY --from=builder /out/gateway-go /app/gateway-go
+COPY --from=console /console/dist /app/console-dist
+RUN mkdir -p /app/data/journal && chown -R sakura:sakura /app
+
+ENV SAKURA_LISTEN=0.0.0.0:18081 \
+    SAKURA_CONSOLE_DIR=/app/console-dist \
+    SAKURA_BILLING_JOURNAL_DIR=/app/data/journal \
+    SAKURA_BROWSER_PATH=/usr/bin/chromium-browser \
+    SAKURA_BROWSER_NO_SANDBOX=1 \
+    SAKURA_BROWSER_FORCE_HEADLESS=1 \
+    TZ=Asia/Shanghai
+
+USER sakura
 EXPOSE 18081
-ENV JAVA_OPTS="-Xms512m -Xmx2g -XX:+UseZGC -XX:MaxDirectMemorySize=512m"
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar app.jar"]
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=6 \
+  CMD curl -fsS http://127.0.0.1:18081/healthz || exit 1
+
+ENTRYPOINT ["/app/gateway-go"]

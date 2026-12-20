@@ -12,3 +12,28 @@ const formatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeSty
 export function displayTime(seconds?: number | null, empty = '—') {
   return seconds ? formatter.format(seconds * 1000) : empty
 }
+
+const workBuddyModelNames: Record<string, string> = {
+  'auto': 'WorkBuddy 自动选型',
+  'deepseek-flash': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4.1-flash': 'DeepSeek-V4.1-Flash',
+  'deepseek-v4-pro': 'DeepSeek-V4-Pro',
+  'glm-5.2': 'GLM-5.2',
+  'glm-5.3': 'GLM-5.3',
+  'glm-5.3-flash': 'GLM-5.3-Flash',
+  'hy4flash': '腾讯混元 Hy4 Flash',
+  'hy4flash-free': '腾讯混元 Hy4 Flash（免费）',
+  'hy4std': '腾讯混元 Hy4 Standard',
+  'kimi-k2.8-preview': 'Kimi K2.8 Preview',
+  'kimi-k3-1': 'Kimi K3.1',
+  'kimi-k3.1-pro': 'Kimi K3.1 Pro',
+  'mimo-v2.6-pro': 'MiMo-V2.6-Pro',
+  'minimax-m3.1-flash': 'MiniMax-M3.1-Flash',
+  'step-5-preview': 'Step 5 Preview'
+}
+
+export function displayModelName(model: string, provider?: string) {
+  if (provider !== 'WORKBUDDY') return model
+  const id = model.toLowerCase().replace(/^(cn|global):/, '')
+  return Object.hasOwn(workBuddyModelNames, id) ? workBuddyModelNames[id] : model
+}

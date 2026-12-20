@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search, Setting, Upload } from '@element-plus/icons-vue'
-import { api } from '../api/client'
+import { api, consoleSession, type CodexJobSnapshot } from '../api/client'
 import AccountUsageDialog from '../components/AccountUsageDialog.vue'
 import CodexWakeupDialog from '../components/CodexWakeupDialog.vue'
-import { accountRoutingModes, displayTime } from '../api/display'
-import { accountPlatforms } from '../api/protocols'
+import { accountRoutingModes, displayModelName, displayTime } from '../api/display'
+import { accountPlatforms, protocols } from '../api/protocols'
 import type { AccountGroup, AccountMapping, AccountOptions, AccountProxy, UpstreamAccount } from '../api/types'
 
 type Provider = UpstreamAccount['provider']
@@ -67,6 +67,22 @@ const visible = computed(() => rows.value.filter(row =>
 const loginDialog = ref(false)
 const authProvider = ref<Provider>('CODEX_SUBSCRIPTION')
 const label = computed(() => accountPlatforms[authProvider.value])
+const customProvider = ref(false)
+const platformChoice = computed({
+  get: () => customProvider.value ? 'CUSTOM' as const : authProvider.value,
+  set: (value: Provider | 'CUSTOM') => {
+    customProvider.value = value === 'CUSTOM'
+    if (value !== 'CUSTOM') authProvider.value = value
+    authMethod.value = 'oauth'
+    upstreamKey.value = ''
+  }
+})
+const customProtocols = ['OPENAI_CHAT', 'OPENAI_RESPONSES', 'ANTHROPIC', 'GEMINI'] as const
+const emptyCustom = () => ({ name: '', protocol: 'OPENAI_CHAT' as typeof customProtocols[number], baseUrl: '',
+  virtualModel: '', upstreamModel: '' })
+const customForm = ref(emptyCustom())
+const canSaveCustom = computed(() => [customForm.value.name, customForm.value.baseUrl,
+  customForm.value.upstreamModel, upstreamKey.value].every(value => value.trim()))
 const realm = ref('cn')
 const reauthId = ref<number>()
 const callback = ref('')
@@ -168,6 +184,8 @@ async function action<T>(run: () => Promise<T>, complete: (value: T) => void | P
   finally { busy.value = false }
 }
 function start(account?: UpstreamAccount) {
+  customProvider.value = false
+  customForm.value = emptyCustom()
   authProvider.value = account?.provider ?? filterProvider.value ?? 'CODEX_SUBSCRIPTION'
   realm.value = account?.provider === 'WORKBUDDY' ? account.realm : 'cn'
   reauthId.value = account?.id
@@ -179,6 +197,21 @@ function start(account?: UpstreamAccount) {
   authMethod.value = account?.realm === 'api' ? 'api' : 'oauth'
   loginDialog.value = true
   if (account && account.realm !== 'api') begin()
+}
+function saveCustomProvider() {
+  if (!canSaveCustom.value) return
+  const { name, protocol, baseUrl, virtualModel, upstreamModel } = customForm.value
+  const apiKey = upstreamKey.value.trim()
+  void action(async () => {
+    const { version } = await api.channels()
+    return api.saveCustomProvider(version, { name: name.trim(), protocol, baseUrl: baseUrl.trim(),
+      apiKey, upstreamModel: upstreamModel.trim(), virtualModel: virtualModel.trim() || upstreamModel.trim() })
+  }, async () => {
+    upstreamKey.value = ''
+    loginDialog.value = false
+    ElMessage.success('第三方服务商已添加')
+    await router.push('/channels')
+  })
 }
 function saveApiKey() {
   const id = reauthId.value
@@ -332,7 +365,9 @@ async function discover() {
 }
 function suggestModels(query: string, done: (items: { value: string }[]) => void) {
   const filter = query.toLowerCase()
-  done(discovered.value.filter(model => model.toLowerCase().includes(filter)).map(value => ({ value })))
+  const provider = editing.value?.provider
+  done(discovered.value.map(value => ({ value, label: displayModelName(value, provider) }))
+    .filter(({ value, label }) => [value, label].some(model => model.toLowerCase().includes(filter))))
 }
 function addDiscoveredModels() {
   const mappings = accountForm.value.mappings
@@ -381,17 +416,225 @@ function state(row: UpstreamAccount) {
   if (row.provider !== 'ANTHROPIC' && row.expiresAt <= now) return '待刷新'
   return '已启用'
 }
-onMounted(load)
+const isGo = computed(() => !!consoleSession.value?.subscription_pools)
+const subscriptions = ref<Awaited<ReturnType<typeof api.subscriptionAccounts>>['data']>([])
+const labels: Record<string, string> = { active: '有效', disabled: '已停用', cooldown: '冷却中', expired: '已过期', refresh: '待刷新' }
+async function loadSubscriptions() {
+  loading.value = true
+  error.value = ''
+  try { subscriptions.value = (await api.subscriptionAccounts()).data }
+  catch (e) { error.value = (e as Error).message }
+  finally { loading.value = false }
+}
+
+// Inline export & one-pass 2FA rotation right inside Accounts (Go mode)
+const exportDialog = ref(false)
+const exportTargetId = ref<number>()
+const exportFormat = ref<'sub2api' | 'cockpit' | 'auth_json'>('sub2api')
+const exportJson = ref('')
+const exportLoading = ref(false)
+
+async function openSubExport(id: number) {
+  exportTargetId.value = id
+  exportFormat.value = 'sub2api'
+  exportJson.value = ''
+  exportDialog.value = true
+  await loadSubExport()
+}
+async function loadSubExport() {
+  if (!exportTargetId.value) return
+  exportLoading.value = true
+  try {
+    const res = await api.exportCodexAccounts(exportFormat.value, [exportTargetId.value])
+    exportJson.value = res.json
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    exportLoading.value = false
+  }
+}
+async function copySubText(text: string, label: string) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(`${label}已复制`)
+  } catch {
+    ElMessage.warning('无法访问剪贴板，请手动复制')
+  }
+}
+function downloadSubJson(content: string, filename: string) {
+  if (!content) return
+  const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+const rotateDialog = ref(false)
+const rotateForm = ref({ email: '', password: '', totp_secret: '', proxy: '', show_browser: true, include_sensitive: false })
+const rotateJob = ref<CodexJobSnapshot>()
+const rotateBusy = ref(false)
+let rotateTimer: ReturnType<typeof setTimeout> | null = null
+let rotateEpoch = 0
+
+function stopRotatePoll() {
+  rotateEpoch++
+  if (rotateTimer !== null) {
+    clearTimeout(rotateTimer)
+    rotateTimer = null
+  }
+}
+function openSubRotate() {
+  stopRotatePoll()
+  rotateForm.value = { email: '', password: '', totp_secret: '', proxy: '', show_browser: true, include_sensitive: false }
+  rotateJob.value = undefined
+  rotateDialog.value = true
+}
+async function startSubRotate() {
+  if (rotateBusy.value || !rotateForm.value.email.trim() || !rotateForm.value.password) return
+  rotateBusy.value = true
+  try {
+    const snap = await api.createCodexJob({
+      mode: 'rotate_and_extract',
+      accounts: [{
+        email: rotateForm.value.email.trim(),
+        password: rotateForm.value.password,
+        totp_secret: rotateForm.value.totp_secret.trim()
+      }],
+      proxy: rotateForm.value.proxy.trim(),
+      headless: !rotateForm.value.show_browser,
+      include_sensitive: rotateForm.value.include_sensitive
+    })
+    rotateJob.value = snap
+    stopRotatePoll()
+    const epoch = rotateEpoch
+    const poll = () => {
+      rotateTimer = setTimeout(async () => {
+        if (epoch !== rotateEpoch) return
+        try {
+          const next = await api.getCodexJob(snap.id)
+          if (epoch !== rotateEpoch || rotateJob.value?.id !== snap.id) return
+          rotateJob.value = next
+          if (['running', 'waiting_human', 'waiting_email_code'].includes(next.status)) {
+            poll()
+          } else {
+            stopRotatePoll()
+            void loadSubscriptions()
+          }
+        } catch {
+          if (epoch === rotateEpoch) stopRotatePoll()
+        }
+      }, 1200)
+    }
+    poll()
+  } catch (e) {
+    ElMessage.error((e as Error).message)
+  } finally {
+    rotateBusy.value = false
+  }
+}
+async function closeSubRotate() {
+  stopRotatePoll()
+  rotateForm.value.password = ''
+  rotateForm.value.totp_secret = ''
+  if (rotateJob.value) {
+    const id = rotateJob.value.id
+    rotateJob.value = undefined
+    try { await api.clearCodexJob(id) } catch {}
+  }
+}
+
+onMounted(() => isGo.value ? loadSubscriptions() : load())
+onUnmounted(stopRotatePoll)
 </script>
 
 <template>
   <section class="workspace-page" aria-labelledby="accounts-heading">
     <div class="page-heading"><div>
-      <h1 id="accounts-heading">账号池</h1>
-      <p>使用网关密钥接入。同一分组内，账号额度耗尽时自动尝试下一个可用账号。</p>
+      <h1 id="accounts-heading">账号管理</h1>
+      <p>{{ isGo ? '此处仅显示已绑定的订阅账号。授权状态与分组启用状态分别管理。' : '使用网关密钥接入。同一分组内，账号额度耗尽时自动尝试下一个可用账号。' }}</p>
     </div></div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" class="page-error" />
-    <div class="panel">
+    <section v-if="isGo" class="console-card">
+      <div class="console-toolbar">
+        <el-button type="primary" @click="router.push('/groups')">批量整理与授权</el-button>
+        <el-button @click="router.push('/codex-tools')">GPT 提号 / 换 2FA</el-button>
+        <el-button @click="start()">添加账号</el-button>
+        <el-button :icon="Refresh" aria-label="刷新账号" @click="loadSubscriptions" />
+      </div>
+      <el-table :data="subscriptions" v-loading="loading" empty-text="暂无订阅账号，请在分组管理完成授权">
+        <el-table-column label="账号编号" prop="id" width="98" />
+        <el-table-column label="平台" min-width="140"><template #default="{ row }">{{ row.provider === 'workbuddy' ? 'WorkBuddy' : 'ChatGPT / Codex' }}</template></el-table-column>
+        <el-table-column label="所属分组" min-width="150"><template #default="{ row }">{{ row.groups.join('、') || '未分组' }}</template></el-table-column>
+        <el-table-column label="凭据状态" width="105"><template #default="{ row }">{{ labels[row.status] }}</template></el-table-column>
+        <el-table-column label="到期时间" min-width="185"><template #default="{ row }">{{ new Date(row.expires_at).toLocaleString() }}</template></el-table-column>
+        <el-table-column label="操作" width="180">
+          <template #default="{ row }">
+            <template v-if="row.provider === 'codex_subscription'">
+              <el-button link type="primary" @click="openSubExport(row.id)">导出配置</el-button>
+              <el-button link type="primary" @click="openSubRotate()">换绑 2FA</el-button>
+            </template>
+            <span v-else class="dim">—</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </section>
+    <el-dialog v-if="isGo" v-model="exportDialog" title="导出 Sub2API / Cockpit Tools 配置" width="min(600px, 94vw)" destroy-on-close>
+      <el-form label-position="top">
+        <el-form-item label="目标格式">
+          <el-radio-group v-model="exportFormat" @change="loadSubExport">
+            <el-radio-button value="sub2api">Sub2API</el-radio-button>
+            <el-radio-button value="cockpit">Cockpit Tools</el-radio-button>
+            <el-radio-button value="auth_json">Codex auth.json</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-input v-model="exportJson" type="textarea" :rows="10" readonly v-loading="exportLoading" />
+      </el-form>
+      <template #footer>
+        <el-button @click="exportDialog = false">关闭</el-button>
+        <el-button :disabled="!exportJson" @click="downloadSubJson(exportJson, `sakura-account-${exportTargetId}-${exportFormat}.json`)">下载 JSON</el-button>
+        <el-button type="primary" :disabled="!exportJson" @click="copySubText(exportJson, '导入配置')">复制 JSON</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog v-if="isGo" v-model="rotateDialog" title="一次登录：换绑 GPT 2FA 并更新配置" width="min(620px, 94vw)" :close-on-click-modal="false" destroy-on-close @closed="closeSubRotate">
+      <el-form v-if="!rotateJob" label-position="top" @submit.prevent="startSubRotate">
+        <p class="form-hint">单次会话内自动完成 GPT 2FA 换绑并同步提取最新的 Sub2API / Cockpit Tools 配置，无需重复登录。</p>
+        <div class="form-grid">
+          <el-form-item label="GPT 邮箱" required><el-input v-model="rotateForm.email" autocomplete="off" placeholder="user@example.com" /></el-form-item>
+          <el-form-item label="GPT 密码" required><el-input v-model="rotateForm.password" type="password" show-password autocomplete="new-password" /></el-form-item>
+        </div>
+        <el-form-item label="当前 2FA 密钥（Base32 或 otpauth://，未开启可留空）">
+          <el-input v-model="rotateForm.totp_secret" autocomplete="off" placeholder="例如 JBSWY3DPEHPK3PXP" />
+        </el-form-item>
+        <el-form-item label="出站代理（可选）"><el-input v-model="rotateForm.proxy" autocomplete="off" placeholder="http://127.0.0.1:7890" /></el-form-item>
+        <el-checkbox v-model="rotateForm.show_browser">显示浏览器窗口（推荐）</el-checkbox>
+        <el-checkbox v-model="rotateForm.include_sensitive">Cockpit 配置写入新 2FA 与密码</el-checkbox>
+      </el-form>
+      <div v-else>
+        <el-alert v-if="rotateJob.prompt" type="warning" :title="rotateJob.prompt" :closable="false" style="margin-bottom: 10px" />
+        <p><strong>状态：</strong>{{ rotateJob.status }} · {{ rotateJob.results[0]?.step || '' }} {{ rotateJob.results[0]?.message || '' }}</p>
+        <div v-if="rotateJob.results[0]?.new_totp_secret" style="margin: 12px 0">
+          <p><strong>新 2FA 密钥：</strong><code>{{ rotateJob.results[0].new_totp_secret }}</code>
+            <el-button size="small" style="margin-left: 8px" @click="copySubText(rotateJob.results[0].new_totp_secret || '', '新 2FA 密钥')">复制</el-button>
+          </p>
+          <img v-if="rotateJob.results[0].qr_data_url" :src="rotateJob.results[0].qr_data_url" width="160" height="160" alt="新 GPT 2FA 二维码" />
+        </div>
+        <div v-if="rotateJob.sub2api_json" style="margin-top: 10px">
+          <el-button size="small" type="primary" @click="copySubText(rotateJob.sub2api_json || '', 'Sub2API 配置')">复制 Sub2API 配置</el-button>
+          <el-button size="small" type="primary" @click="copySubText(rotateJob.cockpit_json || '', 'Cockpit Tools 配置')">复制 Cockpit 配置</el-button>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="rotateDialog = false">关闭</el-button>
+        <el-button v-if="!rotateJob" type="primary" :loading="rotateBusy" :disabled="!rotateForm.email.trim() || !rotateForm.password" @click="startSubRotate">开始换绑并提取</el-button>
+      </template>
+    </el-dialog>
+    <div v-else class="panel">
       <div class="account-toolbar">
         <div class="filter-bar account-filters">
         <el-input v-model="search" placeholder="搜索账号" aria-label="搜索账号" :prefix-icon="Search" clearable />
@@ -476,7 +719,7 @@ onMounted(load)
       <el-pagination v-model:current-page="page" v-model:page-size="pageSize" class="management-count table-pagination"
         layout="total, sizes, prev, pager, next" :pager-count="3" :page-sizes="[20, 50, 100]" :total="visible.length" />
     </div>
-    <CodexWakeupDialog v-model="wakeupDialog" :accounts="rows" />
+    <CodexWakeupDialog v-if="!isGo" v-model="wakeupDialog" :accounts="rows" />
     <AccountUsageDialog v-if="usageAccount" :key="usageAccount.id" :account="usageAccount" :status="state(usageAccount)"
       @closed="usageAccount = undefined" />
     <el-dialog v-model="testDialog" title="测试模型" width="min(500px, 94vw)" destroy-on-close>
@@ -486,7 +729,7 @@ onMounted(load)
           <el-select v-model="testModel" aria-label="上游模型" filterable allow-create default-first-option
             placeholder="选择或输入上游模型名称" :loading="testLoading" :disabled="testing || testLoading"
             @change="testResult = undefined; testError = ''">
-            <el-option v-for="mapping in testMappings" :key="mapping.model" :label="`${mapping.model} → ${mapping.upstreamModel}`"
+            <el-option v-for="mapping in testMappings" :key="mapping.model" :label="testAccount?.provider === 'WORKBUDDY' ? displayModelName(mapping.upstreamModel, testAccount.provider) : `${mapping.model} → ${mapping.upstreamModel}`"
               :value="mapping.upstreamModel" />
           </el-select>
         </el-form-item>
@@ -546,7 +789,27 @@ onMounted(load)
     </el-dialog>
     <el-dialog v-model="loginDialog" :title="reauthId === undefined ? '添加账号' : authMethod === 'api' ? '更换 API Key' : `重新授权 ${label}`" width="min(490px, 94vw)" destroy-on-close @closed="callback = ''; upstreamKey = ''">
       <el-form v-if="!pending" label-position="top">
-        <el-form-item label="平台"><el-select v-model="authProvider" :disabled="reauthId !== undefined" @change="authMethod = 'oauth'; upstreamKey = ''"><el-option v-for="provider in providers" :key="provider" :label="accountPlatforms[provider]" :value="provider" /></el-select></el-form-item>
+        <el-form-item label="平台">
+          <el-select v-model="platformChoice" aria-label="平台" :disabled="reauthId !== undefined || busy">
+            <el-option v-for="provider in providers" :key="provider" :label="accountPlatforms[provider]" :value="provider" />
+            <el-option v-if="reauthId === undefined" label="自定义第三方服务商" value="CUSTOM" />
+          </el-select>
+        </el-form-item>
+        <template v-if="customProvider">
+          <el-form-item label="服务商名称" required><el-input v-model="customForm.name" aria-label="服务商名称" maxlength="64" /></el-form-item>
+          <el-form-item label="协议" required>
+            <el-select v-model="customForm.protocol" aria-label="协议">
+              <el-option v-for="protocol in customProtocols" :key="protocol" :label="protocols[protocol].name" :value="protocol" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="Base URL" required><el-input v-model="customForm.baseUrl" aria-label="Base URL" maxlength="255" placeholder="https://api.example.com/v1" /></el-form-item>
+          <el-form-item label="上游 API Key" required><el-input v-model="upstreamKey" aria-label="上游 API Key" type="password" show-password autocomplete="new-password" /></el-form-item>
+          <el-form-item label="上游模型 ID" required><el-input v-model="customForm.upstreamModel" aria-label="上游模型 ID" maxlength="128" /></el-form-item>
+          <el-form-item label="对外模型名"><el-input v-model="customForm.virtualModel" aria-label="对外模型名" maxlength="64" placeholder="留空使用上游模型 ID" /></el-form-item>
+          <p class="form-hint">保存后在「渠道管理」维护连接，在「模型映射」管理对外模型。</p>
+        </template>
+        <p v-else-if="isGo" class="form-hint">订阅账号请在分组中使用官方授权。也可选择自定义第三方服务商。</p>
+        <template v-else>
         <el-form-item v-if="reauthId === undefined && authProvider !== 'WORKBUDDY'" label="接入方式">
           <el-radio-group v-model="authMethod" @change="upstreamKey = ''">
             <el-radio-button value="oauth">账号授权</el-radio-button>
@@ -567,6 +830,7 @@ onMounted(load)
           </el-form-item>
         </template>
         <el-form-item v-if="authProvider === 'WORKBUDDY'" label="账号站点"><el-select v-model="realm"><el-option label="国内站" value="cn" /><el-option label="国际站" value="global" /></el-select></el-form-item>
+        </template>
       </el-form>
       <el-form v-else label-position="top">
         <p class="form-hint">{{ pending.ticket ? '复制链接，在浏览器中完成授权，再返回管理台确认登录。' : authProvider === 'ANTHROPIC' ? '打开授权链接，在 Claude 完成登录后，将页面显示的验证码粘贴到下方。' : '复制链接，在浏览器中完成授权，然后将 localhost:1455 回调页的完整地址粘贴到下方。回调页无法连接时，仍可从地址栏复制。' }}</p>
@@ -581,6 +845,9 @@ onMounted(load)
       </el-form>
       <template #footer>
         <el-button @click="loginDialog = false">关闭</el-button>
+        <el-button v-if="customProvider" type="primary" :loading="busy" :disabled="!canSaveCustom" @click="saveCustomProvider">保存服务商</el-button>
+        <el-button v-else-if="isGo" type="primary" @click="router.push('/groups')">前往分组授权</el-button>
+        <template v-else>
         <el-button v-if="!pending && reauthId === undefined && authProvider !== 'ANTHROPIC' && authMethod === 'oauth'" :icon="Upload"
           @click="loginDialog = false; openImport(authProvider)">{{ authProvider === 'WORKBUDDY' ? '导入凭证 JSON' : '导入账号 JSON' }}</el-button>
         <el-button v-if="authMethod === 'api'" type="primary" :loading="busy"
@@ -590,6 +857,7 @@ onMounted(load)
         <template v-else>
           <el-button :disabled="busy" @click="begin()">重新生成链接</el-button>
           <el-button type="primary" :loading="busy" :disabled="!callback.trim()" @click="confirmOAuth">完成授权</el-button>
+        </template>
         </template>
       </template>
     </el-dialog>
@@ -646,8 +914,15 @@ onMounted(load)
           <div v-for="(mapping, index) in accountForm.mappings" :key="index" class="mapping-row">
             <el-input v-model="mapping.model" maxlength="64" placeholder="客户端模型名" :aria-label="`客户端模型名 ${index + 1}`" />
             <span aria-hidden="true">→</span>
-            <el-autocomplete v-model="mapping.upstreamModel" maxlength="128" placeholder="上游模型" :aria-label="`上游模型 ${index + 1}`"
-              :fetch-suggestions="suggestModels" />
+            <div>
+              <el-autocomplete v-model="mapping.upstreamModel" maxlength="128" placeholder="上游模型" :aria-label="`上游模型 ${index + 1}`"
+                :fetch-suggestions="suggestModels">
+                <template #default="{ item }"><span :title="item.value">{{ item.label }}</span></template>
+              </el-autocomplete>
+              <small v-if="displayModelName(mapping.upstreamModel, editing?.provider) !== mapping.upstreamModel" class="dim">
+                {{ displayModelName(mapping.upstreamModel, editing?.provider) }}
+              </small>
+            </div>
             <el-button link type="danger" :aria-label="`移除第 ${index + 1} 个映射`" @click="accountForm.mappings.splice(index, 1)">移除</el-button>
           </div>
           <div class="mapping-actions">
