@@ -661,6 +661,9 @@ onUnmounted(() => {
             </div>
             <div class="secret-line">
               <code>{{ res.new_totp_secret }}</code>
+              <el-tag v-if="res.new_totp_code" type="success" size="large" style="font-family: ui-monospace, monospace; font-size: 16px; letter-spacing: 2px; cursor: pointer" title="点击复制新 6 位验证码" @click="copyText(res.new_totp_code || '', '新 6 位验证码')">
+                {{ formatCode(res.new_totp_code) }}
+              </el-tag>
               <el-button size="small" :icon="CopyDocument" @click="copyText(res.new_totp_secret || '', '新 2FA 密钥')">复制新密钥</el-button>
             </div>
             <div v-if="res.recovery_code" class="secret-line" style="margin-top: 6px">
@@ -669,7 +672,6 @@ onUnmounted(() => {
               <el-button size="small" :icon="CopyDocument" @click="copyText(res.recovery_code || '', '恢复码')">复制恢复码</el-button>
             </div>
           </div>
-          <img v-if="res.qr_data_url" :src="res.qr_data_url" width="128" height="128" alt="新 GPT 2FA 二维码" class="qr-img" />
         </div>
       </div>
     </section>

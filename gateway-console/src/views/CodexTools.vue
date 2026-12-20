@@ -834,7 +834,7 @@ onUnmounted(() => {
             <div class="option-panel">
               <el-checkbox v-model="form.rotate_2fa">
                 <strong>同时自动更换新的 2FA</strong>
-                <span class="dim"> — 后台自动解绑旧 2FA、绑定新 2FA 并展示新密钥与二维码，同时自动更新到「GPT 2FA 管理」</span>
+                <span class="dim"> — 在安全页原页删除旧 2FA 后立即重新添加，直接提取新 2FA 密钥与动态码并在原有卡片上更新</span>
               </el-checkbox>
               <el-checkbox v-model="form.save_to_vault">自动同步保存到「GPT 2FA 管理」（默认开启，可在验证器页查看动态码和更换 2FA）</el-checkbox>
               <el-checkbox v-if="inputMode === 'single' && !form.rotate_2fa" v-model="form.keep_session">
@@ -1206,14 +1206,17 @@ onUnmounted(() => {
           <h4 v-else-if="res.vault_saved === true">新 GPT 2FA 密钥已生效并自动回写加密库（{{ res.email }}）</h4>
           <h4 v-else>新 GPT 2FA 密钥（{{ res.email }}）</h4>
           <p v-if="res.vault_saved === false" class="warn-text">
-            请立即复制或扫码备份下方新密钥！回写失败原因：{{ res.vault_error || '数据库写入失败' }}
+            请立即复制保存下方新密钥！回写失败原因：{{ res.vault_error || '数据库写入失败' }}
           </p>
-          <p v-else-if="hasCockpitSyncedSecret(res)" class="dim">已同步更新到下方 Cockpit Tools 配置的 <code>two_factor_secret</code>。请妥善保存或扫码备份，清除后不再显示。</p>
-          <p v-else class="dim">新 2FA 密钥已生效，请妥善保存或扫码备份，清除后不再显示（未写入该账号的 Cockpit 配置）。</p>
+          <p v-else-if="hasCockpitSyncedSecret(res)" class="dim">已同步更新到「GPT 2FA 管理」与下方 Cockpit Tools 配置，可直接复制新密钥或上方 6 位动态码。</p>
+          <p v-else class="dim">新 2FA 密钥已生效并在原有卡片上更新，可直接复制新密钥或上方 6 位动态码（未写入该账号的 Cockpit 配置）。</p>
           <div class="secret-line">
             <code>{{ res.new_totp_secret }}</code>
-            <el-button size="small" :icon="CopyDocument" @click="copyText(res.new_totp_secret || '', '新 2FA 密钥')">复制密钥</el-button>
-            <el-button size="small" :icon="Key" @click="checkTOTP(res.new_totp_secret || '', res.email)">查看当前 6 位码</el-button>
+            <el-tag v-if="res.new_totp_code" type="success" size="large" style="font-family: ui-monospace, monospace; font-size: 16px; letter-spacing: 2px; cursor: pointer" title="点击复制新 6 位验证码" @click="copyText(res.new_totp_code || '', '新 6 位验证码')">
+              {{ res.new_totp_code }}
+            </el-tag>
+            <el-button size="small" :icon="CopyDocument" @click="copyText(res.new_totp_secret || '', '新 2FA 密钥')">复制新密钥</el-button>
+            <el-button size="small" :icon="Key" @click="checkTOTP(res.new_totp_secret || '', res.email)">刷新 6 位码</el-button>
             <el-button v-if="res.vault_saved === true" size="small" type="primary" plain @click="router.push('/gpt-2fa')">去 2FA 管理查看</el-button>
           </div>
           <div v-if="res.recovery_code" class="secret-line" style="margin-top: 8px">
@@ -1222,7 +1225,6 @@ onUnmounted(() => {
             <el-button size="small" :icon="CopyDocument" @click="copyText(res.recovery_code || '', '恢复码')">复制恢复码</el-button>
           </div>
         </div>
-        <img v-if="res.qr_data_url" :src="res.qr_data_url" width="168" height="168" alt="新 GPT 2FA 二维码" class="qr-img" />
       </div>
 
       <!-- Ready-to-Import Sub2API & Cockpit Tools JSON -->

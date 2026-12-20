@@ -216,6 +216,8 @@ export interface CodexAccountResult {
   cpa_filename?: string
   cpa_json?: string
   new_totp_secret?: string
+  new_totp_code?: string
+  new_totp_remaining?: number
   otpauth_uri?: string
   qr_data_url?: string
   recovery_code?: string

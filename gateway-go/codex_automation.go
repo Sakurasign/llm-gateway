@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pquerna/otp/totp"
 )
 
 type codexAutomationEndpoints struct {
@@ -169,9 +171,11 @@ type codexAccountResult struct {
 	RefreshToken   string                 `json:"refresh_token,omitempty"`
 	CPAFilename    string                 `json:"cpa_filename,omitempty"`
 	CPAJSON        string                 `json:"cpa_json,omitempty"`
-	NewTOTPSecret  string                 `json:"new_totp_secret,omitempty"`
-	OTPAuthURI     string                 `json:"otpauth_uri,omitempty"`
-	QRDataURL      string                 `json:"qr_data_url,omitempty"`
+	NewTOTPSecret    string                 `json:"new_totp_secret,omitempty"`
+	NewTOTPCode      string                 `json:"new_totp_code,omitempty"`
+	NewTOTPRemaining int64                  `json:"new_totp_remaining,omitempty"`
+	OTPAuthURI       string                 `json:"otpauth_uri,omitempty"`
+	QRDataURL        string                 `json:"qr_data_url,omitempty"`
 	RecoveryCode   string                 `json:"recovery_code,omitempty"`
 	VaultSaved     *bool                  `json:"vault_saved,omitempty"`
 	VaultError     string                 `json:"vault_error,omitempty"`
@@ -576,6 +580,8 @@ func (m *codexAutomationManager) finalizeDeletedJob(job *codexJob) {
 		job.Results[i].RefreshToken = ""
 		job.Results[i].CPAJSON = ""
 		job.Results[i].NewTOTPSecret = ""
+		job.Results[i].NewTOTPCode = ""
+		job.Results[i].NewTOTPRemaining = 0
 		job.Results[i].OTPAuthURI = ""
 		job.Results[i].QRDataURL = ""
 		job.Results[i].RecoveryCode = ""
@@ -670,10 +676,23 @@ func (j *codexJob) snapshot(includeSecrets bool) codexJobSnapshot {
 			results[i].RefreshToken = ""
 			results[i].CPAJSON = ""
 			results[i].NewTOTPSecret = ""
+			results[i].NewTOTPCode = ""
+			results[i].NewTOTPRemaining = 0
 			results[i].OTPAuthURI = ""
 			results[i].QRDataURL = ""
 			results[i].RecoveryCode = ""
 			results[i].Extracted = nil
+		}
+	} else {
+		now := time.Now()
+		rem := 30 - (now.Unix() % 30)
+		for i := range results {
+			if results[i].NewTOTPSecret != "" {
+				if code, err := totp.GenerateCode(results[i].NewTOTPSecret, now); err == nil {
+					results[i].NewTOTPCode = code
+					results[i].NewTOTPRemaining = rem
+				}
+			}
 		}
 	}
 	logs := make([]codexLogEntry, len(j.Logs))
@@ -2237,34 +2256,46 @@ const jsInspectMFAPage = `(() => {
 
   const hasDisableButton = buttons.some(b => {
     if (!isInMFAContext(b, true)) return false;
-    const t = txtOf(b).toLowerCase();
+    const raw = txtOf(b);
+    const t = raw.toLowerCase();
     return b.getAttribute('data-testid') === 'mfa-disable-button' ||
-      t === 'turn off' || t === 'disable' || t.includes('turn off mfa') || t.includes('disable mfa') ||
-      t.includes('disable two-factor') || t.includes('disable multi-factor') ||
-      txtOf(b).includes('关闭两步验证') || txtOf(b) === '关闭' || txtOf(b) === '停用';
+      t === 'turn off' || t === 'disable' || t === 'delete' || t === 'remove' ||
+      t.includes('turn off mfa') || t.includes('disable mfa') || t.includes('delete mfa') || t.includes('remove mfa') ||
+      t.includes('disable two-factor') || t.includes('disable multi-factor') || t.includes('remove authenticator') ||
+      raw.includes('关闭两步验证') || raw.includes('删除两步验证') || raw.includes('移除验证器') || raw.includes('删除验证器') ||
+      raw === '关闭' || raw === '停用' || raw === '删除' || raw === '移除' || raw === '解绑';
   });
 
   const hasEnableButton = buttons.some(b => {
     if (!isInMFAContext(b, false)) return false;
-    const t = txtOf(b).toLowerCase();
+    const raw = txtOf(b);
+    const t = raw.toLowerCase();
     return b.getAttribute('data-testid') === 'mfa-enable-button' ||
-      t === 'enable' || t === 'turn on' || t === 'set up' || t.includes('enable mfa') || t.includes('enable two-factor') ||
-      t.includes('enable multi-factor') || txtOf(b).includes('开启两步验证') || txtOf(b) === '开启' || txtOf(b) === '启用';
+      t === 'enable' || t === 'turn on' || t === 'set up' || t === 'add' || t === 'configure' ||
+      t.includes('enable mfa') || t.includes('enable two-factor') || t.includes('enable multi-factor') ||
+      t.includes('add authenticator') || t.includes('set up authenticator') ||
+      raw.includes('开启两步验证') || raw.includes('添加验证器') || raw.includes('重新添加') || raw.includes('设置两步验证') ||
+      raw === '开启' || raw === '启用' || raw === '添加' || raw === '设置';
   });
 
   const hasRevealSecretBtn = buttons.some(b => {
-    const t = txtOf(b).toLowerCase();
+    const raw = txtOf(b);
+    const t = raw.toLowerCase();
     return b.getAttribute('data-testid') === 'mfa-reveal-secret' ||
       t.includes('trouble scanning') || t.includes("can't scan") || t.includes('enter code manually') ||
-      t.includes('enter key manually') || t.includes('manual') || t.includes('show key') ||
-      txtOf(b).includes('无法扫描') || txtOf(b).includes('手动输入') || txtOf(b).includes('显示密钥');
+      t.includes('enter key manually') || t.includes('enter setup key') || t.includes('setup key') ||
+      t.includes('manual') || t.includes('show key') || t.includes('copy key') ||
+      raw.includes('无法扫描') || raw.includes('无法扫码') || raw.includes('手动输入') || raw.includes('手动设置') ||
+      raw.includes('显示密钥') || raw.includes('获取密钥') || raw.includes('查看密钥') || raw.includes('复制密钥') || raw.includes('使用密钥');
   });
 
   const hasConfirmDisable = buttons.some(b => {
-    const t = txtOf(b).toLowerCase();
+    const raw = txtOf(b);
+    const t = raw.toLowerCase();
     return b.getAttribute('data-testid') === 'mfa-confirm-disable' ||
       t.includes('confirm disable') || t.includes('yes, turn off') || t.includes('remove authenticator') ||
-      txtOf(b).includes('确认关闭') || txtOf(b).includes('确认停用');
+      t.includes('confirm delete') || t.includes('yes, delete') || t.includes('yes, remove') ||
+      raw.includes('确认关闭') || raw.includes('确认停用') || raw.includes('确认删除') || raw.includes('确认移除');
   });
 
   const hasDoneButton = buttons.some(b => {
@@ -2430,7 +2461,7 @@ func (m *codexAutomationManager) runRotate2FASingle(
 			job.UpdatedAt = time.Now()
 			job.mu.Unlock()
 			job.addLog(acc.Email, "警告：新 2FA 已在外部账号生效，但回写加密库失败: "+hookErr.Error())
-			return fmt.Errorf("新 2FA 已在外部账号生效，但回写加密库失败（请立即复制或扫码备份上方新密钥）：%w", hookErr)
+			return fmt.Errorf("新 2FA 已在外部账号生效，但回写加密库失败（请立即复制备份上方新密钥）：%w", hookErr)
 		}
 		if persisted {
 			tVal := true
@@ -2442,7 +2473,7 @@ func (m *codexAutomationManager) runRotate2FASingle(
 			job.mu.Unlock()
 		}
 	}
-	job.addLog(acc.Email, "GPT 账号 2FA 更换并验证生效，已获取新密钥并生成二维码")
+	job.addLog(acc.Email, "GPT 账号 2FA 更换并验证生效，已获取新密钥并同步更新动态验证码")
 
 	if !alsoExtract {
 		msg := "新 2FA 密钥已生效，请及时保存"
@@ -2702,12 +2733,12 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step A: If old MFA is enabled, disable it first.
+		// Step A: If old MFA is enabled, delete/disable it first (staying on the same Security page).
 		if st.HasDisableButton && !disableClicked && newSecret == "" && !newCodeSubmitted {
 			disableClicked = true
-			job.setAccountState(idx, "running", "关闭旧的 2FA 验证器", "", "running", "")
-			job.addLog(acc.Email, "检测到已开启 2FA，正在关闭旧验证器以进行换绑")
-			_, _ = cdpClickButton(ctx, sess, []string{"turn off", "disable", "关闭两步验证", "关闭", "停用"}, []string{`[data-testid="mfa-disable-button"]`})
+			job.setAccountState(idx, "running", "删除旧的 2FA 验证器", "", "running", "")
+			job.addLog(acc.Email, "检测到已开启 2FA，正在当前安全页直接删除旧验证器（不退出页面）")
+			_, _ = cdpClickButton(ctx, sess, []string{"delete", "remove", "turn off", "disable", "删除两步验证", "删除验证器", "移除验证器", "关闭两步验证", "删除", "移除", "关闭", "停用", "解绑"}, []string{`[data-testid="mfa-disable-button"]`})
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
@@ -2716,7 +2747,7 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Confirm disable modal using shared cross-stage anti-replay TOTP tracker (P1-01).
+		// Confirm disable/delete modal using shared cross-stage anti-replay TOTP tracker (P1-01).
 		if disableClicked && !enableClicked && newSecret == "" {
 			if st.HasCodeInput && oldSecret != "" && !oldDisableCodeSent {
 				code, err := job.nextTOTPCode(ctx, oldSecret)
@@ -2728,11 +2759,11 @@ func (m *codexAutomationManager) driveMFARotation(
 					`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
 					`input[id*="code" i]`, `input[data-testid*="mfa-code" i]`,
 				}, code)
-				job.addLog(acc.Email, "已填写新时间窗的旧 2FA 验证码以确认解绑")
+				job.addLog(acc.Email, "已填写新时间窗的旧 2FA 验证码以确认删除")
 			}
 			if st.HasConfirmDisable && !confirmDisableClicked {
 				confirmDisableClicked = true
-				_, _ = cdpClickButton(ctx, sess, []string{"confirm disable", "yes, turn off", "remove authenticator", "confirm", "确认关闭", "确认停用", "确认"}, []string{`[data-testid="mfa-confirm-disable"]`, `button[type="submit"]`})
+				_, _ = cdpClickButton(ctx, sess, []string{"confirm delete", "yes, delete", "yes, remove", "confirm disable", "yes, turn off", "remove authenticator", "delete", "remove", "confirm", "确认删除", "确认移除", "确认关闭", "确认停用", "删除", "移除", "确认"}, []string{`[data-testid="mfa-confirm-disable"]`, `button[type="submit"]`})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
@@ -2742,13 +2773,13 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step B: Click Enable / Set up MFA.
+		// Step B: Immediately re-add / enable MFA on the SAME page without leaving.
 		if st.HasEnableButton && !enableClicked && newSecret == "" {
 			enableClicked = true
 			oldDisabledConfirmed = true
-			job.setAccountState(idx, "running", "开启新的 2FA 绑定", "", "running", "")
-			job.addLog(acc.Email, "正在点击开启新 2FA 验证器")
-			_, _ = cdpClickButton(ctx, sess, []string{"enable", "turn on", "set up", "开启两步验证", "开启", "启用"}, []string{`[data-testid="mfa-enable-button"]`})
+			job.setAccountState(idx, "running", "立即重新添加新 2FA", "", "running", "")
+			job.addLog(acc.Email, "旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器")
+			_, _ = cdpClickButton(ctx, sess, []string{"add authenticator", "set up authenticator", "enable", "turn on", "set up", "add", "configure", "添加验证器", "重新添加", "开启两步验证", "设置两步验证", "添加", "开启", "启用", "设置"}, []string{`[data-testid="mfa-enable-button"]`})
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
@@ -2757,11 +2788,11 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step C: Click "Can't scan / manual key" to expose the Base32 secret if hidden.
+		// Step C: Choose manual key / reveal 2FA secret directly (no QR scanning needed).
 		if st.HasRevealSecretBtn && newSecret == "" && !revealClicked {
 			revealClicked = true
-			job.addLog(acc.Email, "点击展开手动输入密钥，读取新 2FA Seed")
-			_, _ = cdpClickButton(ctx, sess, []string{"trouble scanning", "can't scan", "enter code manually", "enter key manually", "show key", "无法扫描", "手动输入", "显示密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
+			job.addLog(acc.Email, "选择手动获取 2FA 密钥（跳过二维码），读取新 Base32 Seed")
+			_, _ = cdpClickButton(ctx, sess, []string{"trouble scanning", "can't scan", "enter code manually", "enter key manually", "enter setup key", "setup key", "show key", "copy key", "无法扫描", "无法扫码", "手动输入", "手动设置", "获取密钥", "显示密钥", "查看密钥", "复制密钥", "使用密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
