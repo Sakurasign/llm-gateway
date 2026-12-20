@@ -367,6 +367,11 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 		"--disable-popup-blocking",
 		"--window-size=1280,900",
 	}
+	if strings.Contains(strings.ToLower(filepath.Base(browserPath)), "edge") {
+		args = append(args, "--inprivate")
+	} else {
+		args = append(args, "--incognito")
+	}
 	isHeadless := opts.Headless || isBrowserHeadlessForced()
 	if isHeadless {
 		args = append(args, "--headless=new", "--disable-gpu")
