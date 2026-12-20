@@ -1,8 +1,8 @@
 # Sakura Gateway (LLM Gateway)
 
-**一个生产取向的纯 Go 多模型 AI 接入网关**：统一 OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini / ChatGPT Codex 订阅 / WorkBuddy 订阅协议入口，内置 Sub2API 空闲优先调度、PostgreSQL 原子预扣结算与故障对账、GPT OAuth 自动提号与 2FA 加密托管/一键换绑、以及 Sub2API / Cockpit Tools / Codex CLI 配置互导。
+**一个生产取向的纯 Go 多模型 AI 接入网关**：统一 OpenAI Chat / OpenAI Responses / Anthropic Messages / Gemini / ChatGPT Codex 订阅 / WorkBuddy 订阅协议入口，内置 Sub2API 空闲优先调度、PostgreSQL 原子预扣结算与故障对账、GPT OAuth 自动提号与 2FA 加密托管/原页一键换绑、以及 **Cockpit Tools / Sub2API / CPA / Codex CLI** 配置互转与一键推送。
 
-> 后端 Go 1.27 · PostgreSQL 18 · 纯 Go CDP 无头浏览器引擎（内置 Alpine Chromium）
+> 后端 Go 1.27 · PostgreSQL 18 · 纯 Go CDP 浏览器引擎（支持 Windows 宿主机有头无痕 Chrome/Edge 与 Docker Alpine 无头 Chromium）
 > 前端 Vue 3 · TypeScript · Element Plus · Vite
 
 <p align="left">
@@ -11,7 +11,7 @@
   <img alt="Vue" src="https://img.shields.io/badge/Vue-3%20+%20TS-42b883">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/Sakurasign/llm-gateway/actions/workflows/ci.yml">
-    <img alt="CI" src="https://github.com/Sakurasign/llm-gateway/actions/workflows/ci.yml/badge.svg">
+    <img alt="CI" src="https://img.shields.io/badge/CI-GitHub%20Actions-2088FF">
   </a>
 </p>
 
@@ -25,22 +25,23 @@
 - **WorkBuddy 免费开放**：WorkBuddy 订阅池模型统一不设价格（`$0`），建池不校验官方定价目录，零余额用户可直接调用，且底层强约束禁止人工对账对免费请求扣费。
 - **原子计费与恢复日志**：付费渠道采用 PostgreSQL 行锁预扣 + 实耗结算（微美元整数精度），配合磁盘恢复日志防止断流/崩溃漏结算。
 
-### 2. GPT 账号 OAuth 提号与配置导出
-- **免手动登录后台提号**：输入账号、密码与 2FA（单条或批量），由网关后台无头浏览器完成登录与 OAuth 令牌提取，默认自动写入已启用的 Codex 订阅账号池（无可用池时自动创建）。
-- **智能粘贴解析**：支持直接粘贴含 `https://2fa.live/tok/<密钥>`、无关网址或杂项列的整段文本，**纯本地剥离无关前缀与干扰文本**（零外发网络请求），精准识别邮箱、密码与 Base32 2FA 密钥。
-- **多格式一键导出**：支持顶部快捷按钮一键导出全站可用账号为 **Sub2API（`sub2api-data` v1）**、**Cockpit Tools（`cockpit_tools`）** 及 **Codex CLI（`auth.json`）** 配置，并支持双向导入。
+### 2. GPT 账号 OAuth 提号、配置互转与一键推送
+- **有头无痕浏览器自动提号**：输入账号、密码与 2FA（或无密码邮箱一次性验证码登录 + 邮箱 API 自动接码轮询），默认以无痕模式（`--incognito` / `--inprivate`）启动独立浏览器完成 OAuth 令牌提取，并自动写入 Codex 订阅账号池。
+- **智能粘贴解析**：支持 `邮箱----密码----2FA`、`--` 混用、中文标签及含 `https://2fa.live/tok/<密钥>` / 接码 URL 等多格式文本，**纯本地精准提取账号、密码与 Base32 2FA 密钥**（零外发网络请求）。
+- **四格式无损互转与一键推送**：支持 **Cockpit Tools**、**Sub2API（`sub2api-data` v1）**、**CPA（`codex-邮箱-plus.json`）** 与 **Codex CLI（`auth.json`）** 一键互转、双向导入，以及提取后自动/全站一键推送到 **Sub2API / CPA / Cockpit Tools**。
+- **控制台选项记忆**：出站代理、目标账号池、互转/导出格式与常用选项均在浏览器本地持久化记忆，刷新不重置。
 
-### 3. 独立 GPT 2FA 加密管理与一键换绑
+### 3. 独立 GPT 2FA 加密管理与原页一键换绑
 - **AES-256-GCM 加密托管库**：独立「GPT 2FA 管理」页面，密码与 TOTP 种子经 AES-256-GCM + AAD `(owner_id, email)` 加密落库，乐观锁并发保护，前端与日志绝不回显明文密码。
-- **实时 6 位动态码与二维码**：列表实时展示 6 位 TOTP 验证码与倒计时，支持查看/复制密钥与二维码。
-- **一键换绑 2FA**：单次登录自动完成旧 2FA 解绑 → 提取新密钥 → TOTP 校验生效 → 捕获恢复码 → 同步更新托管库与导出配置。
+- **免邮箱即时取码与实时动态码**：顶部支持直接粘贴 2FA 密钥（纯 Base32 / `2fa.live` 链接 / `otpauth://`）立刻获取 6 位验证码；列表实时展示 6 位 TOTP 验证码与倒计时。
+- **ChatGPT 安全页原页换绑 2FA**：自动进入「设置 → 账号安全与登录」，关闭旧 `Authenticator app` 开关并确认移除后，**不退出当前页立即重开开关**、从「关联验证器应用」弹窗直接提取新 Base32 密钥并自动填入新 6 位验证码完成绑定，直接返回新 2FA 密钥与实时 6 位验证码并在原卡片覆写更新。
 - **网关自身安全**：支持本地管理员与用户的 TOTP 两步验证及一次性恢复码。
 
 ---
 
-## Docker Compose 快速部署（推荐）
+## 安装与部署方式
 
-需要 Docker Engine / Docker Desktop 及 Docker Compose v2。
+部署前请先准备环境变量文件 `.env`：
 
 1. 复制环境变量模板：
 
@@ -59,16 +60,59 @@ SAKURA_ADMIN_PASSWORD=    # 首次启动创建的超级管理员密码（至少 
 
 > **安全说明**：仓库不内置任何默认管理员账号或密码。首次启动空库时，网关按 `.env` 中的 `SAKURA_ADMIN_USERNAME` 和 `SAKURA_ADMIN_PASSWORD` 创建超级管理员；后续重启不会覆盖已有账号。请妥善备份 `SAKURA_DATA_KEY`，丢失将导致库中已加密凭据无法解密。
 
-3. 构建并启动纯 Go 网关 + PostgreSQL 18：
+---
 
-```bash
-docker compose up -d --build
-docker compose ps
+### 方式一：Windows 宿主机有头桌面模式（推荐用于 GPT 自动提号与 2FA 换绑）
+
+> 如果需要使用 **GPT 账号 OAuth 提号 / 自动换绑 2FA**，推荐在 Windows 宿主机直接运行 `gateway-go.exe` 并复用 Docker 中的 PostgreSQL 18：遇到人机验证时会在桌面弹出真实无痕 Chrome/Edge 窗口供手动正常点击通过，避免 Docker 内无头 Alpine Chromium 出现循环人机验证的问题。
+
+**前置依赖**：
+- Docker Desktop（用于运行 PostgreSQL 18 数据库容器 `sakura-postgres`）
+- Go 1.24+（编译宿主机版 `gateway-go.exe`）
+- Node.js 20+（首次构建 `gateway-console/dist`）
+- 本机已安装 Google Chrome 或 Microsoft Edge
+
+**启动步骤（PowerShell）**：
+
+```powershell
+# 1. 构建前端控制台静态产物（首次或前端代码更新后执行）
+cd gateway-console
+npm ci
+npm run build
+cd ..
+
+# 2. 启动 Docker PostgreSQL 并编译、启动 Windows 宿主机有头网关
+.\start-host-headed.ps1 -Rebuild
+
+# 3. 验证服务健康
+Invoke-WebRequest -UseBasicParsing http://127.0.0.1:18081/healthz
+# {"status":"UP"}
 ```
 
-4. 验证服务健康并访问管理台：
+**常用运维命令**：
+
+```powershell
+# 仅重启宿主机网关（无需重新编译时）
+.\start-host-headed.ps1
+
+# 停止宿主机网关（保留 PostgreSQL 数据容器）
+.\stop-host-headed.ps1
+```
+
+> 如需使用本地代理（如 `http://127.0.0.1:7890`），可在 `.env` 中设置 `SAKURA_ALLOW_PRIVATE_PROXY=1`，然后在管理台「IP 管理」添加出站代理节点。
+
+---
+
+### 方式二：Docker Compose 全容器部署（适合 Linux 服务器 / 纯 API 转发）
+
+需要 Docker Engine / Docker Desktop 及 Docker Compose v2。
 
 ```bash
+# 1. 构建并启动纯 Go 网关（内置 Alpine Chromium 无头引擎）+ PostgreSQL 18
+docker compose up -d --build
+docker compose ps
+
+# 2. 验证服务健康
 curl http://127.0.0.1:18081/healthz
 # {"status":"UP"}
 ```
@@ -80,12 +124,14 @@ curl http://127.0.0.1:18081/healthz
 ## 项目结构
 
 ```text
-gateway-go/         纯 Go 后端（HTTP 路由、转发、调度、计费、CDP 提号/换绑 2FA、加密托管库）
-gateway-console/    Vue 3 + TypeScript + Element Plus 管理控制台
-Dockerfile.gateway  多阶段纯 Go + Vue + Alpine Chromium 136 非 root 镜像
-docker-compose.yml  纯 Go 网关 + PostgreSQL 18 编排文件
-.env.example        环境变量配置模板（不含任何敏感值）
-docs/               架构、协议、路由计费与运维文档
+gateway-go/            纯 Go 后端（HTTP 路由、转发、调度、计费、CDP 提号/换绑 2FA、加密托管库、配置互转与推送）
+gateway-console/       Vue 3 + TypeScript + Element Plus 管理控制台
+start-host-headed.ps1  Windows 宿主机有头桌面模式一键编译与启动脚本
+stop-host-headed.ps1   Windows 宿主机网关停止脚本
+Dockerfile.gateway     多阶段纯 Go + Vue + Alpine Chromium 136 非 root 镜像
+docker-compose.yml     纯 Go 网关 + PostgreSQL 18 编排文件
+.env.example           环境变量配置模板（不含任何敏感值）
+docs/                  架构、协议、路由计费与运维文档
 ```
 
 ## 本地开发与测试

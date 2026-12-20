@@ -62,16 +62,21 @@ if (Test-Path $pidFile) {
 
 # 2. 如需重建或缺少二进制，则编译 Windows 版 gateway-go.exe
 if ($Rebuild -or -not (Test-Path $exePath)) {
-  $goBin = 'go'
-  if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-    foreach ($cand in @('E:\Tools\go1.27.4\go\bin\go.exe', 'C:\Program Files\Go\bin\go.exe')) {
+  $goBin = if ($env:GO_BIN) { $env:GO_BIN } else { 'go' }
+  if (-not (Get-Command $goBin -ErrorAction SilentlyContinue)) {
+    $candidates = @()
+    if ($env:GOROOT) { $candidates += (Join-Path $env:GOROOT 'bin\go.exe') }
+    $candidates += 'C:\Program Files\Go\bin\go.exe'
+    foreach ($cand in $candidates) {
       if (Test-Path $cand) { $goBin = $cand; break }
     }
+  }
+  if (-not (Get-Command $goBin -ErrorAction SilentlyContinue) -and -not (Test-Path $goBin)) {
+    throw "未找到 Go 编译器，请安装 Go 1.24+ 并加入 PATH（或通过环境变量 GO_BIN 指定 go.exe 路径）。"
   }
   Write-Host "[Sakura] 正在编译 Windows 宿主机版 gateway-go.exe ..."
   Push-Location (Join-Path $root 'gateway-go')
   try {
-    $env:GOPROXY = 'off'
     $env:GOTOOLCHAIN = 'local'
     & $goBin build -mod=readonly -trimpath -o $exePath .
     if ($LASTEXITCODE -ne 0) { throw "go build 失败 (exit $LASTEXITCODE)" }
