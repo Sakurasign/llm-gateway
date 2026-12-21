@@ -793,6 +793,9 @@ func (s *cdpSession) PreservesWindow() bool {
 	if s == nil {
 		return false
 	}
+	if os.Getenv("SAKURA_BROWSER_VIRTUAL_DISPLAY") == "1" {
+		return false
+	}
 	return !s.headless && s.preserveOnClose.Load()
 }
 
@@ -803,7 +806,7 @@ func (s *cdpSession) Close() {
 	if s.ws != nil {
 		_ = s.ws.Close()
 	}
-	if !s.headless && s.preserveOnClose.Load() {
+	if s.PreservesWindow() {
 		// Detach CDP only: keep the visible logged-in Chromium window and its profile alive.
 		return
 	}

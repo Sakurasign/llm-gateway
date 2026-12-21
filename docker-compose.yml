@@ -35,6 +35,8 @@ services:
     restart: unless-stopped
     init: true
     shm_size: "1gb"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-18081}:18081"
     environment:
@@ -52,7 +54,9 @@ services:
       SAKURA_BILLING_JOURNAL_DIR: /app/data/journal
       SAKURA_BROWSER_PATH: /usr/bin/chromium-browser
       SAKURA_BROWSER_NO_SANDBOX: "1"
-      SAKURA_BROWSER_FORCE_HEADLESS: "1"
+      SAKURA_BROWSER_FORCE_HEADLESS: ${SAKURA_BROWSER_FORCE_HEADLESS:-0}
+      SAKURA_BROWSER_VIRTUAL_DISPLAY: "1"
+      DISPLAY: ":99"
       SAKURA_ALLOW_PRIVATE_PROXY: ${SAKURA_ALLOW_PRIVATE_PROXY:-0}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:

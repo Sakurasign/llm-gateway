@@ -1,6 +1,6 @@
 # =====================================================================
 # Sakura Gateway (Go-only) — Multi-stage Docker build
-# 包含：Vue 控制台 + Go 1.27 网关后端 + 无头 Chromium（用于 GPT OAuth 提取与 2FA 换绑）
+# 包含：Vue 控制台 + Go 1.27 网关后端 + Xvfb 有头 Chromium + 中文字体（用于 GPT OAuth 提取与 2FA 换绑）
 # 不含任何 Java / Maven / JDK 组件
 # =====================================================================
 
@@ -21,31 +21,39 @@ RUN go mod download
 COPY gateway-go ./
 RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /out/gateway-go .
 
-# ---- Stage 3: Minimal Go + Chromium runtime ----
+# ---- Stage 3: Minimal Go + Headed Chromium (Xvfb) runtime ----
 FROM alpine:3.21
 RUN apk add --no-cache \
       ca-certificates \
       tzdata \
       curl \
       chromium \
+      xvfb \
+      dbus \
       nss \
       freetype \
       harfbuzz \
       ttf-freefont \
+      font-noto-cjk \
+    && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix \
     && addgroup -S -g 10001 sakura \
     && adduser -S -u 10001 -G sakura -h /home/sakura sakura
 
 WORKDIR /app
 COPY --from=builder /out/gateway-go /app/gateway-go
 COPY --from=console /console/dist /app/console-dist
-RUN mkdir -p /app/data/journal && chown -R sakura:sakura /app
+RUN printf '#!/bin/sh\nset -e\nif [ "${SAKURA_BROWSER_FORCE_HEADLESS:-0}" != "1" ]; then\n  export DISPLAY="${DISPLAY:-:99}"\n  DISP_NUM="${DISPLAY#:}"\n  DISP_NUM="${DISP_NUM%%.*}"\n  rm -f "/tmp/.X${DISP_NUM}-lock" "/tmp/.X11-unix/X${DISP_NUM}" 2>/dev/null || true\n  Xvfb "${DISPLAY}" -screen 0 1280x900x24 -nolisten tcp -ac >/dev/null 2>&1 &\n  i=0\n  while [ ! -S "/tmp/.X11-unix/X${DISP_NUM}" ] && [ "$i" -lt 40 ]; do\n    sleep 0.1\n    i=$((i + 1))\n  done\nfi\nexec /app/gateway-go "$@"\n' > /app/entrypoint.sh \
+    && chmod +x /app/entrypoint.sh \
+    && mkdir -p /app/data/journal && chown -R sakura:sakura /app
 
 ENV SAKURA_LISTEN=0.0.0.0:18081 \
     SAKURA_CONSOLE_DIR=/app/console-dist \
     SAKURA_BILLING_JOURNAL_DIR=/app/data/journal \
     SAKURA_BROWSER_PATH=/usr/bin/chromium-browser \
     SAKURA_BROWSER_NO_SANDBOX=1 \
-    SAKURA_BROWSER_FORCE_HEADLESS=1 \
+    SAKURA_BROWSER_FORCE_HEADLESS=0 \
+    SAKURA_BROWSER_VIRTUAL_DISPLAY=1 \
+    DISPLAY=:99 \
     TZ=Asia/Shanghai
 
 USER sakura
@@ -54,4 +62,4 @@ EXPOSE 18081
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=6 \
   CMD curl -fsS http://127.0.0.1:18081/healthz || exit 1
 
-ENTRYPOINT ["/app/gateway-go"]
+ENTRYPOINT ["/app/entrypoint.sh"]
