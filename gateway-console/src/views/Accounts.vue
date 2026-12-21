@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search, Setting, Upload } from '@element-plus/icons-vue'
-import { api, consoleSession, type CodexJobSnapshot } from '../api/client'
+import { api, consoleSession } from '../api/client'
+import Sub2AccountsView from './Sub2AccountsView.vue'
 import AccountUsageDialog from '../components/AccountUsageDialog.vue'
 import CodexWakeupDialog from '../components/CodexWakeupDialog.vue'
 import { accountRoutingModes, displayModelName, displayTime } from '../api/display'
@@ -418,223 +419,19 @@ function state(row: UpstreamAccount) {
   return '已启用'
 }
 const isGo = computed(() => !!consoleSession.value?.subscription_pools)
-const subscriptions = ref<Awaited<ReturnType<typeof api.subscriptionAccounts>>['data']>([])
-const labels: Record<string, string> = { active: '有效', disabled: '已停用', cooldown: '冷却中', expired: '已过期', refresh: '待刷新' }
-async function loadSubscriptions() {
-  loading.value = true
-  error.value = ''
-  try { subscriptions.value = (await api.subscriptionAccounts()).data }
-  catch (e) { error.value = (e as Error).message }
-  finally { loading.value = false }
-}
 
-// Inline export & one-pass 2FA rotation right inside Accounts (Go mode)
-const exportDialog = ref(false)
-const exportTargetId = ref<number>()
-const exportFormat = usePersistedRef<'sub2api' | 'cockpit' | 'auth_json'>('accounts.export_format', 'sub2api', (v): v is 'sub2api' | 'cockpit' | 'auth_json' => v === 'sub2api' || v === 'cockpit' || v === 'auth_json')
-const exportJson = ref('')
-const exportLoading = ref(false)
-
-async function openSubExport(id: number) {
-  exportTargetId.value = id
-  exportJson.value = ''
-  exportDialog.value = true
-  await loadSubExport()
-}
-async function loadSubExport() {
-  if (!exportTargetId.value) return
-  exportLoading.value = true
-  try {
-    const res = await api.exportCodexAccounts(exportFormat.value, [exportTargetId.value])
-    exportJson.value = res.json
-  } catch (e) {
-    ElMessage.error((e as Error).message)
-  } finally {
-    exportLoading.value = false
-  }
-}
-async function copySubText(text: string, label: string) {
-  if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
-    ElMessage.success(`${label}已复制`)
-  } catch {
-    ElMessage.warning('无法访问剪贴板，请手动复制')
-  }
-}
-function downloadSubJson(content: string, filename: string) {
-  if (!content) return
-  const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  a.remove()
-  URL.revokeObjectURL(url)
-}
-
-const rotateDialog = ref(false)
-const rotateForm = ref({ email: '', password: '', totp_secret: '', proxy: '', show_browser: true, include_sensitive: false })
-const rotateJob = ref<CodexJobSnapshot>()
-const rotateBusy = ref(false)
-let rotateTimer: ReturnType<typeof setTimeout> | null = null
-let rotateEpoch = 0
-
-function stopRotatePoll() {
-  rotateEpoch++
-  if (rotateTimer !== null) {
-    clearTimeout(rotateTimer)
-    rotateTimer = null
-  }
-}
-function openSubRotate() {
-  stopRotatePoll()
-  rotateForm.value = { email: '', password: '', totp_secret: '', proxy: '', show_browser: true, include_sensitive: false }
-  rotateJob.value = undefined
-  rotateDialog.value = true
-}
-async function startSubRotate() {
-  if (rotateBusy.value || !rotateForm.value.email.trim() || !rotateForm.value.password) return
-  rotateBusy.value = true
-  try {
-    const snap = await api.createCodexJob({
-      mode: 'rotate_and_extract',
-      accounts: [{
-        email: rotateForm.value.email.trim(),
-        password: rotateForm.value.password,
-        totp_secret: rotateForm.value.totp_secret.trim()
-      }],
-      proxy: rotateForm.value.proxy.trim(),
-      headless: !rotateForm.value.show_browser,
-      include_sensitive: rotateForm.value.include_sensitive
-    })
-    rotateJob.value = snap
-    stopRotatePoll()
-    const epoch = rotateEpoch
-    const poll = () => {
-      rotateTimer = setTimeout(async () => {
-        if (epoch !== rotateEpoch) return
-        try {
-          const next = await api.getCodexJob(snap.id)
-          if (epoch !== rotateEpoch || rotateJob.value?.id !== snap.id) return
-          rotateJob.value = next
-          if (['running', 'waiting_human', 'waiting_email_code'].includes(next.status)) {
-            poll()
-          } else {
-            stopRotatePoll()
-            void loadSubscriptions()
-          }
-        } catch {
-          if (epoch === rotateEpoch) stopRotatePoll()
-        }
-      }, 1200)
-    }
-    poll()
-  } catch (e) {
-    ElMessage.error((e as Error).message)
-  } finally {
-    rotateBusy.value = false
-  }
-}
-async function closeSubRotate() {
-  stopRotatePoll()
-  rotateForm.value.password = ''
-  rotateForm.value.totp_secret = ''
-  if (rotateJob.value) {
-    const id = rotateJob.value.id
-    rotateJob.value = undefined
-    try { await api.clearCodexJob(id) } catch {}
-  }
-}
-
-onMounted(() => isGo.value ? loadSubscriptions() : load())
-onUnmounted(stopRotatePoll)
+onMounted(() => { if (!isGo.value) void load() })
 </script>
 
 <template>
-  <section class="workspace-page" aria-labelledby="accounts-heading">
+  <Sub2AccountsView v-if="isGo" />
+  <section v-else class="workspace-page" aria-labelledby="accounts-heading">
     <div class="page-heading"><div>
       <h1 id="accounts-heading">账号管理</h1>
-      <p>{{ isGo ? '此处仅显示已绑定的订阅账号。授权状态与分组启用状态分别管理。' : '使用网关密钥接入。同一分组内，账号额度耗尽时自动尝试下一个可用账号。' }}</p>
+      <p>使用网关密钥接入。同一分组内，账号额度耗尽时自动尝试下一个可用账号。</p>
     </div></div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" class="page-error" />
-    <section v-if="isGo" class="console-card">
-      <div class="console-toolbar">
-        <el-button type="primary" @click="router.push('/groups')">批量整理与授权</el-button>
-        <el-button @click="router.push('/codex-tools')">GPT 提号 / 换 2FA</el-button>
-        <el-button @click="start()">添加账号</el-button>
-        <el-button :icon="Refresh" aria-label="刷新账号" @click="loadSubscriptions" />
-      </div>
-      <el-table :data="subscriptions" v-loading="loading" empty-text="暂无订阅账号，请在分组管理完成授权">
-        <el-table-column label="账号编号" prop="id" width="98" />
-        <el-table-column label="平台" min-width="140"><template #default="{ row }">{{ row.provider === 'workbuddy' ? 'WorkBuddy' : 'ChatGPT / Codex' }}</template></el-table-column>
-        <el-table-column label="所属分组" min-width="150"><template #default="{ row }">{{ row.groups.join('、') || '未分组' }}</template></el-table-column>
-        <el-table-column label="凭据状态" width="105"><template #default="{ row }">{{ labels[row.status] }}</template></el-table-column>
-        <el-table-column label="到期时间" min-width="185"><template #default="{ row }">{{ new Date(row.expires_at).toLocaleString() }}</template></el-table-column>
-        <el-table-column label="操作" width="180">
-          <template #default="{ row }">
-            <template v-if="row.provider === 'codex_subscription'">
-              <el-button link type="primary" @click="openSubExport(row.id)">导出配置</el-button>
-              <el-button link type="primary" @click="openSubRotate()">换绑 2FA</el-button>
-            </template>
-            <span v-else class="dim">—</span>
-          </template>
-        </el-table-column>
-      </el-table>
-    </section>
-    <el-dialog v-if="isGo" v-model="exportDialog" title="导出 Sub2API / Cockpit Tools 配置" width="min(600px, 94vw)" destroy-on-close>
-      <el-form label-position="top">
-        <el-form-item label="目标格式">
-          <el-radio-group v-model="exportFormat" @change="loadSubExport">
-            <el-radio-button value="sub2api">Sub2API</el-radio-button>
-            <el-radio-button value="cockpit">Cockpit Tools</el-radio-button>
-            <el-radio-button value="auth_json">Codex auth.json</el-radio-button>
-          </el-radio-group>
-        </el-form-item>
-        <el-input v-model="exportJson" type="textarea" :rows="10" readonly v-loading="exportLoading" />
-      </el-form>
-      <template #footer>
-        <el-button @click="exportDialog = false">关闭</el-button>
-        <el-button :disabled="!exportJson" @click="downloadSubJson(exportJson, `sakura-account-${exportTargetId}-${exportFormat}.json`)">下载 JSON</el-button>
-        <el-button type="primary" :disabled="!exportJson" @click="copySubText(exportJson, '导入配置')">复制 JSON</el-button>
-      </template>
-    </el-dialog>
-    <el-dialog v-if="isGo" v-model="rotateDialog" title="一次登录：换绑 GPT 2FA 并更新配置" width="min(620px, 94vw)" :close-on-click-modal="false" destroy-on-close @closed="closeSubRotate">
-      <el-form v-if="!rotateJob" label-position="top" @submit.prevent="startSubRotate">
-        <p class="form-hint">单次会话内自动完成 GPT 2FA 换绑并同步提取最新的 Sub2API / Cockpit Tools 配置，无需重复登录。</p>
-        <div class="form-grid">
-          <el-form-item label="GPT 邮箱" required><el-input v-model="rotateForm.email" autocomplete="off" placeholder="user@example.com" /></el-form-item>
-          <el-form-item label="GPT 密码" required><el-input v-model="rotateForm.password" type="password" show-password autocomplete="new-password" /></el-form-item>
-        </div>
-        <el-form-item label="当前 2FA 密钥（Base32 或 otpauth://，未开启可留空）">
-          <el-input v-model="rotateForm.totp_secret" autocomplete="off" placeholder="例如 JBSWY3DPEHPK3PXP" />
-        </el-form-item>
-        <el-form-item label="出站代理（可选）"><el-input v-model="rotateForm.proxy" autocomplete="off" placeholder="http://127.0.0.1:7890" /></el-form-item>
-        <el-checkbox v-model="rotateForm.show_browser">显示浏览器窗口（推荐）</el-checkbox>
-        <el-checkbox v-model="rotateForm.include_sensitive">Cockpit 配置写入新 2FA 与密码</el-checkbox>
-      </el-form>
-      <div v-else>
-        <el-alert v-if="rotateJob.prompt" type="warning" :title="rotateJob.prompt" :closable="false" style="margin-bottom: 10px" />
-        <p><strong>状态：</strong>{{ rotateJob.status }} · {{ rotateJob.results[0]?.step || '' }} {{ rotateJob.results[0]?.message || '' }}</p>
-        <div v-if="rotateJob.results[0]?.new_totp_secret" style="margin: 12px 0">
-          <p><strong>新 2FA 密钥：</strong><code>{{ rotateJob.results[0].new_totp_secret }}</code>
-            <el-button size="small" style="margin-left: 8px" @click="copySubText(rotateJob.results[0].new_totp_secret || '', '新 2FA 密钥')">复制</el-button>
-          </p>
-          <img v-if="rotateJob.results[0].qr_data_url" :src="rotateJob.results[0].qr_data_url" width="160" height="160" alt="新 GPT 2FA 二维码" />
-        </div>
-        <div v-if="rotateJob.sub2api_json" style="margin-top: 10px">
-          <el-button size="small" type="primary" @click="copySubText(rotateJob.sub2api_json || '', 'Sub2API 配置')">复制 Sub2API 配置</el-button>
-          <el-button size="small" type="primary" @click="copySubText(rotateJob.cockpit_json || '', 'Cockpit Tools 配置')">复制 Cockpit 配置</el-button>
-        </div>
-      </div>
-      <template #footer>
-        <el-button @click="rotateDialog = false">关闭</el-button>
-        <el-button v-if="!rotateJob" type="primary" :loading="rotateBusy" :disabled="!rotateForm.email.trim() || !rotateForm.password" @click="startSubRotate">开始换绑并提取</el-button>
-      </template>
-    </el-dialog>
-    <div v-else class="panel">
+    <div class="panel">
       <div class="account-toolbar">
         <div class="filter-bar account-filters">
         <el-input v-model="search" placeholder="搜索账号" aria-label="搜索账号" :prefix-icon="Search" clearable />

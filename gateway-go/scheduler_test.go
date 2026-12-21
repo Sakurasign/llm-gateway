@@ -187,3 +187,50 @@ func TestAffinityPrefersIdleBeforeBusy(t *testing.T) {
 		t.Fatal("affinity was not isolated or did not expire")
 	}
 }
+
+func TestSub2SchedulingPriorityLoadRateLRU(t *testing.T) {
+	var leases channelLeases
+
+	// 1. Priority ASC wins before LRU
+	byPrio := []Channel{
+		{ID: 1, Enabled: true, priority: 50, lastUsedUnix: 0, maxInFlight: 5},
+		{ID: 2, Enabled: true, priority: 10, lastUsedUnix: 9999, maxInFlight: 5},
+	}
+	pick, rel, ok := leases.acquirePreferred(byPrio, 0)
+	if !ok || pick.ID != 2 {
+		t.Fatalf("expected lower priority number (10) account 2, got %d", pick.ID)
+	}
+	rel()
+
+	// 2. Same priority + all idle -> LRU (never-used 0 first, then oldest lastUsedUnix)
+	byLRU := []Channel{
+		{ID: 10, Enabled: true, priority: 50, lastUsedUnix: 2000, maxInFlight: 5},
+		{ID: 11, Enabled: true, priority: 50, lastUsedUnix: 1000, maxInFlight: 5},
+		{ID: 12, Enabled: true, priority: 50, lastUsedUnix: 0, maxInFlight: 5},
+	}
+	p1, r1, ok := leases.acquirePreferred(byLRU, 0)
+	if !ok || p1.ID != 12 {
+		t.Fatalf("expected never-used account 12 first, got %d", p1.ID)
+	}
+	p2, r2, ok := leases.acquirePreferred(byLRU, 0)
+	if !ok || p2.ID != 11 {
+		t.Fatalf("expected oldest-used account 11 second, got %d", p2.ID)
+	}
+	r1()
+	r2()
+
+	// 3. Same priority + all busy -> lower LoadRate (inFlight/concurrency) wins
+	byLoad := []Channel{
+		{ID: 20, Enabled: true, priority: 50, lastUsedUnix: 100, maxInFlight: 2},  // 1/2 = 50%
+		{ID: 21, Enabled: true, priority: 50, lastUsedUnix: 200, maxInFlight: 10}, // 1/10 = 10%
+	}
+	_, relA, _ := leases.acquirePreferred(byLoad, 0) // acquires 20 (idle, oldest)
+	_, relB, _ := leases.acquirePreferred(byLoad, 0) // acquires 21 (idle)
+	p3, relC, ok := leases.acquirePreferred(byLoad, 0)
+	if !ok || p3.ID != 21 {
+		t.Fatalf("expected lower load rate account 21 (10%% vs 50%%), got %d", p3.ID)
+	}
+	relA()
+	relB()
+	relC()
+}

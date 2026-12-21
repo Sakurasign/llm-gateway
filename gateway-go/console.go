@@ -102,7 +102,7 @@ func (s *Store) ListModels(ctx context.Context, groupID int64) ([]string, error)
 			seen[virtual] = true
 			continue
 		}
-		if _, err := s.GetPricing(upstream); err == nil {
+		if _, err := s.GetPricingForChannel(protocol, upstream); err == nil {
 			models = append(models, virtual)
 			seen[virtual] = true
 		}

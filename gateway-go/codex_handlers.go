@@ -41,36 +41,7 @@ func (s *Store) ensureDefaultCodexPool(ctx context.Context, ownerID int64) (int6
 	}
 
 	// Only include officially priced models so 100% of created routes are immediately visible in ListModels (P1-02).
-	candidates := []struct {
-		Alias    string
-		Upstream string
-	}{
-		{Alias: "gpt-5.4", Upstream: "gpt-5.4"},
-		{Alias: "gpt-5.4-mini", Upstream: "gpt-5.4-mini"},
-		{Alias: "gpt-5.4-codex", Upstream: "gpt-5.4-codex"},
-		{Alias: "gpt-5.3-codex", Upstream: "gpt-5.3-codex"},
-		{Alias: "gpt-5.3-codex-spark", Upstream: "gpt-5.3-codex-spark"},
-		{Alias: "gpt-5.2-codex", Upstream: "gpt-5.2-codex"},
-		{Alias: "gpt-5.2", Upstream: "gpt-5.2"},
-		{Alias: "gpt-5.1-codex-max", Upstream: "gpt-5.1-codex-max"},
-		{Alias: "gpt-5.1-codex", Upstream: "gpt-5.1-codex"},
-		{Alias: "gpt-5.1-codex-mini", Upstream: "gpt-5.1-codex-mini"},
-		{Alias: "gpt-5.1", Upstream: "gpt-5.1"},
-		{Alias: "gpt-5-codex", Upstream: "gpt-5-codex"},
-		{Alias: "gpt-5-codex-mini", Upstream: "gpt-5-codex-mini"},
-		{Alias: "gpt-5", Upstream: "gpt-5"},
-		{Alias: "gpt-5-mini", Upstream: "gpt-5-mini"},
-		{Alias: "codex-mini-latest", Upstream: "codex-mini-latest"},
-	}
-	models := make([]struct {
-		Alias    string
-		Upstream string
-	}, 0, len(candidates))
-	for _, m := range candidates {
-		if _, pErr := s.GetPricing(m.Upstream); pErr == nil {
-			models = append(models, m)
-		}
-	}
+	models := s.defaultModelsForProvider(codexProtocol)
 	if len(models) == 0 {
 		return 0, errors.New("定价目录缺少可用的 OpenAI/Codex 默认模型")
 	}
@@ -94,7 +65,7 @@ func (s *Store) ensureDefaultCodexPool(ctx context.Context, ownerID int64) (int6
 	}
 	for _, m := range models {
 		if _, err := tx.Exec(ctx, `INSERT INTO channels(name,protocol,base_url,api_key_nonce,api_key_ciphertext,virtual_model,upstream_model,pool_group_id)
- VALUES($1,$2,'','\x'::bytea,'\x'::bytea,$3,$4,$5)`, poolName, codexProtocol, m.Alias, m.Upstream, id); err != nil {
+ VALUES($1,$2,'','\x'::bytea,'\x'::bytea,$3,$4,$5)`, poolName, codexProtocol, m.Model, m.UpstreamModel, id); err != nil {
 			return 0, err
 		}
 	}
@@ -115,8 +86,8 @@ func validateCodexProxy(raw string) (string, error) {
 		return "", errors.New("代理地址不能包含空白或控制字符")
 	}
 	u, err := url.Parse(proxy)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5") || u.Host == "" {
-		return "", errors.New("代理地址须为 http://、https:// 或 socks5:// 格式")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") || u.Host == "" {
+		return "", errors.New("代理地址须为 http://、https://、socks5:// 或 socks5h:// 格式")
 	}
 	if u.User != nil {
 		return "", errors.New("出于安全考虑，禁止在请求参数中传递带账号密码的代理地址（避免泄露到进程参数）")
@@ -252,6 +223,47 @@ func (s *Server) handleCreateCodexJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Proxy = proxy
+
+	if req.SMSEnabled {
+		var savedSMS codexSMSConfig
+		if s.store != nil {
+			if sc, scErr := s.store.loadCodexSMSConfig(r.Context()); scErr == nil {
+				savedSMS = sc
+			}
+		}
+		req.SMSAPIKey = strings.TrimSpace(req.SMSAPIKey)
+		if req.SMSAPIKey == "" {
+			req.SMSAPIKey = savedSMS.APIKey
+		}
+		if req.SMSAPIKey == "" {
+			writeAPIError(w, 400, "invalid_request_error", "missing_sms_key", "已勾选自动手机号接码，请填写接码密钥（API Key 或 SMS- 网页卡密）")
+			return
+		}
+		rawSMSURL := strings.TrimSpace(req.SMSBaseURL)
+		if rawSMSURL == "" {
+			rawSMSURL = savedSMS.BaseURL
+		}
+		if rawSMSURL == "" {
+			rawSMSURL = defaultChataiSMSBaseURL
+		}
+		cleanSMSURL, smsURLErr := validateIntegrationBaseURL(rawSMSURL)
+		if smsURLErr != nil {
+			writeAPIError(w, 400, "invalid_request_error", "invalid_sms_url", "接码服务地址无效："+smsURLErr.Error())
+			return
+		}
+		req.SMSBaseURL = normalizeSMSBaseURL(cleanSMSURL)
+		if strings.TrimSpace(req.SMSCountry) != "" {
+			req.SMSCountry = normalizeSMSCountry(req.SMSCountry)
+		} else if savedSMS.Country != "" {
+			req.SMSCountry = normalizeSMSCountry(savedSMS.Country)
+		} else {
+			req.SMSCountry = defaultChataiSMSCountry
+		}
+	} else {
+		req.SMSAPIKey = ""
+		req.SMSBaseURL = ""
+		req.SMSCountry = ""
+	}
 
 	if req.PoolGroupID > 0 {
 		var provider string

@@ -43,7 +43,9 @@ func NewServer(store *Store, client *http.Client) *Server {
 	if client == nil {
 		client = NewUpstreamHTTPClient()
 	}
-	return &Server{store: store, client: client}
+	s := &Server{store: store, client: client}
+	s.startScheduledTestsLoop()
+	return s
 }
 
 func (s *Server) Handler() http.Handler {
@@ -56,6 +58,36 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /portal/api/v1/mfa", s.requireSession(s.handleMFA))
 	mux.HandleFunc("POST /portal/api/v1/mfa/{action}", s.requireSession(s.handleMFA))
 	mux.HandleFunc("GET /admin/api/v1/subscription-accounts", s.requireAdmin(s.handleSubscriptionAccounts))
+	mux.HandleFunc("GET /admin/api/v1/accounts", s.requireAdmin(s.handleListSub2Accounts))
+	mux.HandleFunc("POST /admin/api/v1/accounts/bulk-update", s.requireAdmin(s.handleBulkUpdateSub2Accounts))
+	mux.HandleFunc("POST /admin/api/v1/accounts/bulk-action", s.requireAdmin(s.handleBulkActionSub2Accounts))
+	mux.HandleFunc("POST /admin/api/v1/accounts/data/import", s.requireAdmin(s.handleImportSub2AccountsData))
+	mux.HandleFunc("POST /admin/api/v1/accounts/oauth/start", s.requireAdmin(s.handleStartSub2AccountOAuth))
+	mux.HandleFunc("POST /admin/api/v1/accounts/oauth/confirm", s.requireAdmin(s.handleConfirmSub2AccountOAuth))
+	mux.HandleFunc("GET /admin/api/v1/accounts/{id}", s.requireAdmin(s.handleGetSub2Account))
+	mux.HandleFunc("PUT /admin/api/v1/accounts/{id}", s.requireAdmin(s.handleUpdateSub2Account))
+	mux.HandleFunc("DELETE /admin/api/v1/accounts/{id}", s.requireAdmin(s.handleDeleteSub2Account))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/schedulable", s.requireAdmin(s.handleSetSub2AccountSchedulable))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/refresh", s.requireAdmin(s.handleRefreshSub2Account))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/recover-state", s.requireAdmin(s.handleRecoverSub2AccountState))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/test", s.requireAdmin(s.handleTestSub2Account))
+	mux.HandleFunc("GET /admin/api/v1/accounts/{id}/stats", s.requireAdmin(s.handleSub2AccountStats))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/models/fetch", s.requireAdmin(s.handleFetchSub2AccountModels))
+	mux.HandleFunc("PUT /admin/api/v1/accounts/{id}/models", s.requireAdmin(s.handleUpdateSub2AccountModels))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/usage/refresh", s.requireAdmin(s.handleRefreshSub2AccountUsage))
+	mux.HandleFunc("GET /admin/api/v1/accounts/{id}/scheduled-tests", s.requireAdmin(s.handleListAccountScheduledTests))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/scheduled-tests", s.requireAdmin(s.handleCreateAccountScheduledTest))
+	mux.HandleFunc("PUT /admin/api/v1/scheduled-tests/{planId}", s.requireAdmin(s.handleUpdateAccountScheduledTest))
+	mux.HandleFunc("DELETE /admin/api/v1/scheduled-tests/{planId}", s.requireAdmin(s.handleDeleteAccountScheduledTest))
+	mux.HandleFunc("POST /admin/api/v1/scheduled-tests/{planId}/run", s.requireAdmin(s.handleRunAccountScheduledTest))
+	mux.HandleFunc("GET /admin/api/v1/scheduled-tests/{planId}/results", s.requireAdmin(s.handleListAccountScheduledTestResults))
+	mux.HandleFunc("GET /admin/api/v1/groups", s.requireAdmin(s.handleListSub2Groups))
+	mux.HandleFunc("GET /admin/api/v1/groups/all", s.requireAdmin(s.handleListAllSub2Groups))
+	mux.HandleFunc("POST /admin/api/v1/groups", s.requireAdmin(s.handleCreateSub2Group))
+	mux.HandleFunc("PUT /admin/api/v1/groups/sort-order", s.requireAdmin(s.handleUpdateSub2GroupsSortOrder))
+	mux.HandleFunc("PUT /admin/api/v1/groups/{id}", s.requireAdmin(s.handleUpdateSub2Group))
+	mux.HandleFunc("DELETE /admin/api/v1/groups/{id}", s.requireAdmin(s.handleDeleteSub2Group))
+	mux.HandleFunc("POST /admin/api/v1/groups/{id}/duplicate", s.requireAdmin(s.handleDuplicateSub2Group))
 	mux.HandleFunc("GET /portal/api/v1/session", s.requireSession(s.handleSession))
 	mux.HandleFunc("GET /portal/api/v1/balance", s.requireSession(s.handleBalance))
 	mux.HandleFunc("GET /portal/api/v1/usage", s.requireSession(s.handlePortalUsage))
@@ -101,6 +133,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/convert", s.requireAdmin(s.handleConvertCodexConfig))
 	mux.HandleFunc("GET /admin/api/v1/codex-tools/integrations", s.requireAdmin(s.handleGetCodexIntegrations))
 	mux.HandleFunc("PUT /admin/api/v1/codex-tools/integrations", s.requireAdmin(s.handleSaveCodexIntegrations))
+	mux.HandleFunc("POST /admin/api/v1/codex-tools/sms/balance", s.requireAdmin(s.handleTestCodexSMSBalance))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/jobs/{id}/upload", s.requireAdmin(s.handleUploadCodexJob))
 	mux.HandleFunc("POST /admin/api/v1/codex-tools/upload-stored", s.requireAdmin(s.handleUploadStoredCodexAccounts))
 	mux.HandleFunc("GET /admin/api/v1/gpt-2fa/accounts", s.requireAdmin(s.handleListGPTVaultAccounts))
@@ -114,11 +147,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/v1/accounts/{id}/codex-status", s.requireAdmin(s.handleCodexAccountStatus))
 	mux.HandleFunc("POST /admin/api/v1/accounts/codex/login", s.requireAdmin(s.handleStartCodexDesktopOAuth))
 	mux.HandleFunc("POST /admin/api/v1/accounts/codex/confirm", s.requireAdmin(s.handleConfirmCodexDesktopOAuth))
-	mux.HandleFunc("GET /admin/api/v1/proxies", s.requireAdmin(s.handleListProxies))
+	mux.HandleFunc("GET /admin/api/v1/proxies", s.requireAdmin(s.handleListSub2Proxies))
 	mux.HandleFunc("POST /admin/api/v1/proxies", s.requireAdmin(s.handleCreateProxy))
+	mux.HandleFunc("POST /admin/api/v1/proxies/batch-create", s.requireAdmin(s.handleSub2BatchCreateProxies))
+	mux.HandleFunc("POST /admin/api/v1/proxies/batch-delete", s.requireAdmin(s.handleSub2BatchDeleteProxies))
+	mux.HandleFunc("POST /admin/api/v1/proxies/direct-check", s.requireAdmin(s.handleSub2DirectIPQualityCheck))
+	mux.HandleFunc("POST /admin/api/v1/proxies/data/export", s.requireAdmin(s.handleSub2ExportProxies))
+	mux.HandleFunc("POST /admin/api/v1/proxies/data/import", s.requireAdmin(s.handleSub2ImportProxies))
 	mux.HandleFunc("PUT /admin/api/v1/proxies/{id}", s.requireAdmin(s.handleUpdateProxy))
 	mux.HandleFunc("DELETE /admin/api/v1/proxies/{id}", s.requireAdmin(s.handleDeleteProxy))
-	mux.HandleFunc("POST /admin/api/v1/proxies/{id}/test", s.requireAdmin(s.handleTestProxy))
+	mux.HandleFunc("POST /admin/api/v1/proxies/{id}/test", s.requireAdmin(s.handleSub2TestProxy))
+	mux.HandleFunc("POST /admin/api/v1/proxies/{id}/quality-check", s.requireAdmin(s.handleSub2CheckProxyQuality))
+	mux.HandleFunc("GET /admin/api/v1/proxies/{id}/accounts", s.requireAdmin(s.handleSub2ProxyAccounts))
 	mux.HandleFunc("GET /admin/api/v1/stats/{section}", s.requireAdmin(s.handleAdminStats))
 	mux.HandleFunc("GET /admin/api/v1/logs", s.requireAdmin(s.handleAdminLogs))
 	mux.HandleFunc("GET /admin/api/v1/logs/{id}", s.requireAdmin(s.handleAdminLogDetail))
@@ -126,9 +166,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/v1/reconciliation/{id}", s.requireSuperAdmin(s.handleReconcile))
 
 	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.HandleFunc("GET /models", s.handleModels)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleProxy("/v1/chat/completions"))
+	mux.HandleFunc("POST /chat/completions", s.handleProxy("/v1/chat/completions"))
 	mux.HandleFunc("POST /v1/responses", s.handleProxy("/v1/responses"))
+	mux.HandleFunc("POST /responses", s.handleProxy("/v1/responses"))
 	mux.HandleFunc("POST /v1/messages", s.handleProxy("/v1/messages"))
+	mux.HandleFunc("POST /messages", s.handleProxy("/v1/messages"))
 
 	if s.console != nil {
 		mux.Handle("GET /{$}", s.console)
@@ -586,7 +630,7 @@ func (s *Server) handleProxy(endpoint string) http.HandlerFunc {
 				writeAPIError(w, 400, "invalid_request_error", "invalid_context", "Send full conversation context in input")
 				return
 			}
-			if ch.Protocol == workBuddyProtocol {
+			if ch.Protocol == workBuddyProtocol || ch.Protocol == codexProtocol {
 				affinityKey = workSessionKey(keyID, ch.ID, r.Header, rawMap)
 			}
 			var release func()
@@ -618,7 +662,7 @@ func (s *Server) handleProxy(endpoint string) http.HandlerFunc {
 			pricing = Pricing{Model: ch.UpstreamModel, source: "FREE"}
 			reserveMicro = 0
 		} else {
-			pricing, err = s.store.GetPricing(ch.UpstreamModel)
+			pricing, err = s.store.GetPricingForChannel(ch.Protocol, ch.UpstreamModel)
 			if err != nil {
 				writeAPIError(w, 503, "server_error", "model_not_priced", "模型暂无美元定价")
 				return
@@ -767,6 +811,9 @@ func (s *Server) handleProxy(endpoint string) http.HandlerFunc {
 			return
 		}
 		defer resp.Body.Close()
+		if selectedAccountID != 0 && ch.Protocol == codexProtocol {
+			s.captureCodexRateLimitHeaders(selectedAccountID, resp.Header)
+		}
 		if selectedAccountID != 0 && (resp.StatusCode == 429 || resp.StatusCode == 402) {
 			cooldownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if err := s.store.recordSubscriptionCooldown(cooldownCtx, selectedAccountID, ch, resp); err != nil {

@@ -57,8 +57,12 @@ const connection = ref<{ apiKey: string; models: string[] }>()
 const endpoint = `${window.location.origin}/v1`
 const number = new Intl.NumberFormat('zh-CN')
 const cost = (micro: number) => `$${(micro / 1000000).toFixed(6)}`
-const enabled = (key: PortalKey) => key.status === 1 && (!key.expires_at || key.expires_at * 1000 > Date.now())
-const keyState = (key: PortalKey) => !key.managed ? '已撤销' : !key.status ? '已停用' : enabled(key) ? '启用' : '已过期'
+const enabled = (key: PortalKey) => key.managed && key.status === 1 && (!key.expires_at || key.expires_at * 1000 > Date.now())
+const keyState = (key: PortalKey) =>
+  !key.managed ? '已撤销'
+  : key.expires_at && key.expires_at * 1000 <= Date.now() ? '已过期'
+  : !key.status ? '已停用'
+  : '启用'
 const activeKeys = computed(() => keys.value.filter(enabled).length)
 const visibleKeys = computed(() => keys.value.filter(key =>
   [key.name, key.prefix].some(text => text.toLowerCase().includes(search.value.trim().toLowerCase())) &&

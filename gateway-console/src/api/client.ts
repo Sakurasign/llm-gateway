@@ -271,6 +271,26 @@ export interface CodexIntegrationsConfig {
     include_sensitive: boolean
     enabled: boolean
   }
+  sms?: {
+    base_url: string
+    has_api_key: boolean
+    country: string
+    enabled: boolean
+  }
+}
+
+export interface CodexSMSBalanceInfo {
+  ok: boolean
+  mode: 'openapi' | 'web_card' | string
+  quota?: number
+  used?: number
+  remaining?: number
+  concurrency_limit?: number
+  active_count?: number
+  allocating_count?: number
+  phone?: string
+  status?: string
+  message?: string
 }
 
 export interface CodexConvertResult {
@@ -322,10 +342,438 @@ export interface GPTVaultSecret {
   qr_data_url?: string
 }
 
+export interface Sub2ProxyQualityItem {
+  target: string
+  status: 'pass' | 'warn' | 'fail' | 'challenge' | string
+  http_status?: number
+  latency_ms?: number
+  message?: string
+  cf_ray?: string
+}
+
+export interface Sub2ProxyQualityResult {
+  proxy_id: number
+  score: number
+  grade: string
+  summary: string
+  status: string
+  exit_ip?: string
+  country?: string
+  country_code?: string
+  region?: string
+  city?: string
+  base_latency_ms?: number
+  passed_count: number
+  warn_count: number
+  failed_count: number
+  challenge_count: number
+  checked_at: number
+  items: Sub2ProxyQualityItem[]
+}
+
+export interface Sub2ProxyTestResult {
+  success: boolean
+  message: string
+  latency_ms?: number
+  ip_address?: string
+  city?: string
+  region?: string
+  country?: string
+  country_code?: string
+  upstreamStatus?: number
+}
+
+export interface Sub2ProxyItem {
+  id: number
+  name: string
+  protocol: 'http' | 'https' | 'socks5' | 'socks5h' | string
+  host: string
+  port: number
+  username: string | null
+  hasPassword: boolean
+  status: 'active' | 'inactive' | string
+  accounts: number
+  account_count: number
+  expires_at?: string | null
+  expires_at_unix?: number | null
+  fallback_mode: 'none' | 'proxy' | 'direct' | string
+  backup_proxy_id?: number | null
+  expiry_warn_days: number
+  ip_address?: string
+  country?: string
+  country_code?: string
+  region?: string
+  city?: string
+  latency_status?: 'success' | 'failed' | string
+  latency_ms?: number | null
+  latency_message?: string
+  quality_status?: 'healthy' | 'warn' | 'challenge' | 'failed' | string
+  quality_score?: number | null
+  quality_grade?: string
+  quality_summary?: string
+  quality_checked?: number | null
+  quality_items?: Sub2ProxyQualityItem[]
+  created_at: string
+}
+
+export interface Sub2ProxyAccountSummary {
+  id: number
+  name: string
+  email: string
+  platform: string
+  type: string
+  status: string
+  notes: string
+}
+
+export interface Sub2AccountGroupBrief {
+  id: number
+  name: string
+  platform: string
+  provider: string
+  rate_multiplier: number
+}
+
+export interface Sub2DiscoveredModel {
+  id: string
+  display_name?: string
+  description?: string
+  visibility?: string
+  source?: string
+}
+
+export interface Sub2AccountUsageWindow {
+  five_hour_used_percent?: number | null
+  five_hour_reset_at?: string | null
+  seven_day_used_percent?: number | null
+  seven_day_reset_at?: string | null
+  updated_at?: string | null
+  credits_balance?: string
+  credits_unlimited?: boolean
+}
+
+export interface Sub2ScheduledTestPlan {
+  id: number
+  account_id: number
+  model_id: string
+  cron_expression: string
+  enabled: boolean
+  max_results: number
+  auto_recover: boolean
+  last_run_at?: string | null
+  last_status: string
+  last_latency_ms: number
+  last_message: string
+  created_at: string
+  updated_at: string
+}
+
+export interface Sub2ScheduledTestResult {
+  id: number
+  plan_id: number
+  account_id: number
+  model_id: string
+  status: 'passed' | 'failed' | string
+  latency_ms: number
+  message: string
+  recovered: boolean
+  started_at: string
+  finished_at: string
+}
+
+export interface Sub2AccountItem {
+  id: number
+  name: string
+  email: string
+  identity: string
+  platform: string
+  provider: string
+  type: string
+  plan_type: string
+  status: 'active' | 'inactive' | 'error' | 'rate_limited' | 'expired' | string
+  enabled: boolean
+  schedulable: boolean
+  concurrency: number
+  current_concurrency: number
+  priority: number
+  rate_multiplier: number
+  proxy_id: number | null
+  proxy_name: string
+  group_ids: number[]
+  groups: Sub2AccountGroupBrief[]
+  notes: string
+  error_message: string
+  rate_limit_reset_at: string | null
+  expires_at: string
+  expires_at_unix: number
+  last_used_at: string | null
+  created_at: string
+  refreshable: boolean
+  today_stats: {
+    requests: number
+    tokens: number
+    cost_micro: number
+  }
+  selected_models: string[]
+  discovered_models: Sub2DiscoveredModel[]
+  usage_window?: Sub2AccountUsageWindow | null
+  scheduled_test_count: number
+}
+
+export interface Sub2GroupItem {
+  id: number
+  name: string
+  description: string
+  platform: string
+  provider: string
+  status: 'active' | 'inactive'
+  enabled: boolean
+  rate_multiplier: number
+  is_exclusive: boolean
+  sort_order: number
+  routing_mode: 'ORDER' | 'SMART' | 'ROTATE'
+  account_count: number
+  active_account_count: number
+  rate_limited_account_count: number
+  concurrency_used: number
+  concurrency_max: number
+  key_count: number
+  today_cost_micro: number
+  yesterday_cost_micro: number
+  total_cost_micro: number
+  account_ids: number[]
+  models_from_accounts?: boolean
+  models: { model: string; upstreamModel: string }[]
+}
+
+export interface Sub2PaginatedResponse<T> {
+  items: T[]
+  data: T[]
+  total: number
+  page: number
+  page_size: number
+  pages: number
+}
+
+export interface Sub2AccountStatsDailyPoint {
+  date: string
+  requests: number
+  tokens: number
+  cost_micro: number
+}
+
+export interface Sub2AccountStatsModelBreakdown {
+  model: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  total_tokens: number
+  cost_micro: number
+  avg_duration_ms: number
+}
+
+export interface Sub2AccountStatsResponse {
+  today: string
+  summary: {
+    requests: number
+    input_tokens: number
+    output_tokens: number
+    total_tokens: number
+    cost_micro: number
+    actual_days_used?: number
+    avg_daily_cost_micro?: number
+    avg_daily_requests?: number
+    today_requests?: number
+    today_tokens?: number
+    today_cost_micro?: number
+    peak_cost_day?: Sub2AccountStatsDailyPoint
+    peak_requests_day?: Sub2AccountStatsDailyPoint
+  }
+  daily_trend?: Sub2AccountStatsDailyPoint[]
+  models?: Sub2AccountStatsModelBreakdown[]
+  rows: {
+    day: string
+    model: string
+    requests: number
+    inputTokens: number
+    outputTokens: number
+    costMicro: number
+    durationMs: number
+    timedRequests: number
+  }[]
+}
+
 export const api = {
   managedUserKeys: () => request<{ data: ManagedUserKey[] }>('/admin/api/v1/keys'),
   revokeManagedUserKey: (id: number) => request(`/admin/api/v1/keys/${id}`, body('DELETE')),
   subscriptionAccounts: () => request<DataList<{ id: number; provider: string; groups: string[]; status: string; expires_at: string }>>('/admin/api/v1/subscription-accounts'),
+  listSub2Accounts: (params: {
+    page?: number
+    page_size?: number
+    search?: string
+    platform?: string
+    type?: string
+    status?: string
+    group?: string
+    proxy_id?: string
+    sort_by?: string
+    sort_order?: 'asc' | 'desc'
+  } = {}) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v))
+    })
+    return request<Sub2PaginatedResponse<Sub2AccountItem>>(`/admin/api/v1/accounts?${q.toString()}`)
+  },
+  getSub2Account: (id: number) => request<Sub2AccountItem>(`/admin/api/v1/accounts/${id}`),
+  updateSub2Account: (id: number, payload: {
+    name?: string
+    notes?: string
+    status?: 'active' | 'inactive'
+    enabled?: boolean
+    schedulable?: boolean
+    priority?: number
+    concurrency?: number
+    rate_multiplier?: number
+    proxy_id?: number | null
+    group_ids?: number[]
+    selected_models?: string[]
+  }) => request<Sub2AccountItem>(`/admin/api/v1/accounts/${id}`, body('PUT', payload)),
+  deleteSub2Account: (id: number) => request<{ deleted: number; message: string }>(`/admin/api/v1/accounts/${id}`, body('DELETE')),
+  setSub2AccountSchedulable: (id: number, schedulable: boolean) =>
+    request<Sub2AccountItem>(`/admin/api/v1/accounts/${id}/schedulable`, body('POST', { schedulable })),
+  refreshSub2Account: (id: number) => request<Sub2AccountItem>(`/admin/api/v1/accounts/${id}/refresh`, body('POST')),
+  refreshSub2AccountUsage: (id: number) =>
+    request<{ account?: Sub2AccountItem; usage_window: Sub2AccountUsageWindow }>(`/admin/api/v1/accounts/${id}/usage/refresh`, body('POST')),
+  fetchSub2AccountModels: (id: number) =>
+    request<{
+      account_id: number
+      source: 'upstream' | 'fallback' | 'catalog' | string
+      warning?: string
+      message: string
+      models: Sub2DiscoveredModel[]
+      selected_models: string[]
+    }>(`/admin/api/v1/accounts/${id}/models/fetch`, body('POST')),
+  updateSub2AccountModels: (id: number, selected_models: string[]) =>
+    request<Sub2AccountItem>(`/admin/api/v1/accounts/${id}/models`, body('PUT', { selected_models })),
+  recoverSub2AccountState: (id: number) => request<Sub2AccountItem>(`/admin/api/v1/accounts/${id}/recover-state`, body('POST')),
+  testSub2Account: (id: number, model_id?: string) =>
+    request<{ success: boolean; latency_ms?: number; message: string }>(`/admin/api/v1/accounts/${id}/test`, body('POST', model_id ? { model_id } : {})),
+  getSub2AccountStats: (id: number, days = 30) => request<Sub2AccountStatsResponse>(`/admin/api/v1/accounts/${id}/stats?days=${days}`),
+  listAccountScheduledTests: (id: number) =>
+    request<{ items: Sub2ScheduledTestPlan[] }>(`/admin/api/v1/accounts/${id}/scheduled-tests`),
+  createAccountScheduledTest: (id: number, payload: {
+    model_id: string
+    cron_expression: string
+    enabled?: boolean
+    max_results?: number
+    auto_recover?: boolean
+  }) => request<Sub2ScheduledTestPlan>(`/admin/api/v1/accounts/${id}/scheduled-tests`, body('POST', payload)),
+  updateAccountScheduledTest: (planId: number, payload: {
+    model_id?: string
+    cron_expression?: string
+    enabled?: boolean
+    max_results?: number
+    auto_recover?: boolean
+  }) => request<Sub2ScheduledTestPlan>(`/admin/api/v1/scheduled-tests/${planId}`, body('PUT', payload)),
+  deleteAccountScheduledTest: (planId: number) =>
+    request<{ deleted: number }>(`/admin/api/v1/scheduled-tests/${planId}`, body('DELETE')),
+  runAccountScheduledTest: (planId: number) =>
+    request<Sub2ScheduledTestResult>(`/admin/api/v1/scheduled-tests/${planId}/run`, body('POST')),
+  listAccountScheduledTestResults: (planId: number, limit = 30) =>
+    request<{ items: Sub2ScheduledTestResult[] }>(`/admin/api/v1/scheduled-tests/${planId}/results?limit=${limit}`),
+  bulkUpdateSub2Accounts: (payload: {
+    account_ids: number[]
+    schedulable?: boolean
+    status?: 'active' | 'inactive'
+    enabled?: boolean
+    priority?: number
+    concurrency?: number
+    rate_multiplier?: number
+    proxy_id?: number | null
+    clear_proxy?: boolean
+    group_ids?: number[]
+    update_groups?: boolean
+    group_mode?: 'replace' | 'add'
+  }) => request<{ success: number; failed: number }>('/admin/api/v1/accounts/bulk-update', body('POST', payload)),
+  bulkActionSub2Accounts: (accountIds: number[], action: 'delete' | 'reset_status' | 'refresh_token' | 'refresh_usage' | 'enable_schedulable' | 'disable_schedulable' | 'enable' | 'disable') =>
+    request<{ success: number; failed: number }>('/admin/api/v1/accounts/bulk-action', body('POST', { account_ids: accountIds, action })),
+  importSub2AccountsData: (payload: {
+    raw_json: string
+    platform?: string
+    group_ids?: number[]
+    replace?: boolean
+    proxy_id?: number | null
+    concurrency?: number
+    priority?: number
+    rate_multiplier?: number
+  }) => request<{ imported: number; ids: number[]; format: string; platform: string }>('/admin/api/v1/accounts/data/import', body('POST', payload)),
+  startSub2AccountOAuth: (payload: { platform?: string; realm?: string; account_id?: number }) =>
+    request<{ url: string; state: string; provider: string; platform: string }>('/admin/api/v1/accounts/oauth/start', body('POST', payload)),
+  confirmSub2AccountOAuth: (payload: {
+    state: string
+    callback?: string
+    account_id?: number
+    name?: string
+    notes?: string
+    proxy_id?: number | null
+    concurrency?: number
+    priority?: number
+    rate_multiplier?: number
+    group_ids?: number[]
+  }) => request<Sub2AccountItem>('/admin/api/v1/accounts/oauth/confirm', body('POST', payload)),
+  listSub2Groups: (params: {
+    page?: number
+    page_size?: number
+    search?: string
+    platform?: string
+    status?: string
+    is_exclusive?: string
+    sort_by?: string
+    sort_order?: 'asc' | 'desc'
+  } = {}) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v))
+    })
+    return request<Sub2PaginatedResponse<Sub2GroupItem>>(`/admin/api/v1/groups?${q.toString()}`)
+  },
+  listAllSub2Groups: (includeInactive = true, platform = '') => {
+    const q = new URLSearchParams()
+    if (includeInactive) q.set('include_inactive', 'true')
+    if (platform) q.set('platform', platform)
+    return request<DataList<Sub2GroupItem>>(`/admin/api/v1/groups/all?${q.toString()}`)
+  },
+  createSub2Group: (payload: {
+    name: string
+    description?: string
+    platform: string
+    rate_multiplier?: number
+    is_exclusive?: boolean
+    sort_order?: number
+    routing_mode?: 'ORDER' | 'SMART' | 'ROTATE'
+    status?: 'active' | 'inactive'
+    enabled?: boolean
+    account_ids?: number[]
+    copy_accounts_from_group_ids?: number[]
+    models?: { model: string; upstreamModel: string }[]
+  }) => request<Sub2GroupItem>('/admin/api/v1/groups', body('POST', payload)),
+  updateSub2Group: (id: number, payload: {
+    name?: string
+    description?: string
+    rate_multiplier?: number
+    is_exclusive?: boolean
+    sort_order?: number
+    routing_mode?: 'ORDER' | 'SMART' | 'ROTATE'
+    status?: 'active' | 'inactive'
+    enabled?: boolean
+    account_ids?: number[]
+    models?: { model: string; upstreamModel: string }[]
+  }) => request<Sub2GroupItem>(`/admin/api/v1/groups/${id}`, body('PUT', payload)),
+  duplicateSub2Group: (id: number) => request<Sub2GroupItem>(`/admin/api/v1/groups/${id}/duplicate`, body('POST')),
+  updateSub2GroupsSortOrder: (updates: { id: number; sort_order: number }[]) =>
+    request<{ message: string }>('/admin/api/v1/groups/sort-order', body('PUT', { updates })),
+  deleteSub2Group: (id: number) => request<{ deleted: number; message: string }>(`/admin/api/v1/groups/${id}`, body('DELETE')),
   subscriptionPools: () => request<{ data: SubscriptionPool[] }>('/admin/api/v1/subscription-pools'),
   createSubscriptionPool: (input: Pick<SubscriptionPool, 'name' | 'provider' | 'models'> & { accounts: unknown[] }) =>
     request<{ id: number }>('/admin/api/v1/subscription-pools', body('POST', input)),
@@ -349,6 +797,10 @@ export const api = {
     save_to_vault?: boolean
     auto_add_to_gateway?: boolean
     pool_group_id?: number
+    sms_enabled?: boolean
+    sms_api_key?: string
+    sms_country?: string
+    sms_base_url?: string
   }) => request<CodexJobSnapshot>('/admin/api/v1/codex-tools/jobs', body('POST', input)),
   listCodexJobs: () => request<{ data: CodexJobSnapshot[] }>('/admin/api/v1/codex-tools/jobs'),
   getCodexJob: (id: string) => request<CodexJobSnapshot>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}`),
@@ -378,7 +830,10 @@ export const api = {
     cpa?: { base_url: string; management_key?: string; clear_management_key?: boolean; enabled: boolean }
     sub2api?: { base_url: string; admin_email: string; admin_password?: string; clear_admin_password?: boolean; enabled: boolean }
     cockpit?: { base_url: string; api_key?: string; clear_api_key?: boolean; include_sensitive: boolean; enabled: boolean }
+    sms?: { base_url?: string; api_key?: string; clear_api_key?: boolean; country?: string; enabled: boolean }
   }) => request<CodexIntegrationsConfig>('/admin/api/v1/codex-tools/integrations', body('PUT', input)),
+  testCodexSMSBalance: (input: { base_url?: string; api_key?: string; country?: string }) =>
+    request<CodexSMSBalanceInfo>('/admin/api/v1/codex-tools/sms/balance', body('POST', input)),
   uploadCodexJob: (id: string, target: 'cpa' | 'sub2api' | 'cockpit', email = '') =>
     request<CodexUploadResult>(`/admin/api/v1/codex-tools/jobs/${encodeURIComponent(id)}/upload`, body('POST', { target, email })),
   uploadStoredCodexAccounts: (target: 'cpa' | 'sub2api' | 'cockpit', accountIds: number[] = []) =>
@@ -446,9 +901,37 @@ export const api = {
   editAccount: (id: number, version: number, input: { name: string; enabled: boolean; mappings: AccountMapping[]; options: AccountOptions }) =>
     request<{ version: number }>(`/admin/api/v1/accounts/${id}?version=${version}`, body('PUT', input)),
   proxies: () => request<DataList<AccountProxy>>('/admin/api/v1/proxies'),
-  saveProxy: (input: AccountProxyInput, id?: number) => request(`/admin/api/v1/proxies${id ? `/${id}` : ''}`, body(id ? 'PUT' : 'POST', input)),
+  listSub2Proxies: (params: {
+    page?: number
+    page_size?: number
+    search?: string
+    protocol?: string
+    status?: string
+    sort_by?: string
+    sort_order?: string
+  } = {}) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') q.set(k, String(v))
+    })
+    const qs = q.toString()
+    return request<{ items: Sub2ProxyItem[]; data: Sub2ProxyItem[]; total: number; page: number; page_size: number; pages: number }>(`/admin/api/v1/proxies${qs ? `?${qs}` : ''}`)
+  },
+  saveProxy: (input: AccountProxyInput & { status?: string; expires_at?: number | null; fallback_mode?: string; backup_proxy_id?: number | null; expiry_warn_days?: number }, id?: number) =>
+    request(`/admin/api/v1/proxies${id ? `/${id}` : ''}`, body(id ? 'PUT' : 'POST', input)),
   deleteProxy: (id: number) => request(`/admin/api/v1/proxies/${id}`, body('DELETE')),
-  testProxy: (id: number) => request<{ upstreamStatus: number }>(`/admin/api/v1/proxies/${id}/test`, body('POST')),
+  testProxy: (id: number) => request<Sub2ProxyTestResult>(`/admin/api/v1/proxies/${id}/test`, body('POST')),
+  checkProxyQuality: (id: number) => request<Sub2ProxyQualityResult>(`/admin/api/v1/proxies/${id}/quality-check`, body('POST')),
+  checkDirectIPQuality: () => request<Sub2ProxyQualityResult>('/admin/api/v1/proxies/direct-check', body('POST')),
+  getProxyAccounts: (id: number) => request<{ data: Sub2ProxyAccountSummary[] }>(`/admin/api/v1/proxies/${id}/accounts`),
+  batchCreateProxies: (input: { text?: string; items?: unknown[] }) =>
+    request<{ created: number; skipped: number; errors: string[] }>('/admin/api/v1/proxies/batch-create', body('POST', input)),
+  batchDeleteProxies: (ids: number[]) =>
+    request<{ deleted_ids: number[]; skipped: { id: number; reason: string }[] }>('/admin/api/v1/proxies/batch-delete', body('POST', { ids })),
+  exportProxiesData: (ids: number[] = []) =>
+    request<{ count: number; json: string }>('/admin/api/v1/proxies/data/export', body('POST', { ids })),
+  importProxiesData: (rawJson: string) =>
+    request<{ created: number; skipped: number }>('/admin/api/v1/proxies/data/import', body('POST', { raw_json: rawJson })),
   groups: () => request<DataList<AccountGroup>>('/admin/api/v1/groups'),
   preferGroupAccount: (id: number, accountId: number | null) =>
     request(`/admin/api/v1/groups/${id}/preferred-account`, body('PUT', { accountId })),

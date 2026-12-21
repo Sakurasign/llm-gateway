@@ -23,7 +23,7 @@ import (
 
 const codexIntegrationsSchema = `
 CREATE TABLE IF NOT EXISTS codex_extractor_integrations (
- kind TEXT PRIMARY KEY CHECK (kind IN ('mail', 'cpa', 'sub2api', 'cockpit')),
+ kind TEXT PRIMARY KEY CHECK (kind IN ('mail', 'cpa', 'sub2api', 'cockpit', 'sms')),
  base_url TEXT NOT NULL DEFAULT '',
  username TEXT NOT NULL DEFAULT '',
  extra_json TEXT NOT NULL DEFAULT '{}',
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS codex_extractor_integrations (
  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE codex_extractor_integrations DROP CONSTRAINT IF EXISTS codex_extractor_integrations_kind_check;
-ALTER TABLE codex_extractor_integrations ADD CONSTRAINT codex_extractor_integrations_kind_check CHECK (kind IN ('mail', 'cpa', 'sub2api', 'cockpit'));`
+ALTER TABLE codex_extractor_integrations ADD CONSTRAINT codex_extractor_integrations_kind_check CHECK (kind IN ('mail', 'cpa', 'sub2api', 'cockpit', 'sms'));`
 
 type codexIntegrationRecord struct {
 	Kind      string
@@ -82,6 +82,7 @@ type codexIntegrationsResponse struct {
 	CPA     codexCPAConfig     `json:"cpa"`
 	Sub2API codexSub2APIConfig `json:"sub2api"`
 	Cockpit codexCockpitConfig `json:"cockpit"`
+	SMS     codexSMSConfig     `json:"sms"`
 }
 
 func codexIntegrationAAD(kind string) []byte {
@@ -267,6 +268,32 @@ func parseCockpitExtraSensitive(extraJSON string) bool {
 	return extra.IncludeSensitive
 }
 
+func parseSMSExtraCountry(extraJSON string) string {
+	var extra struct {
+		Country string `json:"country"`
+	}
+	_ = json.Unmarshal([]byte(extraJSON), &extra)
+	return normalizeSMSCountry(extra.Country)
+}
+
+func (s *Store) loadCodexSMSConfig(ctx context.Context) (codexSMSConfig, error) {
+	rec, err := s.loadCodexIntegration(ctx, "sms")
+	if err != nil {
+		return codexSMSConfig{}, err
+	}
+	baseURL := rec.BaseURL
+	if baseURL == "" {
+		baseURL = defaultChataiSMSBaseURL
+	}
+	return codexSMSConfig{
+		BaseURL:   baseURL,
+		APIKey:    rec.Secret,
+		HasAPIKey: rec.HasSecret,
+		Country:   parseSMSExtraCountry(rec.ExtraJSON),
+		Enabled:   rec.Enabled,
+	}, nil
+}
+
 func (s *Store) loadAllCodexIntegrations(ctx context.Context) (codexMailConfig, codexCPAConfig, codexSub2APIConfig, codexCockpitConfig, error) {
 	mailRec, err := s.loadCodexIntegration(ctx, "mail")
 	if err != nil {
@@ -321,16 +348,23 @@ func (s *Server) handleGetCodexIntegrations(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, 500, "server_error", "internal_error", "读取推送与接码配置失败")
 		return
 	}
+	smsCfg, err := s.store.loadCodexSMSConfig(r.Context())
+	if err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "读取接码配置失败")
+		return
+	}
 	// Never return plaintext secrets on GET.
 	mailCfg.AdminKey = ""
 	cpaCfg.ManagementKey = ""
 	subCfg.AdminPassword = ""
 	cockpitCfg.APIKey = ""
+	smsCfg.APIKey = ""
 	writeJSON(w, 200, codexIntegrationsResponse{
 		Mail:    mailCfg,
 		CPA:     cpaCfg,
 		Sub2API: subCfg,
 		Cockpit: cockpitCfg,
+		SMS:     smsCfg,
 	})
 }
 
@@ -364,6 +398,13 @@ func (s *Server) handleSaveCodexIntegrations(w http.ResponseWriter, r *http.Requ
 			IncludeSensitive bool    `json:"include_sensitive"`
 			Enabled          bool    `json:"enabled"`
 		} `json:"cockpit"`
+		SMS *struct {
+			BaseURL     string  `json:"base_url"`
+			APIKey      *string `json:"api_key"`
+			ClearAPIKey bool    `json:"clear_api_key"`
+			Country     string  `json:"country"`
+			Enabled     bool    `json:"enabled"`
+		} `json:"sms"`
 	}
 	if err := decodeJSON(r, maxAdminBodyBytes, &req); err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求 JSON 格式无效")
@@ -425,6 +466,23 @@ func (s *Server) handleSaveCodexIntegrations(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
+	if req.SMS != nil {
+		rawSMSURL := strings.TrimSpace(req.SMS.BaseURL)
+		if rawSMSURL == "" {
+			rawSMSURL = defaultChataiSMSBaseURL
+		}
+		cleanURL, err := validateIntegrationBaseURL(rawSMSURL)
+		if err != nil {
+			writeAPIError(w, 400, "invalid_request_error", "invalid_sms_url", "短信接码服务地址无效："+err.Error())
+			return
+		}
+		cleanURL = normalizeSMSBaseURL(cleanURL)
+		extraBytes, _ := json.Marshal(map[string]any{"country": normalizeSMSCountry(req.SMS.Country)})
+		if err := s.store.saveCodexIntegration(r.Context(), "sms", cleanURL, "", string(extraBytes), req.SMS.Enabled, req.SMS.APIKey, req.SMS.ClearAPIKey); err != nil {
+			writeAPIError(w, 500, "server_error", "internal_error", "保存短信接码配置失败")
+			return
+		}
+	}
 	s.handleGetCodexIntegrations(w, r)
 }
 
@@ -461,10 +519,10 @@ func pollMailAPIForCode(ctx context.Context, client *http.Client, cfg codexMailC
 	if onLog != nil {
 		onLog("正在通过邮箱 API 自动轮询验证码...")
 	}
-	ticker := time.NewTicker(4 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	for attempt := 1; attempt <= 45; attempt++ {
+	for attempt := 1; attempt <= 90; attempt++ {
 		reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 		if err != nil {

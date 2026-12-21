@@ -10,6 +10,7 @@ import {
   type CodexAccountResult,
   type CodexConvertResult,
   type CodexJobSnapshot,
+  type CodexSMSBalanceInfo,
   type CodexTOTPPreview,
   type SubscriptionPool
 } from '../api/client'
@@ -40,6 +41,9 @@ const cpaForm = ref({ base_url: '', management_key: '', has_key: false, enabled:
 const sub2Form = ref({ base_url: '', admin_email: '', admin_password: '', has_password: false, enabled: false })
 const cockpitForm = ref({ base_url: '', api_key: '', has_key: false, include_sensitive: false, enabled: false })
 const mailForm = ref({ base_url: '', admin_key: '', has_key: false, domains_text: '', enabled: false })
+const smsForm = ref({ base_url: 'https://chataiapi.online', api_key: '', has_key: false, country: '187', enabled: false })
+const smsBalanceLoading = ref(false)
+const smsBalanceInfo = ref<CodexSMSBalanceInfo>()
 
 // Tab 2: Three-way config converter (Cockpit <-> Sub2API <-> CPA <-> auth.json)
 const convertInput = ref('')
@@ -61,6 +65,9 @@ const form = ref({
   rotate_2fa: loadPref<boolean>('codex.rotate_2fa', false),
   keep_session: loadPref<boolean>('codex.keep_session', true),
   save_to_vault: loadPref<boolean>('codex.save_to_vault', true),
+  sms_enabled: loadPref<boolean>('codex.sms_enabled', false),
+  sms_api_key: '',
+  sms_country: loadPref<string>('codex.sms_country', '187'),
   show_browser: true,
   include_sensitive: false
 })
@@ -72,15 +79,19 @@ watch(
     form.value.pool_group_id,
     form.value.rotate_2fa,
     form.value.keep_session,
-    form.value.save_to_vault
+    form.value.save_to_vault,
+    form.value.sms_enabled,
+    form.value.sms_country
   ] as const,
-  ([proxyId, manualProxy, poolGroupId, rotate2fa, keepSession, saveToVault]) => {
+  ([proxyId, manualProxy, poolGroupId, rotate2fa, keepSession, saveToVault, smsEnabled, smsCountry]) => {
     savePref('codex.proxy_id', proxyId)
     savePref('codex.manual_proxy', manualProxy)
     savePref('codex.pool_group_id', poolGroupId)
     savePref('codex.rotate_2fa', rotate2fa)
     savePref('codex.keep_session', keepSession)
     savePref('codex.save_to_vault', saveToVault)
+    savePref('codex.sms_enabled', smsEnabled)
+    savePref('codex.sms_country', smsCountry)
   }
 )
 
@@ -236,6 +247,16 @@ async function loadIntegrations() {
       domains_text: (cfg.mail.auto_mail_domains || []).join(', '),
       enabled: cfg.mail.enabled
     }
+    smsForm.value = {
+      base_url: cfg.sms?.base_url || 'https://chataiapi.online',
+      api_key: '',
+      has_key: Boolean(cfg.sms?.has_api_key),
+      country: cfg.sms?.country || '187',
+      enabled: Boolean(cfg.sms?.enabled)
+    }
+    if (!form.value.sms_country && cfg.sms?.country) {
+      form.value.sms_country = cfg.sms.country
+    }
   } catch {
     // Non-fatal.
   } finally {
@@ -243,7 +264,7 @@ async function loadIntegrations() {
   }
 }
 
-async function saveIntegration(kind: 'cpa' | 'sub2api' | 'cockpit' | 'mail') {
+async function saveIntegration(kind: 'cpa' | 'sub2api' | 'cockpit' | 'mail' | 'sms', inlineSMSKey?: string) {
   intSaving.value = true
   try {
     const payload: Parameters<typeof api.saveCodexIntegrations>[0] = {}
@@ -267,6 +288,14 @@ async function saveIntegration(kind: 'cpa' | 'sub2api' | 'cockpit' | 'mail') {
         include_sensitive: cockpitForm.value.include_sensitive,
         enabled: cockpitForm.value.enabled
       }
+    } else if (kind === 'sms') {
+      const keyVal = inlineSMSKey !== undefined ? inlineSMSKey.trim() : smsForm.value.api_key.trim()
+      payload.sms = {
+        base_url: (smsForm.value.base_url || 'https://chataiapi.online').trim(),
+        api_key: keyVal || undefined,
+        country: inlineSMSKey !== undefined ? form.value.sms_country : smsForm.value.country,
+        enabled: inlineSMSKey !== undefined ? true : smsForm.value.enabled
+      }
     } else {
       const domains = mailForm.value.domains_text
         .split(/[\s,，;；]+/)
@@ -289,11 +318,45 @@ async function saveIntegration(kind: 'cpa' | 'sub2api' | 'cockpit' | 'mail') {
     cockpitForm.value.api_key = ''
     mailForm.value.has_key = cfg.mail.has_admin_key
     mailForm.value.admin_key = ''
+    if (cfg.sms) {
+      smsForm.value.has_key = Boolean(cfg.sms.has_api_key)
+      smsForm.value.base_url = cfg.sms.base_url || 'https://chataiapi.online'
+      smsForm.value.country = cfg.sms.country || '187'
+      smsForm.value.enabled = Boolean(cfg.sms.enabled)
+      smsForm.value.api_key = ''
+    }
+    if (inlineSMSKey !== undefined) {
+      form.value.sms_api_key = ''
+    }
     ElMessage.success('配置已加密保存')
   } catch (e) {
     ElMessage.error((e as Error).message)
   } finally {
     intSaving.value = false
+  }
+}
+
+async function checkSMSBalance(fromInline = false) {
+  const apiKey = (fromInline ? form.value.sms_api_key : smsForm.value.api_key).trim()
+  if (!apiKey && !smsForm.value.has_key) {
+    ElMessage.warning('请先输入接码 API Key 或 SMS- 网页卡密')
+    return
+  }
+  smsBalanceLoading.value = true
+  try {
+    const info = await api.testCodexSMSBalance({
+      base_url: (smsForm.value.base_url || 'https://chataiapi.online').trim(),
+      api_key: apiKey || undefined,
+      country: fromInline ? form.value.sms_country : smsForm.value.country
+    })
+    if (unmounted) return
+    smsBalanceInfo.value = info
+    ElMessage.success(info.message || '接码密钥校验成功')
+  } catch (e) {
+    smsBalanceInfo.value = undefined
+    ElMessage.error((e as Error).message)
+  } finally {
+    smsBalanceLoading.value = false
   }
 }
 
@@ -495,6 +558,10 @@ async function startJob() {
     ElMessage.warning('请粘贴至少一行账号（支持 邮箱----密码----2FA 或每行纯邮箱走验证码登录）')
     return
   }
+  if (form.value.sms_enabled && !form.value.sms_api_key.trim() && !smsForm.value.has_key) {
+    ElMessage.warning('已勾选自动手机号接码，请先填写接码密钥（API Key 或 SMS- 网页卡密）')
+    return
+  }
 
   starting.value = true
   try {
@@ -504,6 +571,14 @@ async function startJob() {
     const autoAddToGateway = form.value.pool_group_id >= 0
     const proxyId = form.value.proxy_id > 0 ? form.value.proxy_id : 0
     const rawProxy = form.value.proxy_id === -1 ? form.value.proxy.trim() : ''
+    const smsOpts = form.value.sms_enabled
+      ? {
+          sms_enabled: true,
+          sms_api_key: form.value.sms_api_key.trim() || undefined,
+          sms_country: form.value.sms_country || '187',
+          sms_base_url: (smsForm.value.base_url || 'https://chataiapi.online').trim()
+        }
+      : { sms_enabled: false }
     const payload = inputMode.value === 'single'
       ? {
           mode,
@@ -519,7 +594,8 @@ async function startJob() {
           keep_session: !form.value.rotate_2fa && form.value.keep_session,
           save_to_vault: form.value.save_to_vault,
           auto_add_to_gateway: autoAddToGateway,
-          pool_group_id: targetPoolId
+          pool_group_id: targetPoolId,
+          ...smsOpts
         }
       : {
           mode,
@@ -531,7 +607,8 @@ async function startJob() {
           keep_session: false,
           save_to_vault: form.value.save_to_vault,
           auto_add_to_gateway: autoAddToGateway,
-          pool_group_id: targetPoolId
+          pool_group_id: targetPoolId,
+          ...smsOpts
         }
     const snap = await api.createCodexJob(payload)
     // Release sensitive form inputs immediately upon job acceptance (P2-04).
@@ -773,7 +850,7 @@ onUnmounted(() => {
     <div class="page-heading">
       <div>
         <h1 id="codex-tools-heading">GPT 账号工具</h1>
-        <p>输入或粘贴 GPT 账号、密码与 2FA，<strong>自动导入网关 Codex 账号池</strong>，可选同时自动更换新的 2FA（新 2FA 自动显示并同步到「GPT 2FA 管理」），完成后可直接导出 <strong>Sub2API</strong> 与 <strong>Cockpit Tools</strong> 配置文件。</p>
+        <p>输入或粘贴 GPT 账号、密码与 2FA，<strong>直接打开 OpenAI Codex OAuth 授权页并自动捕获本地回调（<code>localhost:1455/auth/callback</code>）换取 Token</strong>，自动导入网关并生成 <strong>Sub2API / Cockpit Tools / CPA</strong> 配置文件；若勾选换绑 2FA，则在提号完成后同会话自动更换新 2FA。</p>
       </div>
       <div class="export-actions">
         <el-button type="primary" plain :icon="Download" :loading="exporting" title="导出当前网关全站已授权 Codex 账号的 Sub2API 配置" @click="quickExportStored('sub2api')">导出全站 Sub2API</el-button>
@@ -896,11 +973,55 @@ onUnmounted(() => {
               <el-checkbox v-if="inputMode === 'single' && !form.rotate_2fa" v-model="form.keep_session">
                 完成后保留后台会话 5 分钟
               </el-checkbox>
+              <el-checkbox v-model="form.sms_enabled">
+                <strong>开启自动手机号接码（chataiapi.online/sms）</strong>
+                <span class="dim" style="margin-left: 6px">遇到 OpenAI 手机号验证自动取号发短信；60 秒未收码或号码不可用自动换号（最多换 5 次）</span>
+              </el-checkbox>
+            </div>
+
+            <div v-if="form.sms_enabled" class="sms-config-box">
+              <div class="sms-config-head">
+                <strong>自动接码配置（美国渠道 · chataiapi.online）</strong>
+                <div style="display:flex;align-items:center;gap:12px">
+                  <a href="https://wzyp.cn/item/mayura" target="_blank" rel="noopener noreferrer" class="sms-link">购买接码卡密 ↗</a>
+                  <a href="https://chataiapi.online/sms/" target="_blank" rel="noopener noreferrer" class="sms-link">网页接码 ↗</a>
+                </div>
+              </div>
+              <div class="tool-grid">
+                <el-form-item :label="smsForm.has_key ? '接码密钥（已加密保存，留空直接使用已保存密钥）' : '接码密钥（API Key 或 SMS- 网页卡密）'" :required="!smsForm.has_key" style="margin-bottom: 10px">
+                  <div class="inline-row">
+                    <el-input
+                      v-model="form.sms_api_key"
+                      type="password"
+                      show-password
+                      autocomplete="new-password"
+                      aria-label="自动接码密钥"
+                      :placeholder="smsForm.has_key ? '已加密保存，输入新密钥可覆盖' : '粘贴 API Key（/sms/api-portal）或 SMS- 网页卡密'"
+                    />
+                    <el-button :loading="smsBalanceLoading" @click="checkSMSBalance(true)">查额度</el-button>
+                    <el-button v-if="form.sms_api_key.trim()" type="primary" plain :loading="intSaving" @click="saveIntegration('sms', form.sms_api_key)">记住密钥</el-button>
+                  </div>
+                </el-form-item>
+                <el-form-item label="接码渠道" style="margin-bottom: 10px">
+                  <el-select v-model="form.sms_country" aria-label="接码渠道" style="width: 100%">
+                    <el-option value="187" label="美国渠道（默认，60 秒未收码自动换号，最多 5 次）" />
+                    <el-option value="custom" label="美国备选号池（仅使用备选号池）" />
+                  </el-select>
+                </el-form-item>
+              </div>
+              <el-alert
+                v-if="smsBalanceInfo"
+                type="success"
+                :closable="true"
+                :title="smsBalanceInfo.message || '接码密钥校验通过'"
+                style="margin-top: 4px"
+                @close="smsBalanceInfo = undefined"
+              />
             </div>
 
             <div class="action-bar">
               <el-button type="primary" native-type="submit" :loading="starting" :disabled="jobActive">
-                {{ form.rotate_2fa ? '自动导入网关并更换新 2FA' : '自动导入网关并生成导出配置' }}
+                {{ form.rotate_2fa ? '先 OAuth 提号导入，再换绑新 2FA' : '开始 OAuth 提号并导入网关' }}
               </el-button>
               <span class="dim">{{ form.save_to_vault ? '账号与新 2FA 将通过 AES-256-GCM 加密同步到「GPT 2FA 管理」。' : '仅在当前内存会话使用，不写入 2FA 管理。' }}</span>
             </div>
@@ -1036,8 +1157,8 @@ onUnmounted(() => {
         </div>
       </el-tab-pane>
 
-      <!-- Tab 3: Direct Upload to Sub2API / CPA & Auto Mail API OTP (ported from gpt-token-extractor) -->
-      <el-tab-pane label="自动推送 & 邮箱接码" name="integrations">
+      <!-- Tab 3: Direct Upload to Sub2API / CPA & Auto Mail/SMS OTP -->
+      <el-tab-pane label="自动推送 & 接码配置" name="integrations">
         <div class="transfer-grid">
           <section class="console-card tool-card" v-loading="intLoading">
             <h3>Sub2API 一键上传配置</h3>
@@ -1114,7 +1235,30 @@ onUnmounted(() => {
               </el-form-item>
               <el-checkbox v-model="mailForm.enabled" style="margin-bottom: 12px">启用邮箱 API 自动轮询验证码</el-checkbox>
               <div>
-                <el-button type="primary" native-type="submit" :loading="intSaving">保存接码配置</el-button>
+                <el-button type="primary" native-type="submit" :loading="intSaving">保存邮箱接码配置</el-button>
+              </div>
+            </el-form>
+          </section>
+
+          <section class="console-card tool-card" v-loading="intLoading">
+            <h3>手机短信接码配置（chataiapi.online/sms）</h3>
+            <p class="dim">支持 <code>chataiapi.online/sms/api-portal</code> 的批量 API Key（Bearer 认证）以及 <code>SMS-</code> 网页单次卡密。加密保存后，在「提取配置」页勾选「开启自动手机号接码」即可直接复用，无需每次重复粘贴密钥。</p>
+            <el-form label-position="top" @submit.prevent="saveIntegration('sms')">
+              <el-form-item label="接码服务地址">
+                <el-input v-model="smsForm.base_url" placeholder="https://chataiapi.online" autocomplete="off" />
+              </el-form-item>
+              <el-form-item :label="smsForm.has_key ? '接码密钥（已加密保存，留空保持不变）' : '接码密钥（API Key 或 SMS- 网页卡密）'">
+                <el-input v-model="smsForm.api_key" type="password" show-password autocomplete="new-password" placeholder="粘贴 API Key 或 SMS- 网页卡密" />
+              </el-form-item>
+              <el-form-item label="默认接码渠道">
+                <el-select v-model="smsForm.country" style="width: 100%">
+                  <el-option value="187" label="美国渠道（默认，自动轮换）" />
+                  <el-option value="custom" label="美国备选号池" />
+                </el-select>
+              </el-form-item>
+              <div class="export-actions">
+                <el-button type="primary" native-type="submit" :loading="intSaving">保存短信接码配置</el-button>
+                <el-button :loading="smsBalanceLoading" @click="checkSMSBalance(false)">查询额度 / 测试连接</el-button>
               </div>
             </el-form>
           </section>
@@ -1183,7 +1327,7 @@ onUnmounted(() => {
       <div v-if="activeJob.status === 'waiting_email_code'" class="otp-box">
         <el-alert type="warning" show-icon :closable="false" :title="activeJob.prompt || 'OpenAI 要求输入验证码'" />
         <div class="inline-row" style="margin-top: 10px">
-          <el-input v-model="manualCode" aria-label="输入邮箱验证码" placeholder="输入 6 位邮箱验证码" maxlength="12" @keyup.enter="sendInteractiveCode" />
+          <el-input v-model="manualCode" aria-label="输入验证码" placeholder="输入 6 位验证码（邮箱或短信，自动接码时可手动覆盖）" maxlength="12" @keyup.enter="sendInteractiveCode" />
           <el-button type="primary" :loading="submittingCode" :disabled="!manualCode.trim()" @click="sendInteractiveCode">提交验证码</el-button>
         </div>
       </div>
@@ -1375,44 +1519,111 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.tool-card { padding: 20px; }
-.mode-switch { margin-bottom: 16px; }
-.tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.tool-card { padding: 24px 26px; }
+.mode-switch { margin-bottom: 18px; }
+.tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .inline-row { display: flex; gap: 8px; width: 100%; }
 .inline-row :first-child { flex: 1 1 auto; min-width: 0; }
-.option-panel { display: grid; gap: 8px; margin: 4px 0 16px; }
-.option-panel :deep(.el-checkbox) { height: auto; white-space: normal; align-items: flex-start; }
+.option-panel {
+  display: grid;
+  gap: 8px;
+  margin: 6px 0 20px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-subtle);
+}
+.option-panel :deep(.el-checkbox) { height: auto; white-space: normal; align-items: flex-start; margin-right: 0; }
 .option-panel :deep(.el-checkbox__label) { white-space: normal; line-height: 1.5; }
-.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.transfer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.sms-config-box {
+  margin: -10px 0 20px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
+  background: color-mix(in srgb, var(--accent) 4%, var(--panel));
+}
+.sms-config-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 13.5px;
+}
+.sms-link { font-size: 12.5px; font-weight: 500; }
+.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding-top: 4px; }
+.transfer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .file-input { display: block; width: 100%; margin-bottom: 10px; }
-.job-panel { margin-top: 18px; padding: 20px; }
-.job-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+.job-panel { margin-top: 20px; padding: 22px 24px; }
+.job-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--border-subtle); }
 .job-title { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.job-title h3 { margin: 0; }
+.job-title h3 { margin: 0; font-size: 16px; }
 .otp-box { margin-bottom: 14px; }
-.exports-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 14px; }
-.export-block { border: 1px solid var(--el-border-color-lighter); border-radius: 8px; padding: 12px; background: var(--el-fill-color-blank); min-width: 0; }
+.exports-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
+.export-block {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 15px 16px;
+  background: var(--panel-2);
+  min-width: 0;
+}
 .export-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px; }
 .export-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.mono-textarea :deep(textarea) { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-.new-2fa-card { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 16px; padding: 16px; border: 1px solid var(--el-color-success-light-5); background: var(--el-color-success-light-9); border-radius: 10px; margin-bottom: 14px; }
-.new-2fa-card-warn { border-color: var(--el-color-danger-light-3); background: var(--el-color-danger-light-9); }
-.warn-text { margin: 0 0 8px; color: var(--el-color-danger); font-size: 13px; }
+.mono-textarea :deep(textarea) { font-family: var(--mono); font-size: 12px; line-height: 1.55; }
+.new-2fa-card {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 18px;
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent);
+  background: color-mix(in srgb, var(--ok) 7%, var(--panel));
+  border-radius: 12px;
+  margin-bottom: 16px;
+}
+.new-2fa-card-warn {
+  border-color: color-mix(in srgb, var(--err) 40%, transparent);
+  background: color-mix(in srgb, var(--err) 7%, var(--panel));
+}
+.warn-text { margin: 0 0 8px; color: var(--err); font-size: 13px; }
 .new-2fa-info { flex: 1 1 280px; min-width: 0; }
-.new-2fa-info h4 { margin: 0 0 6px; }
+.new-2fa-info h4 { margin: 0 0 8px; font-size: 14.5px; }
 .secret-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.secret-line code { padding: 4px 8px; border-radius: 6px; background: var(--el-bg-color); border: 1px solid var(--el-border-color); font-size: 13px; overflow-wrap: anywhere; }
-.qr-img { border-radius: 8px; background: #fff; padding: 6px; border: 1px solid var(--el-border-color); flex: 0 0 auto; }
-.log-box { margin-top: 14px; }
-.log-box summary { cursor: pointer; font-weight: 500; margin-bottom: 8px; }
-.log-pre { margin: 0; max-height: 220px; overflow: auto; padding: 10px 12px; border-radius: 8px; background: var(--el-fill-color-light); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.secret-line code {
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.qr-img { border-radius: 10px; background: #fff; padding: 8px; border: 1px solid var(--border); box-shadow: var(--shadow-xs); flex: 0 0 auto; }
+.log-box { margin-top: 16px; }
+.log-box summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--text-secondary); margin-bottom: 8px; user-select: none; }
+.log-pre {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 @media (max-width: 820px) {
   .tool-grid, .transfer-grid, .exports-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 480px) {
   .inline-row { flex-direction: column; }
-  .tool-card, .job-panel { padding: 14px; }
+  .tool-card, .job-panel { padding: 16px; }
 }
 </style>

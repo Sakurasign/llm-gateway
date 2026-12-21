@@ -209,10 +209,12 @@ func (w *cdpWS) Close() error {
 }
 
 type cdpSession struct {
-	cmd        *exec.Cmd
-	profileDir string
-	ws         *cdpWS
-	nextID     atomic.Int64
+	cmd             *exec.Cmd
+	profileDir      string
+	ws              *cdpWS
+	headless        bool
+	preserveOnClose atomic.Bool
+	nextID          atomic.Int64
 
 	mu       sync.Mutex
 	pending  map[int64]chan cdpResponse
@@ -381,7 +383,7 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 		args = append(args, "--no-sandbox", "--disable-dev-shm-usage")
 	}
 	if p := strings.TrimSpace(opts.Proxy); p != "" {
-		args = append(args, "--proxy-server="+p)
+		args = append(args, "--proxy-server="+p, "--proxy-bypass-list=localhost;127.0.0.1;[::1]")
 	}
 	args = append(args, "about:blank")
 
@@ -417,6 +419,7 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 		cmd:           cmd,
 		profileDir:    profileDir,
 		ws:            ws,
+		headless:      isHeadless,
 		pending:       make(map[int64]chan cdpResponse),
 		callbackMatch: opts.CallbackMatch,
 	}
@@ -776,12 +779,33 @@ func (s *cdpSession) DispatchKeyInput(ctx context.Context, key, text string) err
 	}, nil)
 }
 
+// SetPreserveWindow prevents Close() from killing a visible (non-headless) Chromium window
+// or deleting its profile directory. Armed right before removing an account's old 2FA and cleared
+// only after the new 2FA is independently verified, so disposable-email accounts are never stranded.
+func (s *cdpSession) SetPreserveWindow(preserve bool) {
+	if s == nil {
+		return
+	}
+	s.preserveOnClose.Store(preserve)
+}
+
+func (s *cdpSession) PreservesWindow() bool {
+	if s == nil {
+		return false
+	}
+	return !s.headless && s.preserveOnClose.Load()
+}
+
 func (s *cdpSession) Close() {
 	if s == nil {
 		return
 	}
 	if s.ws != nil {
 		_ = s.ws.Close()
+	}
+	if !s.headless && s.preserveOnClose.Load() {
+		// Detach CDP only: keep the visible logged-in Chromium window and its profile alive.
+		return
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()

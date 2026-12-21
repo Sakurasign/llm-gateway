@@ -6,8 +6,8 @@ import AccountProxies from '../components/AccountProxies.vue'
   <section class="workspace-page" aria-labelledby="ips-heading">
     <div class="page-heading">
       <div>
-        <h1 id="ips-heading">IP 管理</h1>
-        <p>管理出站代理 IP（HTTP / SOCKS5），支持连通性测试，保存后可在「GPT 账号工具」与「GPT 2FA 管理」中直接下拉选用。</p>
+        <h1 id="ips-heading">代理与 IP 管理</h1>
+        <p>管理出站代理（HTTP / HTTPS / SOCKS5 / SOCKS5H），支持出口 IP 地区探测、AI 目标质量评分（OpenAI / ChatGPT / Claude / Gemini / Grok / Cloudflare 挑战）及服务器直连 IP 检测。</p>
       </div>
     </div>
     <AccountProxies />

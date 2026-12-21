@@ -31,9 +31,13 @@ async function submit(): Promise<void> {
 
 <template>
   <div class="auth-panel">
-    <div class="auth-brand"><SakuraMark /><strong>Sakura Gateway</strong></div>
+    <div class="auth-brand">
+      <SakuraMark />
+      <strong>Sakura Gateway</strong>
+      <small>多渠道 API 聚合与账号调度控制台</small>
+    </div>
     <el-form class="login-box" @submit.prevent="submit">
-      <h1>登录</h1>
+      <h1>欢迎回来</h1>
       <el-form-item label="用户名" label-position="top">
         <el-input v-model="username" :prefix-icon="User" aria-label="用户名" placeholder="请输入用户名" autocomplete="username" size="large" />
       </el-form-item>

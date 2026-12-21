@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowDown, Avatar, Connection, DataAnalysis, DataBoard, Grid, Key, Menu, Moon, SetUp, Sunny, Switch, SwitchButton, User } from '@element-plus/icons-vue'
+import { ArrowDown, Avatar, Connection, DataAnalysis, DataBoard, Grid, Key, Lock, Menu, Moon, SetUp, Sunny, Switch, SwitchButton, Tools, User } from '@element-plus/icons-vue'
 import { canManage, canReconcile, clearSession, consoleSession } from './api/client'
 import { useTheme } from './composables/useTheme'
 import SakuraMark from './components/SakuraMark.vue'
@@ -23,8 +23,8 @@ const adminNavigation = [
     { path: '/logs', label: '全站使用记录', icon: DataAnalysis }
   ] },
   { label: '网关工具', links: [
-    { path: '/codex-tools', label: 'GPT 账号工具', icon: Key },
-    { path: '/gpt-2fa', label: 'GPT 2FA 管理', icon: Key },
+    { path: '/codex-tools', label: 'GPT 账号工具', icon: Tools },
+    { path: '/gpt-2fa', label: 'GPT 2FA 管理', icon: Lock },
     { path: '/account-switch', label: 'Codex 切号', icon: Switch },
     { path: '/ips', label: 'IP 管理', icon: SetUp }
   ] }

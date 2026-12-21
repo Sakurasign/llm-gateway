@@ -25,6 +25,9 @@ type affinityAccount struct {
 func workSessionKey(keyID, channelID int64, header http.Header, payload map[string]json.RawMessage) [32]byte {
 	session := strings.TrimSpace(header.Get("X-Session-Id"))
 	if session == "" {
+		session = strings.TrimSpace(header.Get("Session-Id"))
+	}
+	if session == "" {
 		_ = json.Unmarshal(payload["prompt_cache_key"], &session)
 		session = strings.TrimSpace(session)
 	}

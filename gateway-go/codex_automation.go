@@ -24,7 +24,9 @@ type codexAutomationEndpoints struct {
 	TokenURL           string
 	ChatGPTLoginURL    string
 	ChatGPTSecurityURL string
-	CallbackPort       int // 1455 by default; 0 picks an ephemeral port in tests
+	CallbackPort       int           // 1455 by default; 0 picks an ephemeral port in tests
+	SMSPollInterval    time.Duration // 5s by default; shorter in tests
+	SMSCodeWaitTimeout time.Duration // 60s by default; shorter in tests
 }
 
 func defaultCodexAutomationEndpoints() codexAutomationEndpoints {
@@ -155,6 +157,10 @@ type codexJobRequest struct {
 	AutoAddToGateway bool              `json:"auto_add_to_gateway"`
 	PoolGroupID      int64             `json:"pool_group_id"`
 	TimeoutSeconds   int               `json:"timeout_seconds"`
+	SMSEnabled       bool              `json:"sms_enabled"`
+	SMSAPIKey        string            `json:"sms_api_key"`
+	SMSCountry       string            `json:"sms_country"`
+	SMSBaseURL       string            `json:"sms_base_url"`
 }
 
 type codexAccountResult struct {
@@ -442,7 +448,11 @@ func (m *codexAutomationManager) startJobWithHooks(
 	}
 	timeout := time.Duration(req.TimeoutSeconds) * time.Second
 	if timeout < 30*time.Second || timeout > 30*time.Minute {
-		timeout = 4 * time.Minute
+		if req.Mode == "rotate_2fa" || req.Mode == "rotate_and_extract" {
+			timeout = 15 * time.Minute
+		} else {
+			timeout = 6 * time.Minute
+		}
 	}
 	totalTimeout := timeout * time.Duration(min(len(accounts), 10))
 	if totalTimeout > 45*time.Minute {
@@ -799,7 +809,7 @@ func (m *codexAutomationManager) executeJob(ctx context.Context, ownCancel conte
 		case codexModeRotate2FA:
 			err = m.runRotate2FASingle(accCtx, s, ep, job, i, acc, req, false)
 		case codexModeRotateAndExtract:
-			err = m.runRotate2FASingle(accCtx, s, ep, job, i, acc, req, true)
+			err = m.runExtractAndRotateSingle(accCtx, s, ep, job, i, acc, req)
 		default:
 			err = errors.New("不支持的任务模式")
 		}
@@ -964,7 +974,8 @@ func (m *codexAutomationManager) rotateInLiveSession(s *Server, job *codexJob) e
 		job.liveTimer = nil
 	}
 	acc := job.liveAcc
-	includeSensitive := job.liveReq.IncludeSensitive
+	liveReq := job.liveReq
+	includeSensitive := liveReq.IncludeSensitive
 	idx := job.liveIdx
 	job.liveSess = nil
 	job.liveExpires = time.Time{}
@@ -1001,6 +1012,7 @@ func (m *codexAutomationManager) rotateInLiveSession(s *Server, job *codexJob) e
 		}
 
 		job.addLog(acc.Email, "正在复用已登录会话进入 ChatGPT 安全设置更换 2FA（无需重新登录）")
+		_ = sess.Navigate(ctx, "about:blank")
 		if err := sess.Navigate(ctx, ep.ChatGPTSecurityURL); err != nil {
 			finalStatus := "failed"
 			if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
@@ -1017,7 +1029,7 @@ func (m *codexAutomationManager) rotateInLiveSession(s *Server, job *codexJob) e
 			return
 		}
 
-		newSecret, recoveryCode, err := m.driveMFARotation(ctx, ep, sess, job, idx, acc, oldSecret)
+		newSecret, recoveryCode, err := m.driveMFARotation(ctx, s, ep, sess, job, idx, acc, liveReq, oldSecret)
 		if err != nil {
 			finalStatus := "failed"
 			step := "更换 2FA 失败"
@@ -1165,7 +1177,7 @@ func (m *codexAutomationManager) performOAuthInSession(
 		return fmt.Errorf("打开授权页失败: %w", err)
 	}
 
-	callbackURL, err := m.driveOAuthLoginUntilCallback(ctx, s, ep, sess, listener, job, idx, acc, redirectURI)
+	callbackURL, err := m.driveOAuthLoginUntilCallback(ctx, s, ep, sess, listener, job, idx, acc, req, redirectURI)
 	if err != nil {
 		return err
 	}
@@ -1198,10 +1210,27 @@ func (m *codexAutomationManager) performOAuthInSession(
 	if targetPoolID > 0 && s != nil && s.store != nil {
 		cred := extracted.toSubscriptionCredential()
 		if cred.valid(codexProtocol, time.Now()) {
+			var boundProxyID *int64
+			var boundProxyName string
 			tx, txErr := s.store.pool.Begin(ctx)
 			if txErr == nil {
 				// Use replaceCredential=false so auto-import never silently overwrites shared credentials in other groups (P1-06).
 				txErr = s.store.attachSubscriptionAccount(ctx, tx, targetPoolID, codexProtocol, cred, false)
+				if txErr == nil {
+					var accID int64
+					if scanErr := tx.QueryRow(ctx, `SELECT id FROM subscription_accounts WHERE provider=$1 AND identity=$2`, codexProtocol, cred.identity(codexProtocol)).Scan(&accID); scanErr == nil && accID > 0 {
+						if pid, pname, pErr := s.store.resolveOrCreateOutboundProxyForOAuth(ctx, tx, req.ProxyID, req.Proxy); pErr == nil {
+							boundProxyID = pid
+							boundProxyName = pname
+							if pid != nil && *pid > 0 {
+								_, _ = tx.Exec(ctx, `UPDATE subscription_accounts SET proxy_id=$2, updated_at=now() WHERE id=$1`, accID, *pid)
+							} else {
+								_, _ = tx.Exec(ctx, `UPDATE subscription_accounts SET proxy_id=NULL, updated_at=now() WHERE id=$1`, accID)
+							}
+						}
+					}
+					_ = s.store.syncGroupChannelsFromAccounts(ctx, tx, targetPoolID)
+				}
 				if txErr == nil {
 					txErr = tx.Commit(ctx)
 				} else {
@@ -1212,7 +1241,11 @@ func (m *codexAutomationManager) performOAuthInSession(
 				job.addLog(acc.Email, "导入 Sakura 订阅分组失败: "+txErr.Error())
 			} else {
 				importedToPool = true
-				job.addLog(acc.Email, fmt.Sprintf("已自动添加到 Sakura 网关 Codex 分组 #%d", targetPoolID))
+				if boundProxyID != nil && *boundProxyID > 0 {
+					job.addLog(acc.Email, fmt.Sprintf("已自动添加到 Sakura 网关 Codex 分组 #%d，并默认绑定授权节点「%s」(#%d)", targetPoolID, boundProxyName, *boundProxyID))
+				} else {
+					job.addLog(acc.Email, fmt.Sprintf("已自动添加到 Sakura 网关 Codex 分组 #%d（默认直连模式）", targetPoolID))
+				}
 			}
 		}
 	}
@@ -1391,8 +1424,11 @@ type authPageState struct {
 	HasHumanChallenge   bool   `json:"hasHumanChallenge"`
 	HasEmail            bool   `json:"hasEmail"`
 	HasPassword         bool   `json:"hasPassword"`
+	HasPhone            bool   `json:"hasPhone"`
+	HasPhoneTrigger     bool   `json:"hasPhoneTrigger"`
 	HasCode             bool   `json:"hasCode"`
 	IsTOTP              bool   `json:"isTotp"`
+	IsSMSCode           bool   `json:"isSmsCode"`
 	IsEmailCode         bool   `json:"isEmailCode"`
 	HasSwitchToPassword bool   `json:"hasSwitchToPassword"`
 	HasSwitchToCode     bool   `json:"hasSwitchToCode"`
@@ -1418,9 +1454,10 @@ const jsInspectAuthPage = `(() => {
   const title = String(document.title || '');
   const lowerTitle = title.toLowerCase();
 
-  const emailEl = qVis('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input#email-input');
+  const emailEl = qVis('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input[autocomplete="email"], input#email-input, input[placeholder*="电子邮箱"], input[placeholder*="邮箱"], input[placeholder*="email" i], input[aria-label*="电子邮箱"], input[aria-label*="email" i]');
   const passwordEl = qVis('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
-  const codeEl = qVis('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i]');
+  const phoneEl = qVis('input[type="tel"], input[name="phone"], input[name="phoneNumber"], input[name="phone_number"], input[autocomplete="tel"], input[autocomplete="tel-national"], input[id*="phone" i], input[aria-label*="phone" i], input[aria-label*="手机" i], input[placeholder*="phone" i], input[placeholder*="手机" i]');
+  const codeEl = qVis('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i], input[data-testid*="otp" i]');
 
   const visibleChallengeEl = qVis('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-running, #cf-turnstile');
   const hasHumanChallenge = Boolean(
@@ -1432,11 +1469,13 @@ const jsInspectAuthPage = `(() => {
     bodyText.includes('验证您是真人')
   );
 
+  const hasPhone = Boolean(phoneEl) && !emailEl && !passwordEl;
+
   const isTotp = Boolean(codeEl) && (
     lowerUrl.includes('mfa') ||
     lowerUrl.includes('totp') ||
     lowerUrl.includes('two-factor') ||
-    (lowerUrl.includes('challenge') && !lowerUrl.includes('email')) ||
+    (lowerUrl.includes('challenge') && !lowerUrl.includes('email') && !lowerUrl.includes('phone') && !lowerUrl.includes('sms')) ||
     lower.includes('authenticator') ||
     lower.includes('two-factor') ||
     lower.includes('2fa') ||
@@ -1449,7 +1488,22 @@ const jsInspectAuthPage = `(() => {
     bodyText.includes('两步验证')
   );
 
-  const isEmailCode = Boolean(codeEl) && !isTotp && (
+  const isSmsCode = Boolean(codeEl) && !isTotp && (
+    lowerUrl.includes('phone') ||
+    lowerUrl.includes('sms') ||
+    lower.includes('text message') ||
+    lower.includes('via sms') ||
+    lower.includes('sent a code to +') ||
+    lower.includes('enter the code we sent to +') ||
+    lower.includes('sms code') ||
+    lower.includes('phone verification') ||
+    bodyText.includes('短信') ||
+    bodyText.includes('手机验证码') ||
+    bodyText.includes('发送至 +') ||
+    bodyText.includes('发送到 +')
+  );
+
+  const isEmailCode = Boolean(codeEl) && !isTotp && !isSmsCode && (
     lowerUrl.includes('email-verification') ||
     lower.includes('check your inbox') ||
     lower.includes('sent a code') ||
@@ -1475,7 +1529,21 @@ const jsInspectAuthPage = `(() => {
       raw.includes('验证码登录') || raw.includes('一次性验证码') || raw.includes('使用验证码继续') || raw.includes('一次性代码') || raw.includes('邮箱验证码');
   });
 
-  const hasConsent = !emailEl && !passwordEl && !codeEl && (
+  const hasPhoneTrigger = !emailEl && !passwordEl && !codeEl && !phoneEl && (
+    lowerUrl.includes('phone') ||
+    lower.includes('verify your phone') ||
+    lower.includes('add a phone number') ||
+    lower.includes('phone number verification') ||
+    bodyText.includes('验证您的手机') ||
+    bodyText.includes('绑定手机号') ||
+    bodyText.includes('手机验证')
+  ) && buttons.some(b => {
+    const raw = btnText(b);
+    const t = raw.toLowerCase();
+    return t.includes('sms') || t.includes('phone') || t.includes('verify') || t === 'continue' || raw.includes('短信') || raw.includes('手机') || raw.includes('验证') || raw.includes('继续');
+  });
+
+  const hasConsent = !emailEl && !passwordEl && !codeEl && !phoneEl && !hasPhoneTrigger && (
     lowerUrl.includes('consent') ||
     lowerUrl.includes('authorize') ||
     lowerUrl.includes('workspace') ||
@@ -1489,16 +1557,30 @@ const jsInspectAuthPage = `(() => {
     return t === 'continue' || t === 'allow' || t === 'authorize' || t.includes('continue') || t.includes('codex') || btnText(b).includes('继续') || btnText(b).includes('允许') || btnText(b).includes('授权');
   });
 
-  const hasLoginButton = !emailEl && !passwordEl && !codeEl && buttons.some(b => {
-    const t = btnText(b).toLowerCase();
-    return t === 'log in' || t === 'sign in' || btnText(b) === '登录';
+  const hasLoginButton = !emailEl && !passwordEl && !codeEl && !phoneEl && buttons.some(b => {
+    const raw = btnText(b);
+    const t = raw.toLowerCase();
+    return t === 'log in' || t === 'sign in' || t === 'log in or sign up' || raw === '登录' || raw === '登录或注册';
   });
 
-  const isChatgptReady = !emailEl && !passwordEl && !codeEl && !hasHumanChallenge && (
+  const hasComposerOrNav = Boolean(
+    document.querySelector('[data-testid="profile-button"], [data-testid="accounts-profile-button"], [data-testid*="profile" i], [data-testid="create-new-chat-button"], #prompt-textarea, .ProseMirror[contenteditable="true"], [data-testid="settings-security-panel"], [data-sakura-chatgpt-ready="1"]')
+  );
+  const hasLoggedInWorkspaceText = Boolean(document.querySelector('nav')) && (
+    bodyText.includes('新聊天') || bodyText.includes('询问 ChatGPT') || bodyText.includes('升级订阅') ||
+    lower.includes('new chat') || lower.includes('upgrade plan') || lower.includes('ask anything')
+  );
+  const isChatgptReady = !emailEl && !passwordEl && !codeEl && !phoneEl && !hasHumanChallenge && (
     (lowerUrl.includes('chatgpt.com') || lowerUrl.includes('/mock/chatgpt')) &&
     !lowerUrl.includes('/auth/login') &&
+    !lowerUrl.includes('auth.openai.com') &&
+    !lowerUrl.includes('auth0.openai.com') &&
     !hasLoginButton &&
-    (Boolean(document.querySelector('[data-testid="profile-button"], #prompt-textarea, [data-testid="settings-security-panel"], [data-sakura-chatgpt-ready="1"]')) || lowerUrl.includes('#settings'))
+    (
+      hasComposerOrNav ||
+      hasLoggedInWorkspaceText ||
+      ((lowerUrl.includes('#settings') || lowerUrl.includes('/settings')) && Boolean(document.querySelector('[role="switch"], [role="tablist"], [role="dialog"]')))
+    )
   );
 
   let errorText = '';
@@ -1517,8 +1599,11 @@ const jsInspectAuthPage = `(() => {
     hasHumanChallenge,
     hasEmail: Boolean(emailEl),
     hasPassword: Boolean(passwordEl),
+    hasPhone,
+    hasPhoneTrigger,
     hasCode: Boolean(codeEl),
     isTotp,
+    isSmsCode,
     isEmailCode,
     hasSwitchToPassword,
     hasSwitchToCode,
@@ -1571,7 +1656,7 @@ func cdpFillInput(ctx context.Context, sess *cdpSession, selectors []string, val
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
-	case <-time.After(120 * time.Millisecond):
+	case <-time.After(60 * time.Millisecond):
 	}
 	return true, nil
 }
@@ -1592,7 +1677,7 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 		const socialRe = /\b(google|apple|microsoft|facebook|github|phone)\b|谷歌|苹果|微软|手机号/i;
 		const wantsSocial = texts.some(t => socialRe.test(t));
 		const activeForm = document.activeElement && typeof document.activeElement.closest === 'function' ? document.activeElement.closest('form') : null;
-		const allCandidates = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], a')).filter(isVisible);
+		const allCandidates = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], [role="menuitem"], [role="tab"], a')).filter(isVisible);
 		const textOf = el => ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim().toLowerCase();
 		const isExcluded = el => !wantsSocial && socialRe.test(textOf(el));
 		const sortByForm = list => {
@@ -1654,6 +1739,188 @@ func sanitizeLogURL(raw string) string {
 	return u.Scheme + "://" + u.Host + u.Path
 }
 
+func cdpFillPhoneNumber(ctx context.Context, sess *cdpSession, rawPhone string) (bool, error) {
+	e164, national10, ok := normalizeUSPhone(rawPhone)
+	if !ok {
+		return false, errors.New("接码平台返回的手机号格式无效")
+	}
+	var prep struct {
+		HasSeparateUSPrefix bool `json:"hasSeparateUSPrefix"`
+		NeedComboboxClick   bool `json:"needComboboxClick"`
+	}
+	_ = sess.EvalJSON(ctx, `(() => {
+		const isVisible = el => {
+			if (!el) return false;
+			const st = window.getComputedStyle(el);
+			if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		let hasUS = false;
+		let needCombo = false;
+		for (const sel of Array.from(document.querySelectorAll('select')).filter(isVisible)) {
+			const opts = Array.from(sel.options || []);
+			const usOpt = opts.find(o => {
+				const v = String(o.value || '').toUpperCase();
+				const t = String(o.text || '').toLowerCase();
+				return v === 'US' || v === '+1' || v === '1' || t.includes('united states') || t.includes('(+1)') || t.includes('美国');
+			});
+			if (usOpt) {
+				sel.value = usOpt.value;
+				sel.dispatchEvent(new Event('input', { bubbles: true }));
+				sel.dispatchEvent(new Event('change', { bubbles: true }));
+				hasUS = true;
+				break;
+			}
+		}
+		if (!hasUS) {
+			const countryTriggers = Array.from(document.querySelectorAll('[role="combobox"], button[aria-haspopup="listbox"], button[aria-label*="country" i], button[aria-label*="国家" i], [data-testid*="country" i]')).filter(isVisible);
+			for (const btn of countryTriggers) {
+				const txt = (btn.innerText || btn.getAttribute('aria-label') || '').toLowerCase();
+				if (txt.includes('+1') || txt.includes('united states') || txt.includes('美国') || /\bus\b/.test(txt)) {
+					hasUS = true;
+					break;
+				}
+				if (/\+\d{1,3}/.test(txt) || txt.includes('country') || txt.includes('国家')) {
+					btn.click();
+					needCombo = true;
+					break;
+				}
+			}
+		}
+		if (!hasUS) {
+			const phoneEl = Array.from(document.querySelectorAll('input[type="tel"], input[name*="phone" i], input[autocomplete*="tel"], input[id*="phone" i], input[aria-label*="phone" i], input[aria-label*="手机" i]')).find(isVisible);
+			if (phoneEl && phoneEl.parentElement) {
+				const siblingText = (phoneEl.parentElement.innerText || '').trim();
+				if (/(^|\s)\+1(\s|$)/.test(siblingText)) {
+					hasUS = true;
+				}
+			}
+		}
+		return { hasSeparateUSPrefix: hasUS, needComboboxClick: needCombo };
+	})()`, &prep)
+
+	if prep.NeedComboboxClick {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+		}
+		var picked bool
+		_ = sess.EvalJSON(ctx, `(() => {
+			const isVisible = el => {
+				if (!el) return false;
+				const st = window.getComputedStyle(el);
+				if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+				const r = el.getBoundingClientRect();
+				return r.width > 0 && r.height > 0;
+			};
+			const items = Array.from(document.querySelectorAll('[role="option"], li, button')).filter(isVisible);
+			const us = items.find(el => {
+				const t = (el.innerText || '').toLowerCase();
+				return t.includes('united states') || t.includes('美国') || (t.includes('+1') && !t.includes('+1-'));
+			});
+			if (us) {
+				us.click();
+				return true;
+			}
+			return false;
+		})()`, &picked)
+		if picked {
+			prep.HasSeparateUSPrefix = true
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+
+	toType := e164
+	if prep.HasSeparateUSPrefix && len(national10) == 10 {
+		toType = national10
+	}
+	return cdpFillInput(ctx, sess, []string{
+		`input[type="tel"]`,
+		`input[name="phone"]`,
+		`input[name="phoneNumber"]`,
+		`input[name="phone_number"]`,
+		`input[autocomplete="tel-national"]`,
+		`input[autocomplete="tel"]`,
+		`input[id*="phone" i]`,
+		`input[aria-label*="phone" i]`,
+		`input[aria-label*="手机" i]`,
+		`input[placeholder*="phone" i]`,
+		`input[placeholder*="手机" i]`,
+	}, toType)
+}
+
+func cdpFillOTPCode(ctx context.Context, sess *cdpSession, code string) (bool, error) {
+	var multiCount int
+	_ = sess.EvalJSON(ctx, `(() => {
+		const isVisible = el => {
+			if (!el) return false;
+			const st = window.getComputedStyle(el);
+			if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		const boxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVisible);
+		return boxes.length;
+	})()`, &multiCount)
+	if multiCount >= len(code) && len(code) >= 4 {
+		codeJSON, _ := json.Marshal(code)
+		var filled bool
+		err := sess.EvalJSON(ctx, fmt.Sprintf(`(() => {
+			const isVisible = el => {
+				if (!el) return false;
+				const st = window.getComputedStyle(el);
+				if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+				const r = el.getBoundingClientRect();
+				return r.width > 0 && r.height > 0;
+			};
+			const boxes = Array.from(document.querySelectorAll('input[maxlength="1"]')).filter(isVisible);
+			const code = %s;
+			if (boxes.length < code.length) return false;
+			const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+			for (let i = 0; i < code.length; i++) {
+				const el = boxes[i];
+				el.focus();
+				if (setter) setter.call(el, code[i]);
+				else el.value = code[i];
+				el.dispatchEvent(new Event('input', { bubbles: true }));
+				el.dispatchEvent(new Event('change', { bubbles: true }));
+			}
+			return true;
+		})()`, string(codeJSON)), &filled)
+		if err == nil && filled {
+			return true, nil
+		}
+	}
+	return cdpFillInput(ctx, sess, []string{
+		`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
+		`input[id*="code" i]`, `input[id*="otp" i]`, `input[aria-label*="code" i]`, `input[aria-label*="验证" i]`,
+		`input[data-testid*="code" i]`, `input[data-testid*="otp" i]`,
+	}, code)
+}
+
+func isPhoneRejectionError(errText string) bool {
+	if strings.TrimSpace(errText) == "" {
+		return false
+	}
+	low := strings.ToLower(errText)
+	for _, kw := range []string{
+		"phone number", "maximum number of accounts", "already linked", "unsupported",
+		"different number", "invalid number", "invalid phone", "not supported", "voip",
+		"手机号", "号码", "已达上限", "已被使用", "不支持", "无效", "换一个",
+	} {
+		if strings.Contains(low, kw) || strings.Contains(errText, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *codexAutomationManager) driveOAuthLoginUntilCallback(
 	ctx context.Context,
 	s *Server,
@@ -1663,9 +1930,10 @@ func (m *codexAutomationManager) driveOAuthLoginUntilCallback(
 	job *codexJob,
 	idx int,
 	acc GPTAccountInput,
+	req codexJobRequest,
 	redirectURI string,
 ) (string, error) {
-	return m.driveLoginLoop(ctx, s, ep, sess, listener, job, idx, acc, redirectURI, false)
+	return m.driveLoginLoop(ctx, s, ep, sess, listener, job, idx, acc, req, redirectURI, false)
 }
 
 func (m *codexAutomationManager) driveLoginLoop(
@@ -1677,6 +1945,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 	job *codexJob,
 	idx int,
 	acc GPTAccountInput,
+	req codexJobRequest,
 	redirectURI string,
 	stopOnChatGPTReady bool,
 ) (string, error) {
@@ -1689,6 +1958,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 	switchPasswordClicked := false
 	switchCodeClicked := false
 	totpAttempts := 0
+	var lastTOTPSubmitAt time.Time
 	consentClicks := 0
 	humanNotified := false
 	codePrompted := false
@@ -1697,11 +1967,45 @@ func (m *codexAutomationManager) driveLoginLoop(
 	usedEmailCodes := make(map[string]bool)
 
 	var mailCfg codexMailConfig
+	var smsCfg codexSMSConfig
 	if s != nil && s.store != nil {
 		if mc, _, _, _, err := s.store.loadAllCodexIntegrations(ctx); err == nil {
 			mailCfg = mc
 		}
+		if req.SMSEnabled {
+			if sc, err := s.store.loadCodexSMSConfig(ctx); err == nil {
+				smsCfg = sc
+			}
+		}
 	}
+	if req.SMSEnabled {
+		smsCfg.Enabled = true
+		if strings.TrimSpace(req.SMSAPIKey) != "" {
+			smsCfg.APIKey = strings.TrimSpace(req.SMSAPIKey)
+		}
+		if strings.TrimSpace(req.SMSBaseURL) != "" {
+			smsCfg.BaseURL = normalizeSMSBaseURL(req.SMSBaseURL)
+		} else if smsCfg.BaseURL == "" {
+			smsCfg.BaseURL = defaultChataiSMSBaseURL
+		}
+		if strings.TrimSpace(req.SMSCountry) != "" {
+			smsCfg.Country = normalizeSMSCountry(req.SMSCountry)
+		} else if smsCfg.Country == "" {
+			smsCfg.Country = defaultChataiSMSCountry
+		}
+	} else {
+		smsCfg = codexSMSConfig{}
+	}
+	smsAutoReady := smsCfg.Enabled && smsCfg.APIKey != ""
+	smsPollInterval := ep.SMSPollInterval
+	if smsPollInterval <= 0 {
+		smsPollInterval = smsDefaultPollInterval
+	}
+	smsCodeTimeout := ep.SMSCodeWaitTimeout
+	if smsCodeTimeout <= 0 {
+		smsCodeTimeout = smsDefaultCodeTimeout
+	}
+
 	var mailPollCancel context.CancelFunc
 	mailCodeCh := make(chan string, 1)
 	stopMailPoll := func() {
@@ -1711,6 +2015,75 @@ func (m *codexAutomationManager) driveLoginLoop(
 		}
 	}
 	defer stopMailPoll()
+
+	var activeSMSOrder *smsOrder
+	smsPhoneAttempts := 0
+	smsPhoneSubmitted := false
+	smsPhoneTriggerClicks := 0
+	smsManualPhoneNotified := false
+	smsCodeSubmitted := false
+	var smsCodeSubmittedAt time.Time
+	var smsPollCancel context.CancelFunc
+	smsPollOrderID := ""
+	smsCodeCh := make(chan string, 1)
+	smsErrCh := make(chan error, 1)
+	stopSMSPoll := func() {
+		if smsPollCancel != nil {
+			smsPollCancel()
+			smsPollCancel = nil
+		}
+		smsPollOrderID = ""
+	}
+	startSMSPoll := func(ord *smsOrder) {
+		if ord == nil || ord.ActivationID == "" || !smsAutoReady {
+			return
+		}
+		if smsPollCancel != nil && smsPollOrderID == ord.ActivationID {
+			return
+		}
+		stopSMSPoll()
+		for {
+			select {
+			case <-smsCodeCh:
+			case <-smsErrCh:
+			default:
+				goto launchPoller
+			}
+		}
+	launchPoller:
+		pollCtx, pollCancel := context.WithCancel(ctx)
+		smsPollCancel = pollCancel
+		smsPollOrderID = ord.ActivationID
+		go func(pCtx context.Context, cfg codexSMSConfig, targetOrd *smsOrder) {
+			code, err := smsPollCode(pCtx, s.client, cfg, targetOrd, smsPollInterval, smsCodeTimeout, func(line string) {
+				job.addLog(acc.Email, line)
+			})
+			if err != nil {
+				if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+					return
+				}
+				select {
+				case smsErrCh <- err:
+				default:
+				}
+				return
+			}
+			select {
+			case smsCodeCh <- code:
+			default:
+			}
+		}(pollCtx, smsCfg, ord)
+	}
+	defer stopSMSPoll()
+	defer func() {
+		if activeSMSOrder != nil && !activeSMSOrder.Completed && activeSMSOrder.Status != "canceled" && smsAutoReady {
+			cancelCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_, _ = smsCancelOrder(cancelCtx, s.client, smsCfg, activeSMSOrder, func(line string) {
+				job.addLog(acc.Email, line)
+			})
+		}
+	}()
 
 	for {
 		if ctx.Err() != nil {
@@ -1813,7 +2186,103 @@ func (m *codexAutomationManager) driveLoginLoop(
 				strings.Contains(st.ErrorText, "电子邮件地址或密码不正确") {
 				return "", errors.New("上游登录拒绝：邮箱或密码不正确")
 			}
-			job.addLog(acc.Email, "页面返回验证提示: "+sanitizeUpstreamMessage(st.ErrorText, acc.Password, acc.TOTPSecret))
+			job.addLog(acc.Email, "页面返回验证提示: "+sanitizeUpstreamMessage(st.ErrorText, acc.Password, acc.TOTPSecret, smsCfg.APIKey))
+		}
+
+		if st.HasPhoneTrigger && smsAutoReady && smsPhoneTriggerClicks < 2 {
+			smsPhoneTriggerClicks++
+			job.setAccountProgress(idx, 56)
+			job.setAccountState(idx, "running", "进入手机号验证页面", "", "running", "")
+			job.addLog(acc.Email, "[SMS] 检测到 OpenAI 提示手机号验证，正在点击进入短信验证")
+			_, _ = cdpClickButton(ctx, sess, []string{"send code via sms", "via sms", "verify phone", "verify your phone", "phone", "verify", "continue", "通过短信验证", "验证手机号", "手机验证", "继续"}, []string{`button[type="submit"]`})
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(400 * time.Millisecond):
+				continue
+			}
+		}
+
+		if st.HasPhone {
+			if !smsAutoReady {
+				if !smsManualPhoneNotified {
+					smsManualPhoneNotified = true
+					msg := "检测到 OpenAI 要求手机号验证（未勾选自动接码）：请在远程浏览器画面中手动完成验证，或勾选「自动手机号接码」并填写接码密钥"
+					job.setAccountState(idx, "waiting_human", "等待手机号验证", msg, "waiting_human", msg)
+					job.addLog(acc.Email, msg)
+				}
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(1 * time.Second):
+					continue
+				}
+			}
+
+			if smsPhoneSubmitted && isPhoneRejectionError(st.ErrorText) {
+				stopSMSPoll()
+				job.addLog(acc.Email, "[SMS] 当前手机号被 OpenAI 拒绝（"+sanitizeUpstreamMessage(st.ErrorText, smsCfg.APIKey)+"），正在取消原号码并尝试换号...")
+				if activeSMSOrder != nil {
+					cancelCtx, cancelFn := context.WithTimeout(ctx, 10*time.Second)
+					_, _ = smsCancelOrder(cancelCtx, s.client, smsCfg, activeSMSOrder, func(line string) {
+						job.addLog(acc.Email, line)
+					})
+					cancelFn()
+					activeSMSOrder = nil
+				}
+				smsPhoneSubmitted = false
+				lastErr = ""
+			}
+
+			if !smsPhoneSubmitted {
+				if smsPhoneAttempts >= maxSMSPhoneAttempts {
+					return "", fmt.Errorf("自动手机号接码已连续更换 %d 个号码仍未成功，请稍后重试或切换接码渠道", maxSMSPhoneAttempts)
+				}
+				smsPhoneAttempts++
+				job.setAccountProgress(idx, 58)
+				job.setAccountState(idx, "running", fmt.Sprintf("自动获取接码手机号（第 %d/%d 次）", smsPhoneAttempts, maxSMSPhoneAttempts), "", "running", "")
+				order, reqErr := smsRequestNumber(ctx, s.client, smsCfg, func(line string) {
+					job.addLog(acc.Email, line)
+				})
+				if reqErr != nil {
+					return "", reqErr
+				}
+				activeSMSOrder = order
+				job.addLog(acc.Email, fmt.Sprintf("[SMS] 已获取美国手机号 %s（订单 %s），正在自动填入并发送短信验证码", maskPhoneForLog(order.Phone), order.ActivationID))
+				job.setAccountState(idx, "running", "填入手机号并发送短信验证码", "手机号 "+maskPhoneForLog(order.Phone), "running", "")
+
+				ok, fillErr := cdpFillPhoneNumber(ctx, sess, order.Phone)
+				if fillErr != nil || !ok {
+					return "", fmt.Errorf("填入手机号到页面失败: %v", fillErr)
+				}
+				clicked, _ := cdpClickButton(ctx, sess, []string{
+					"send code via sms", "via sms", "send sms", "send code", "text message",
+					"continue", "next", "verify", "submit",
+					"通过短信发送", "发送验证码", "获取验证码", "短信验证", "继续", "下一步",
+				}, []string{`button[type="submit"]`, `input[type="submit"]`})
+				if !clicked {
+					_ = sess.DispatchKeyInput(ctx, "Enter", "")
+				}
+				smsPhoneSubmitted = true
+				smsCodeSubmitted = false
+				// Pre-start SMS polling immediately upon submitting the phone number so polling overlaps with OpenAI's OTP page transition.
+				startSMSPoll(order)
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(450 * time.Millisecond):
+					continue
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+				continue
+			}
+		} else if smsManualPhoneNotified {
+			smsManualPhoneNotified = false
+			job.setAccountState(idx, "running", "手机号验证已完成，继续授权", "", "running", "")
 		}
 
 		if stopOnChatGPTReady && st.HasLoginButton {
@@ -1827,12 +2296,13 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 3500*time.Millisecond)) {
+		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 2200*time.Millisecond)) {
 			job.setAccountProgress(idx, 35)
 			job.setAccountState(idx, "running", "输入 GPT 邮箱", "", "running", "")
 			if !emailSubmitted {
 				ok, err := cdpFillInput(ctx, sess, []string{
-					`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input#email-input`,
+					`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input[autocomplete="email"]`, `input#email-input`,
+					`input[placeholder*="电子邮箱"]`, `input[placeholder*="邮箱"]`, `input[placeholder*="email" i]`, `input[aria-label*="电子邮箱"]`, `input[aria-label*="email" i]`,
 				}, acc.Email)
 				if err != nil || !ok {
 					goto loopSleep
@@ -1852,7 +2322,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
-				case <-time.After(1000 * time.Millisecond):
+				case <-time.After(500 * time.Millisecond):
 					continue
 				}
 			}
@@ -1868,12 +2338,12 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(900 * time.Millisecond):
+			case <-time.After(500 * time.Millisecond):
 				continue
 			}
 		}
 
-		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 3500*time.Millisecond)) {
+		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 2200*time.Millisecond)) {
 			job.setAccountProgress(idx, 50)
 			job.setAccountState(idx, "running", "输入 GPT 密码", "", "running", "")
 			if !passwordSubmitted {
@@ -1897,7 +2367,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(1000 * time.Millisecond):
+			case <-time.After(500 * time.Millisecond):
 				continue
 			}
 		}
@@ -1915,7 +2385,129 @@ func (m *codexAutomationManager) driveLoginLoop(
 		}
 
 		if st.HasCode {
-			if (st.IsTOTP || (!st.IsEmailCode && acc.TOTPSecret != "")) && acc.TOTPSecret != "" && totpAttempts < 3 {
+			isSMSStage := (st.IsSMSCode || (smsPhoneSubmitted && activeSMSOrder != nil && !st.IsTOTP && !st.IsEmailCode))
+			if isSMSStage && activeSMSOrder != nil && smsAutoReady && !smsCodeSubmitted {
+				if !codePrompted {
+					codePrompted = true
+					job.setAccountProgress(idx, 66)
+					job.drainInput()
+					job.setAwaitingInput(true)
+					msg := fmt.Sprintf("正在自动轮询接码平台获取短信验证码（%s），收到后自动回填（也可手动输入覆盖）", maskPhoneForLog(activeSMSOrder.Phone))
+					job.setAccountState(idx, "waiting_email_code", "等待自动短信接码", msg, "waiting_email_code", msg)
+					job.addLog(acc.Email, "[SMS] "+msg)
+
+					startSMSPoll(activeSMSOrder)
+				}
+				select {
+				case <-ctx.Done():
+					stopSMSPoll()
+					job.setAwaitingInput(false)
+					return "", ctx.Err()
+				case smsCode := <-smsCodeCh:
+					stopSMSPoll()
+					job.setAwaitingInput(false)
+					if smsCode != "" {
+						job.setAccountProgress(idx, 70)
+						job.setAccountState(idx, "running", "自动回填短信验证码", "", "running", "")
+						ok, err := cdpFillOTPCode(ctx, sess, smsCode)
+						if err == nil && ok {
+							smsCodeSubmitted = true
+							smsCodeSubmittedAt = time.Now()
+							smsPhoneSubmitted = false
+							job.addLog(acc.Email, "[SMS] 已收到并自动回填 6 位短信验证码，正在提交验证...")
+							clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "verify", "submit", "继续", "验证", "确认"}, []string{`button[type="submit"]`, `input[type="submit"]`})
+							if !clicked {
+								_ = sess.DispatchKeyInput(ctx, "Enter", "")
+							}
+							codePrompted = false
+							select {
+							case <-ctx.Done():
+								return "", ctx.Err()
+							case <-time.After(400 * time.Millisecond):
+							}
+						}
+					}
+				case smsErr := <-smsErrCh:
+					stopSMSPoll()
+					job.setAwaitingInput(false)
+					codePrompted = false
+					// If 60s elapsed without SMS code or order canceled, cancel/refund old order and switch to a new phone (up to 5 times).
+					if (errors.Is(smsErr, errSMSCodeTimeout) || errors.Is(smsErr, errSMSOrderCanceled)) && smsPhoneAttempts < maxSMSPhoneAttempts {
+						var lateCode string
+						if activeSMSOrder != nil {
+							cancelCtx, cancelFn := context.WithTimeout(ctx, 10*time.Second)
+							lateCode, _ = smsCancelOrder(cancelCtx, s.client, smsCfg, activeSMSOrder, func(line string) {
+								job.addLog(acc.Email, line)
+							})
+							cancelFn()
+						}
+						if lateCode != "" {
+							job.addLog(acc.Email, "[SMS] 换号瞬间收到 6 位短信验证码，直接回填提交")
+							if ok, err := cdpFillOTPCode(ctx, sess, lateCode); err == nil && ok {
+								smsCodeSubmitted = true
+								smsCodeSubmittedAt = time.Now()
+								smsPhoneSubmitted = false
+								_, _ = cdpClickButton(ctx, sess, []string{"continue", "verify", "submit", "继续", "验证", "确认"}, []string{`button[type="submit"]`, `input[type="submit"]`})
+								continue
+							}
+						}
+						job.addLog(acc.Email, fmt.Sprintf("[SMS] %v，准备自动更换新手机号（已尝试 %d/%d 次）", smsErr, smsPhoneAttempts, maxSMSPhoneAttempts))
+						activeSMSOrder = nil
+						smsPhoneSubmitted = false
+						smsCodeSubmitted = false
+						clickedBack, _ := cdpClickButton(ctx, sess, []string{
+							"change phone", "different phone", "edit phone", "change number", "back", "go back",
+							"更换手机号", "修改手机号", "换一个号码", "返回",
+						}, []string{`a[href*="phone"]`, `button[aria-label*="back" i]`})
+						if !clickedBack {
+							_ = sess.EvalJSON(ctx, `(() => { window.history.back(); return true; })()`, nil)
+						}
+						select {
+						case <-ctx.Done():
+							return "", ctx.Err()
+						case <-time.After(500 * time.Millisecond):
+						}
+						continue
+					}
+					return "", fmt.Errorf("自动获取短信验证码失败: %w", smsErr)
+				case manualCode := <-job.inputCh:
+					stopSMSPoll()
+					job.setAwaitingInput(false)
+					if manualCode != "" {
+						job.setAccountState(idx, "running", "提交手动输入的短信验证码", "", "running", "")
+						ok, err := cdpFillOTPCode(ctx, sess, manualCode)
+						if err == nil && ok {
+							smsCodeSubmitted = true
+							smsCodeSubmittedAt = time.Now()
+							smsPhoneSubmitted = false
+							job.addLog(acc.Email, "[SMS] 已填入用户手动提交的短信验证码")
+							_, _ = cdpClickButton(ctx, sess, []string{"continue", "verify", "submit", "继续", "验证", "确认"}, []string{`button[type="submit"]`})
+							codePrompted = false
+						}
+					}
+				case <-time.After(200 * time.Millisecond):
+				}
+				continue
+			}
+
+			if isSMSStage && smsCodeSubmitted && time.Since(smsCodeSubmittedAt) < 6*time.Second {
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(250 * time.Millisecond):
+				}
+				continue
+			}
+
+			if (st.IsTOTP || (!st.IsEmailCode && !isSMSStage && acc.TOTPSecret != "")) && acc.TOTPSecret != "" && totpAttempts < 3 {
+				if totpAttempts > 0 && st.ErrorText == "" && time.Since(lastTOTPSubmitAt) < 6*time.Second {
+					select {
+					case <-ctx.Done():
+						return "", ctx.Err()
+					case <-time.After(250 * time.Millisecond):
+						continue
+					}
+				}
 				job.setAccountProgress(idx, 62)
 				job.setAccountState(idx, "running", "生成并填写 2FA 验证码", "", "running", "")
 				code, err := job.nextTOTPCode(ctx, acc.TOTPSecret)
@@ -1923,17 +2515,15 @@ func (m *codexAutomationManager) driveLoginLoop(
 					return "", fmt.Errorf("生成 2FA 验证码失败: %w", err)
 				}
 				totpAttempts++
-				ok, err := cdpFillInput(ctx, sess, []string{
-					`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
-					`input[id*="code" i]`, `input[id*="otp" i]`, `input[aria-label*="code" i]`, `input[aria-label*="验证" i]`,
-				}, code)
+				ok, err := cdpFillOTPCode(ctx, sess, code)
 				if err == nil && ok {
+					lastTOTPSubmitAt = time.Now()
 					job.addLog(acc.Email, fmt.Sprintf("已自动填写 6 位 2FA 验证码（第 %d 次）", totpAttempts))
 					_, _ = cdpClickButton(ctx, sess, []string{"continue", "verify", "submit", "继续", "验证", "确认"}, []string{`button[type="submit"]`, `input[type="submit"]`})
 					select {
 					case <-ctx.Done():
 						return "", ctx.Err()
-					case <-time.After(1100 * time.Millisecond):
+					case <-time.After(500 * time.Millisecond):
 						continue
 					}
 				}
@@ -1943,8 +2533,11 @@ func (m *codexAutomationManager) driveLoginLoop(
 					job.setAccountProgress(idx, 58)
 					job.drainInput()
 					job.setAwaitingInput(true)
-					autoMail := mailConfigMatchesEmail(mailCfg, acc.Email)
+					autoMail := !isSMSStage && mailConfigMatchesEmail(mailCfg, acc.Email)
 					msg := "OpenAI 要求输入邮箱或一次性验证码：可在下方输入验证码提交，或直接打开实时浏览器画面填写"
+					if isSMSStage {
+						msg = "OpenAI 要求输入手机短信验证码：可在下方输入验证码提交，或直接打开实时浏览器画面填写"
+					}
 					if autoMail {
 						msg = "正在自动轮询邮箱 API 获取 6 位验证码（也可在下方手动输入立即提交）"
 						stopMailPoll()
@@ -1966,7 +2559,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 							}
 						}(pollCtx, mailCfg, acc.Email, skipCopy)
 					}
-					job.setAccountState(idx, "waiting_email_code", "等待邮箱验证码", msg, "waiting_email_code", msg)
+					job.setAccountState(idx, "waiting_email_code", "等待验证码", msg, "waiting_email_code", msg)
 					job.addLog(acc.Email, msg)
 				}
 				select {
@@ -1980,10 +2573,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 					if autoCode != "" {
 						usedEmailCodes[autoCode] = true
 						job.setAccountState(idx, "running", "提交邮箱 API 验证码", "", "running", "")
-						ok, err := cdpFillInput(ctx, sess, []string{
-							`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
-							`input[id*="code" i]`, `input[id*="otp" i]`, `input[aria-label*="code" i]`, `input[aria-label*="验证" i]`,
-						}, autoCode)
+						ok, err := cdpFillOTPCode(ctx, sess, autoCode)
 						if err == nil && ok {
 							job.addLog(acc.Email, "已自动填入邮箱 API 验证码并提交")
 							_, _ = cdpClickButton(ctx, sess, []string{"continue", "verify", "继续", "验证"}, []string{`button[type="submit"]`})
@@ -1996,22 +2586,20 @@ func (m *codexAutomationManager) driveLoginLoop(
 					if manualCode != "" {
 						usedEmailCodes[manualCode] = true
 						job.setAccountState(idx, "running", "提交输入的验证码", "", "running", "")
-						ok, err := cdpFillInput(ctx, sess, []string{
-							`input[name="code"]`, `input[autocomplete="one-time-code"]`, `input[inputmode="numeric"]`,
-							`input[id*="code" i]`, `input[id*="otp" i]`, `input[aria-label*="code" i]`, `input[aria-label*="验证" i]`,
-						}, manualCode)
+						ok, err := cdpFillOTPCode(ctx, sess, manualCode)
 						if err == nil && ok {
 							job.addLog(acc.Email, "已填写用户提交的验证码")
 							_, _ = cdpClickButton(ctx, sess, []string{"continue", "verify", "继续", "验证"}, []string{`button[type="submit"]`})
 							codePrompted = false
 						}
 					}
-				case <-time.After(800 * time.Millisecond):
+				case <-time.After(250 * time.Millisecond):
 				}
 				continue
 			}
 		} else if codePrompted {
 			stopMailPoll()
+			stopSMSPoll()
 			codePrompted = false
 			job.setAwaitingInput(false)
 		}
@@ -2025,7 +2613,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(900 * time.Millisecond):
+			case <-time.After(450 * time.Millisecond):
 				continue
 			}
 		}
@@ -2035,7 +2623,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 		case <-ctx.Done():
 			job.setAwaitingInput(false)
 			return "", ctx.Err()
-		case <-time.After(450 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
@@ -2045,6 +2633,8 @@ type mfaPageState struct {
 	ReadyState          string `json:"readyState"`
 	StaleMarker         string `json:"staleMarker"`
 	IsSecurityPage      bool   `json:"isSecurityPage"`
+	IsSecuritySubView   bool   `json:"isSecuritySubView"`
+	IsLoginPage         bool   `json:"isLoginPage"`
 	HasHumanChallenge   bool   `json:"hasHumanChallenge"`
 	HasMFASwitch        bool   `json:"hasMFASwitch"`
 	MFASwitchOn         bool   `json:"mfaSwitchOn"`
@@ -2052,6 +2642,8 @@ type mfaPageState struct {
 	HasSettingsMenuItem bool   `json:"hasSettingsMenuItem"`
 	HasProfileButton    bool   `json:"hasProfileButton"`
 	HasEnrollModal      bool   `json:"hasEnrollModal"`
+	HasEnrollIntroBtn   bool   `json:"hasEnrollIntroBtn"`
+	HasEnrollNextBtn    bool   `json:"hasEnrollNextBtn"`
 	HasDisableButton    bool   `json:"hasDisableButton"`
 	HasEnableButton     bool   `json:"hasEnableButton"`
 	HasRevealSecretBtn  bool   `json:"hasRevealSecretBtn"`
@@ -2061,6 +2653,8 @@ type mfaPageState struct {
 	HasDoneButton       bool   `json:"hasDoneButton"`
 	RecoveryCode        string `json:"recoveryCode"`
 	ErrorText           string `json:"errorText"`
+	DialogSnippet       string `json:"dialogSnippet"`
+	ButtonsSnippet      string `json:"buttonsSnippet"`
 }
 
 const jsMFAContextHelper = `
@@ -2075,7 +2669,7 @@ const jsMFAContextHelper = `
   const mfaKeywordRe = /multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证|身份验证器|验证器应用/i;
   const mfaTestIdRe = /mfa|2fa|totp|two-?factor|multi-?factor|authenticator/i;
   const mfaDisabledTextRe = /\b(not configured|not enabled|disabled|turned off)\b|未配置|未开启|未启用|已关闭/i;
-  const nonTotpMethodRe = /\b(sms|text\s*message|phone\s*number|passkey|webauthn)\b|短信|手机号|通行密钥/i;
+  const nonTotpMethodRe = /\b(sms|text\s*message|phone\s*number|passkey|webauthn|active\s*sessions?|login\s*sessions?|security\s*history|log\s*out|sign\s*out|account\s*pin|password)\b|短信|手机号|通行密钥|活动会话|登录会话|安全历史|退出登录|全部登出|PIN\s*码|登录密码/i;
   const multiItemContainerTags = new Set(['DL', 'UL', 'OL', 'TABLE', 'TBODY', 'THEAD', 'TFOOT', 'MAIN', 'BODY', 'HTML']);
   const multiItemRoles = new Set(['list', 'grid', 'table', 'menu', 'menubar', 'tablist', 'radiogroup']);
 
@@ -2260,16 +2854,25 @@ const jsInspectMFAPage = `(() => {
     bodyText.includes('请确认您是真人')
   );
 
+  const lowerUrlEarly = String(url || '').toLowerCase();
+  const isSecuritySubView = Boolean(
+    (lowerUrlEarly.includes('/settings/security') && lowerUrlEarly.includes('view=')) ||
+    Array.from(document.querySelectorAll('h1, h2, h3, [role="heading"]')).filter(isVisible).some(h => {
+      const ht = (h.innerText || '').trim();
+      return /^(活动会话|安全历史记录|active sessions|security history)$/i.test(ht);
+    })
+  );
+
   const buttons = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(isVisible);
   const switches = Array.from(document.querySelectorAll('[role="switch"], input[type="checkbox"]')).filter(isVisible);
-  const mfaSwitch = switches.find(sw => isInMFAContext(sw, false)) || null;
+  const mfaSwitch = isSecuritySubView ? null : (switches.find(sw => isInMFAContext(sw, false)) || null);
   const hasMFASwitch = Boolean(mfaSwitch);
   const mfaSwitchOn = hasMFASwitch ? isSwitchOn(mfaSwitch) : false;
 
   const securityHeadingRe = /^(security|安全|安全设置|账号安全与登录|账户安全与登录|安全与登录|security\s*&\s*login)$|multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证|账号安全|账户安全/i;
   const hasVisibleSecurityPanel = Array.from(document.querySelectorAll('[data-testid*="security" i], [data-testid*="mfa" i], [data-testid*="2fa" i]')).some(isVisible);
   const hasVisibleSecurityHeading = Array.from(document.querySelectorAll('h1, h2, h3, h4, [role="heading"]')).filter(isVisible).some(h => securityHeadingRe.test((h.innerText || '').trim()));
-  const isSecurityPage = hasVisibleSecurityPanel || hasVisibleSecurityHeading || hasMFASwitch;
+  const isSecurityPage = !isSecuritySubView && (hasVisibleSecurityPanel || hasVisibleSecurityHeading || hasMFASwitch);
 
   // Locate topmost visible dialog (e.g. "移除验证器应用" or "关联验证器应用" stacked over Settings modal).
   const visibleDialogs = Array.from(document.querySelectorAll('[role="alertdialog"], [role="dialog"]')).filter(isVisible);
@@ -2284,7 +2887,7 @@ const jsInspectMFAPage = `(() => {
   }
   const activeDialogText = activeDialog ? ((activeDialog.innerText || '').trim()) : '';
   const activeDialogLower = activeDialogText.toLowerCase();
-  const activeDialogButtons = activeDialog ? Array.from(activeDialog.querySelectorAll('button, [role="button"], a')).filter(isVisible) : [];
+  const activeDialogButtons = activeDialog ? Array.from(activeDialog.querySelectorAll('button, [role="button"], [role="tab"], a')).filter(isVisible) : [];
 
   const hasTextDisableButton = buttons.some(b => {
     if (b.getAttribute('role') === 'switch') return false;
@@ -2312,12 +2915,12 @@ const jsInspectMFAPage = `(() => {
       raw === '开启' || raw === '启用' || raw === '添加' || raw === '设置';
   });
 
-  const hasDisableButton = (hasMFASwitch && mfaSwitchOn) || hasTextDisableButton;
-  const hasEnableButton = (hasMFASwitch && !mfaSwitchOn) || hasTextEnableButton;
+  const hasDisableButton = !isSecuritySubView && ((hasMFASwitch && mfaSwitchOn) || hasTextDisableButton);
+  const hasEnableButton = !isSecuritySubView && ((hasMFASwitch && !mfaSwitchOn) || hasTextEnableButton);
 
   const isRemoveModal = Boolean(
     activeDialog &&
-    /移除验证器|删除验证器|停用验证器|关闭两步验证|remove authenticator|delete authenticator|disable two-?factor|disable multi-?factor|turn off/i.test(activeDialogText) &&
+    /移除验证器|删除验证器|停用验证器|关闭两步验证|要移除身份验证方式|移除身份验证方式|移除此验证方式|无法再使用此方式登录|remove authenticator|delete authenticator|remove authentication method|remove verification method|remove this method|no longer be able to use this method|disable two-?factor|disable multi-?factor|turn off/i.test(activeDialogText) &&
     !/关联验证器|link authenticator|set up authenticator|输入\s*6\s*位验证码|6-?digit/i.test(activeDialogText)
   );
 
@@ -2348,16 +2951,16 @@ const jsInspectMFAPage = `(() => {
   }
   const extractBase32FromText = raw => {
     const trimmed = String(raw || '').trim();
-    if (!trimmed || trimmed.length > 96) return '';
+    if (!trimmed || trimmed.length > 120) return '';
     if (trimmed.toLowerCase().startsWith('otpauth://')) return trimmed;
-    if (!/^[A-Z2-7\s-]+$/.test(trimmed)) return '';
-    const compact = trimmed.replace(/[\s-]/g, '');
+    if (!/^[A-Za-z2-7\s-]+$/.test(trimmed)) return '';
+    const compact = trimmed.replace(/[\s-]+/g, '').toUpperCase();
     if (!/^[A-Z2-7]{16,64}$/.test(compact)) return '';
-    if (/[2-7]/.test(compact) || compact.length >= 24) return compact;
+    if (/[2-7]/.test(compact) || compact.length >= 26) return compact;
     return '';
   };
   if (!secretCandidate) {
-    const secretNodes = Array.from(document.querySelectorAll('[data-testid*="secret" i], [data-totp-secret], code, pre, kbd, [class*="secret" i], [class*="mono" i]')).filter(isVisible);
+    const secretNodes = Array.from(document.querySelectorAll('[data-testid*="secret" i], [data-totp-secret], code, pre, kbd, input[readonly], textarea[readonly], [class*="secret" i], [class*="mono" i]')).filter(isVisible);
     for (const node of secretNodes) {
       const val = (node.getAttribute('data-totp-secret') || node.value || node.innerText || '').trim();
       const hit = extractBase32FromText(val);
@@ -2368,9 +2971,9 @@ const jsInspectMFAPage = `(() => {
     }
   }
   if (!secretCandidate && activeDialog) {
-    const dialogNodes = Array.from(activeDialog.querySelectorAll('div, span, p, strong, b, code, pre, input[readonly]')).filter(isVisible);
+    const dialogNodes = Array.from(activeDialog.querySelectorAll('div, span, p, strong, b, code, pre, kbd, input, textarea')).filter(isVisible);
     for (const node of dialogNodes) {
-      if (node.children && node.children.length > 1) continue;
+      if (node.children && node.children.length > 2) continue;
       const val = (node.getAttribute('data-totp-secret') || node.value || node.innerText || '').trim();
       const hit = extractBase32FromText(val);
       if (hit) {
@@ -2379,20 +2982,46 @@ const jsInspectMFAPage = `(() => {
       }
     }
   }
+  if (!secretCandidate && activeDialogText) {
+    const lines = activeDialogText.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    for (let i = 0; i < lines.length; i++) {
+      // Check two consecutive wrapped Base32 lines first (e.g. 22 chars + 10 chars = 32-char secret).
+      if (i + 1 < lines.length && /^[A-Za-z2-7\s-]{6,}$/.test(lines[i]) && /^[A-Za-z2-7\s-]{6,}$/.test(lines[i + 1])) {
+        const joined = extractBase32FromText(lines[i] + lines[i + 1]);
+        if (joined) {
+          secretCandidate = joined;
+          break;
+        }
+      }
+      const hit = extractBase32FromText(lines[i]);
+      if (hit) {
+        secretCandidate = hit;
+        break;
+      }
+    }
+  }
 
-  // Only click "reveal manual key" when the Base32 secret is NOT yet displayed (never click "复制密钥" or "改用显示二维码").
-  const hasRevealSecretBtn = !secretCandidate && buttons.some(b => {
+  // Only click "reveal manual key" / "密钥" tab when the Base32 secret is NOT yet displayed.
+  const revealCandidates = activeDialog ? activeDialogButtons : buttons;
+  const hasRevealSecretBtn = !secretCandidate && revealCandidates.some(b => {
     const raw = txtOf(b);
     const t = raw.toLowerCase();
-    if (raw.includes('二维码') || raw.includes('复制密钥') || t.includes('qr code') || t.includes('copy key')) {
+    if (b.getAttribute('aria-selected') === 'true' || b.getAttribute('data-state') === 'active') {
+      return false;
+    }
+    if (raw.includes('二维码') && !raw.includes('无法扫描') && !raw.includes('无法扫码')) {
+      return false;
+    }
+    if (raw.includes('复制密钥') || raw === '复制' || (t.includes('qr code') && !t.includes("can't scan") && !t.includes('trouble scanning')) || t.includes('copy key') || t === 'copy') {
       return false;
     }
     return b.getAttribute('data-testid') === 'mfa-reveal-secret' ||
+      raw === '密钥' || t === 'key' || t === 'setup key' ||
       t.includes('trouble scanning') || t.includes("can't scan") || t.includes('enter code manually') ||
       t.includes('enter key manually') || t.includes('enter setup key') || t.includes('use setup key') ||
-      t.includes('show key') || t.includes('manual') ||
+      t.includes('show key') || t.includes('show secret') || t.includes('manual') ||
       raw.includes('无法扫描') || raw.includes('无法扫码') || raw.includes('手动输入') || raw.includes('手动设置') ||
-      raw.includes('改用密钥') || raw.includes('显示密钥') || raw.includes('获取密钥') || raw.includes('查看密钥') || raw.includes('使用密钥');
+      raw.includes('改用密钥') || raw.includes('显示密钥') || raw.includes('获取密钥') || raw.includes('查看密钥') || raw.includes('使用密钥') || raw.includes('设置密钥');
   });
 
   let recoveryCode = '';
@@ -2401,17 +3030,38 @@ const jsInspectMFAPage = `(() => {
     recoveryCode = (recNode.getAttribute('data-recovery-code') || recNode.innerText || '').trim();
   }
 
-  const codeSelector = 'input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[data-testid*="mfa-code" i], input[placeholder*="验证码"], input[placeholder*="6 位"], input[placeholder*="6-digit" i], input[placeholder*="code" i], input[aria-label*="验证码"], input[aria-label*="code" i]';
+  const codeSelector = 'input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[data-testid*="mfa-code" i], input[placeholder="000000"], input[placeholder*="000"], input[placeholder*="验证码"], input[placeholder*="6 位"], input[placeholder*="6-digit" i], input[placeholder*="code" i], input[aria-label*="验证码"], input[aria-label*="code" i]';
   let codeEl = (activeDialog ? Array.from(activeDialog.querySelectorAll(codeSelector)).find(isVisible) : null) ||
     Array.from(document.querySelectorAll(codeSelector)).find(isVisible) || null;
-  if (!codeEl && activeDialog && /关联验证器|验证器应用|authenticator|6\s*位|6-?digit|验证码|verification code/i.test(activeDialogText)) {
+  if (!codeEl && activeDialog && /关联验证器|验证器应用|输入验证码|authenticator|6\s*位|6-?digit|验证码|verification code/i.test(activeDialogText)) {
     codeEl = Array.from(activeDialog.querySelectorAll('input[type="text"], input[type="tel"], input[type="number"], input:not([type])')).find(el => isVisible(el) && !el.readOnly && !el.disabled) || null;
   }
 
   const hasEnrollModal = Boolean(
     activeDialog &&
-    (/关联验证器|设置验证器|link authenticator|set up authenticator|输入\s*6\s*位验证码|6-?digit/i.test(activeDialogText) ||
-      (Boolean(secretCandidate) && Boolean(codeEl)))
+    (/设置身份验证器应用|将账户添加到应用中|输入验证码|关联验证器|设置验证器|add account to app|link authenticator|set up authenticator|enter verification code|输入\s*6\s*位验证码|6-?digit/i.test(activeDialogText) ||
+      (Boolean(secretCandidate) && (Boolean(codeEl) || activeDialogButtons.some(b => txtOf(b) === '继续' || txtOf(b).toLowerCase() === 'continue'))))
+  );
+  const hasDialogContinueBtn = Boolean(activeDialog) && activeDialogButtons.some(b => {
+    const raw = txtOf(b);
+    const t = raw.toLowerCase();
+    return raw === '继续' || raw === '下一步' || t === 'continue' || t === 'next';
+  });
+  const hasEnrollIntroBtn = Boolean(
+    activeDialog &&
+    !codeEl &&
+    !secretCandidate &&
+    !hasRevealSecretBtn &&
+    hasDialogContinueBtn &&
+    /设置身份验证器应用|set up authenticator|apple\s*密码|google\s*身份验证器|microsoft\s*authenticator|authenticator app/i.test(activeDialogText) &&
+    !/将账户添加到应用中|add account to app|二维码|qr\s*code|移除/i.test(activeDialogText)
+  );
+  const hasEnrollNextBtn = Boolean(
+    activeDialog &&
+    !codeEl &&
+    Boolean(secretCandidate) &&
+    hasDialogContinueBtn &&
+    /将账户添加到应用中|add account to app|设置密钥|setup key|密钥/i.test(activeDialogText)
   );
 
   // Settings navigation helpers when ChatGPT lands on main screen or another Settings tab.
@@ -2427,9 +3077,40 @@ const jsInspectMFAPage = `(() => {
     const t = raw.toLowerCase();
     return raw === '设置' || t === 'settings';
   });
-  const hasProfileButton = Boolean(
-    Array.from(document.querySelectorAll('[data-testid="profile-button"], [data-testid="accounts-profile-button"], button[aria-label*="profile" i], button[aria-label*="account" i], button[aria-label*="个人资料"], button[aria-label*="账号"], button[aria-label*="账户"]')).find(isVisible)
+  const findSidebarProfileBtn = () => {
+    if (String(window.location.pathname || '').toLowerCase().startsWith('/settings')) return null;
+    const direct = Array.from(document.querySelectorAll('[data-testid="profile-button"], [data-testid="accounts-profile-button"], [data-testid*="profile" i], [data-testid*="user-menu" i], button[aria-label*="profile" i], button[aria-label*="account" i], button[aria-label*="个人资料"], button[aria-label*="账号"], button[aria-label*="账户"], [role="button"][aria-label*="profile" i], [role="button"][aria-label*="account" i], [role="button"][aria-label*="账号"], [role="button"][aria-label*="账户"]')).find(isVisible);
+    if (direct) return direct;
+    const navBtns = Array.from(document.querySelectorAll('nav button, nav [role="button"], nav [aria-haspopup="menu"], aside button, aside [role="button"], aside [aria-haspopup="menu"], [data-testid*="sidebar" i] button, [data-testid*="sidebar" i] [role="button"]')).filter(isVisible);
+    let bottomBtn = null;
+    let bestScore = -1;
+    for (const b of navBtns) {
+      const r = b.getBoundingClientRect();
+      if (r.left < 320 && r.bottom >= window.innerHeight - 160) {
+        const isTinyIcon = r.width <= 28 && r.height <= 28;
+        const score = r.bottom + (isTinyIcon ? -80 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          bottomBtn = b;
+        }
+      }
+    }
+    return bottomBtn;
+  };
+  const hasProfileButton = Boolean(findSidebarProfileBtn());
+  const hasAuthEmailOrPassword = Boolean(
+    Array.from(document.querySelectorAll('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input[autocomplete="email"], input#email-input, input[placeholder*="电子邮箱"], input[placeholder*="邮箱"], input[placeholder*="email" i], input[type="password"], input[name="password"]')).find(isVisible)
   );
+  const lowerUrl = String(url || '').toLowerCase();
+  const isLoginUrl =
+    lowerUrl.includes('/auth/login') ||
+    lowerUrl.includes('auth.openai.com') ||
+    lowerUrl.includes('auth0.openai.com') ||
+    lowerUrl.includes('/u/login') ||
+    lowerUrl.includes('/log-in');
+  const hasLoginHeading = Array.from(document.querySelectorAll('h1, h2, h3, [role="heading"]')).filter(isVisible)
+    .some(h => /登录或注册|log in or sign up|welcome back|欢迎回来/i.test((h.innerText || '').trim()));
+  const isLoginPage = !isSecurityPage && (isLoginUrl || hasAuthEmailOrPassword || hasLoginHeading);
 
   let errorText = '';
   const errNodes = Array.from(document.querySelectorAll('[role="alert"], [data-error="true"], .error-message, [class*="error" i]')).filter(isVisible);
@@ -2441,11 +3122,22 @@ const jsInspectMFAPage = `(() => {
     }
   }
 
+  const dialogSnippet = activeDialogText
+    ? activeDialogText.replace(/\s+/g, ' ').replace(/[A-Za-z2-7]{16,}/g, '[KEY]').slice(0, 140)
+    : '';
+  const buttonsSnippet = (activeDialog ? activeDialogButtons : buttons)
+    .map(b => txtOf(b).replace(/\s+/g, ' '))
+    .filter(t => t && t.length <= 28)
+    .slice(0, 8)
+    .join(' | ');
+
   return {
     url,
     readyState: String(document.readyState || ''),
     staleMarker: typeof window.__sakura_recheck_stale === 'string' ? window.__sakura_recheck_stale : '',
     isSecurityPage,
+    isSecuritySubView,
+    isLoginPage,
     hasHumanChallenge,
     hasMFASwitch,
     mfaSwitchOn,
@@ -2453,6 +3145,8 @@ const jsInspectMFAPage = `(() => {
     hasSettingsMenuItem,
     hasProfileButton,
     hasEnrollModal,
+    hasEnrollIntroBtn,
+    hasEnrollNextBtn,
     hasDisableButton,
     hasEnableButton,
     hasRevealSecretBtn,
@@ -2461,7 +3155,9 @@ const jsInspectMFAPage = `(() => {
     hasConfirmDisable,
     hasDoneButton,
     recoveryCode,
-    errorText
+    errorText,
+    dialogSnippet,
+    buttonsSnippet
   };
 })()`
 
@@ -2474,6 +3170,47 @@ func cdpToggleMFASwitch(ctx context.Context, sess *cdpSession, expectCurrentlyOn
 		const expectOn = ` + wantOn + `;
 		const switches = Array.from(document.querySelectorAll('[role="switch"], input[type="checkbox"]')).filter(isVisible);
 		const target = switches.find(sw => isInMFAContext(sw, false) && isSwitchOn(sw) === expectOn);
+		if (!target) return false;
+		target.scrollIntoView({ block: 'center', inline: 'center' });
+		if (typeof target.focus === 'function') target.focus();
+		target.click();
+		return true;
+	})()`
+	var clicked bool
+	err := sess.EvalJSON(ctx, js, &clicked)
+	return clicked, err
+}
+
+// cdpClickMFAActionButton strictly clicks ONLY a button that passes isInMFAContext (Authenticator / 2FA row),
+// preventing generic text matching from ever clicking unrelated Security sub-pages like "活动会话" (?view=sessions).
+func cdpClickMFAActionButton(ctx context.Context, sess *cdpSession, enableMode bool) (bool, error) {
+	modeJS := "false"
+	if enableMode {
+		modeJS = "true"
+	}
+	js := `(() => {` + jsMFAContextHelper + `
+		const enableMode = ` + modeJS + `;
+		const buttons = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(isVisible);
+		const target = buttons.find(b => {
+			if (b.getAttribute('role') === 'switch') return false;
+			if (!isInMFAContext(b, !enableMode)) return false;
+			const raw = txtOf(b);
+			const t = raw.toLowerCase();
+			if (enableMode) {
+				return b.getAttribute('data-testid') === 'mfa-enable-button' ||
+					t === 'enable' || t === 'turn on' || t === 'set up' || t === 'add' || t === 'configure' ||
+					t.includes('enable mfa') || t.includes('enable two-factor') || t.includes('enable multi-factor') ||
+					t.includes('add authenticator') || t.includes('set up authenticator') ||
+					raw.includes('开启两步验证') || raw.includes('添加验证器') || raw.includes('重新添加') || raw.includes('设置两步验证') ||
+					raw === '开启' || raw === '启用' || raw === '添加' || raw === '设置';
+			}
+			return b.getAttribute('data-testid') === 'mfa-disable-button' ||
+				t === 'turn off' || t === 'disable' || t === 'delete' || t === 'remove' ||
+				t.includes('turn off mfa') || t.includes('disable mfa') || t.includes('delete mfa') || t.includes('remove mfa') ||
+				t.includes('disable two-factor') || t.includes('disable multi-factor') || t.includes('remove authenticator') ||
+				raw.includes('关闭两步验证') || raw.includes('删除两步验证') || raw.includes('移除验证器') || raw.includes('删除验证器') ||
+				raw === '关闭' || raw === '停用' || raw === '删除' || raw === '移除' || raw === '解绑';
+		});
 		if (!target) return false;
 		target.scrollIntoView({ block: 'center', inline: 'center' });
 		if (typeof target.focus === 'function') target.focus();
@@ -2509,7 +3246,7 @@ func cdpClickDialogButton(ctx context.Context, sess *cdpSession, textMatches []s
 		if (!root) return false;
 		const texts = %s.map(s => s.toLowerCase());
 		const selectors = %s;
-		const candidates = Array.from(root.querySelectorAll('button, input[type="submit"], [role="button"], a')).filter(isVisible);
+		const candidates = Array.from(root.querySelectorAll('button, input[type="submit"], [role="button"], [role="tab"], a')).filter(isVisible);
 		const textOf = el => ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim().toLowerCase();
 		let chosen = null;
 		for (const want of texts) {
@@ -2546,6 +3283,262 @@ func cdpClickDialogButton(ctx context.Context, sess *cdpSession, textMatches []s
 	return cdpClickButton(ctx, sess, textMatches, cssSelectors)
 }
 
+// cdpDismissChatGPTPopups safely dismisses new-account onboarding, welcome, tips, promo, and cookie
+// popups on chatgpt.com while strictly preserving the real Settings modal and any 2FA/MFA dialogs.
+func cdpDismissChatGPTPopups(ctx context.Context, sess *cdpSession) (string, error) {
+	js := `(() => {
+		const isVisible = el => {
+			if (!el || el.disabled) return false;
+			const st = window.getComputedStyle(el);
+			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		const textOf = el => ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim();
+
+		// Never touch Settings modal, user profile menu, or any MFA / Authenticator / Verification dialog.
+		const protectedRe = /authenticator|two-?factor|multi-?factor|recovery code|authentication method|verification method|add account to app|enter verification code|验证器|两步验证|多因素|多重验证|身份验证方式|无法再使用此方式登录|设置身份验证器应用|将账户添加到应用中|输入验证码|Apple\s*密码|恢复代码|账号安全与登录|账户安全与登录|security\s*&\s*login/i;
+		const isSettingsOrMFADialog = d => {
+			const txt = (d.innerText || '').trim();
+			if (protectedRe.test(txt)) return true;
+			if (txt.length < 320 && ((/设置/.test(txt) && /退出登录|注销|帮助|升级/.test(txt)) || (/\bsettings\b/i.test(txt) && /\blog\s*out\b/i.test(txt)))) {
+				return true;
+			}
+			const tabs = Array.from(d.querySelectorAll('[role="tab"], [role="tablist"], nav button')).filter(isVisible);
+			if (tabs.length >= 3 && tabs.some(t => /^(general|security|account|data controls|personalization|常规|安全|安全与登录|账号|账户|账号安全与登录|数据控制|个性化)$/i.test(textOf(t)))) {
+				return true;
+			}
+			return false;
+		};
+
+		const exactTexts = [
+			'skip', 'skip for now', 'maybe later', 'maybe next time', 'not now', 'later', 'no thanks', 'no, thanks', 'dismiss', 'close',
+			"okay, let's go", "ok, let's go", "let's go", 'got it', 'start chatting', 'continue without', 'continue to chatgpt', 'stay on free',
+			'stay logged in', 'accept all', 'accept', 'reject non-essential', 'reject all', 'remind me later',
+			'跳过', '跳过引导', '暂时跳过', '完成引导', '稍后再说', '稍后', '以后再说', '以后', '暂不', '暂不升级', '暂不需要', '不用了', '不了', '不了，谢谢', '不再提示',
+			'关闭', '知道了', '我知道了', '好的', '好的，开始吧', '开始使用', '开始聊天', '开始体验', '继续免费使用', '全部接受', '接受全部', '同意'
+		];
+		const containsTexts = [
+			'skip for now', 'maybe later', 'maybe next time', 'not now', 'no, thanks', 'remind me later', "let's go", 'got it', 'dismiss', 'accept all', 'stay on free',
+			'暂时跳过', '跳过引导', '稍后再说', '以后再说', '暂不升级', '暂不需要', '不了，谢谢', '我知道了', '开始使用', '开始体验', '全部接受'
+		];
+		const closeSelectors = [
+			'button[data-testid="close-button"]',
+			'button[data-testid*="dismiss" i]',
+			'button[data-testid*="skip" i]',
+			'[data-testid="getting-started-close"]',
+			'[data-testid="onboarding-skip"]',
+			'button[aria-label="Close" i]',
+			'button[aria-label="Dismiss" i]',
+			'button[aria-label="关闭"]',
+			'button[aria-label*="close" i]'
+		];
+
+		const findAndClickIn = root => {
+			const btns = Array.from(root.querySelectorAll('button, [role="button"], a')).filter(isVisible);
+			for (const want of exactTexts) {
+				const hit = btns.find(b => textOf(b).toLowerCase() === want);
+				if (hit) {
+					hit.click();
+					return textOf(hit) || want;
+				}
+			}
+			for (const sel of closeSelectors) {
+				const hit = Array.from(root.querySelectorAll(sel)).find(isVisible);
+				if (hit) {
+					hit.click();
+					return textOf(hit) || hit.getAttribute('aria-label') || '关闭按钮';
+				}
+			}
+			for (const want of containsTexts) {
+				const hit = btns.find(b => {
+					const t = textOf(b).toLowerCase();
+					return t.length <= 32 && t.includes(want);
+				});
+				if (hit) {
+					hit.click();
+					return textOf(hit) || want;
+				}
+			}
+			// Top-right icon-only close button (× / SVG) inside a blocking dialog.
+			const dr = root.getBoundingClientRect();
+			const topRightClose = btns.find(b => {
+				const t = textOf(b);
+				if (t && !/^[×✕✖xX]$/.test(t)) return false;
+				const br = b.getBoundingClientRect();
+				return br.width <= 48 && br.height <= 48 && br.top <= dr.top + 80 && br.right >= dr.right - 90;
+			});
+			if (topRightClose) {
+				topRightClose.click();
+				return '右上角关闭图标';
+			}
+			return '';
+		};
+
+		// 1. Inspect topmost visible blocking dialog/modal (non-Settings, non-MFA).
+		const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [data-testid*="onboarding" i], [data-testid*="welcome" i]')).filter(isVisible);
+		for (let i = dialogs.length - 1; i >= 0; i--) {
+			const d = dialogs[i];
+			const hasNested = dialogs.some(other => other !== d && d.contains(other));
+			if (hasNested) continue;
+			if (isSettingsOrMFADialog(d)) continue;
+			const clicked = findAndClickIn(d);
+			if (clicked) return clicked;
+			return '__ESCAPE__';
+		}
+
+		// 2. Inspect cookie/consent banners outside dialog roles.
+		const banners = Array.from(document.querySelectorAll('[id*="cookie" i], [class*="cookie" i], [data-testid*="cookie" i], [aria-label*="cookie" i]')).filter(isVisible);
+		for (const b of banners) {
+			const clicked = findAndClickIn(b);
+			if (clicked) return clicked;
+		}
+		return '';
+	})()`
+
+	var result string
+	if err := sess.EvalJSON(ctx, js, &result); err != nil {
+		return "", err
+	}
+	if result == "__ESCAPE__" {
+		_ = sess.DispatchKeyInput(ctx, "Escape", "")
+		return "ESC 关闭浮层", nil
+	}
+	return result, nil
+}
+
+// cdpClickSidebarProfileButton locates and scrolls to the bottom-left account/profile trigger
+// (matching profile/user-menu data-testids, aria-labels, or bottom-left nav/aside coordinates)
+// and dispatches a real trusted CDP mouse click so Radix UI dropdown menus open reliably.
+func cdpClickSidebarProfileButton(ctx context.Context, sess *cdpSession) (bool, error) {
+	var target struct {
+		Found    bool    `json:"found"`
+		UseMouse bool    `json:"useMouse"`
+		X        float64 `json:"x"`
+		Y        float64 `json:"y"`
+	}
+	js := `(() => {
+		if (String(window.location.pathname || '').toLowerCase().startsWith('/settings')) return { found: false };
+		const isVis = el => {
+			if (!el || el.disabled) return false;
+			const st = window.getComputedStyle(el);
+			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		let chosen = Array.from(document.querySelectorAll(
+			'[data-testid="profile-button"], [data-testid="accounts-profile-button"], [data-testid*="profile" i], [data-testid*="user-menu" i], ' +
+			'button[aria-label*="profile" i], button[aria-label*="account" i], button[aria-label*="个人资料"], button[aria-label*="账号"], button[aria-label*="账户"], ' +
+			'[role="button"][aria-label*="profile" i], [role="button"][aria-label*="account" i], [role="button"][aria-label*="账号"], [role="button"][aria-label*="账户"]'
+		)).find(isVis);
+		if (!chosen) {
+			const navBtns = Array.from(document.querySelectorAll(
+				'nav button, nav [role="button"], nav [aria-haspopup="menu"], aside button, aside [role="button"], aside [aria-haspopup="menu"], [data-testid*="sidebar" i] button, [data-testid*="sidebar" i] [role="button"]'
+			)).filter(isVis);
+			let bestScore = -1;
+			for (const b of navBtns) {
+				const r = b.getBoundingClientRect();
+				if (r.left < 320 && r.bottom >= window.innerHeight - 160) {
+					const isTinyIcon = r.width <= 28 && r.height <= 28;
+					const score = r.bottom + (isTinyIcon ? -80 : 0);
+					if (score > bestScore) {
+						bestScore = score;
+						chosen = b;
+					}
+				}
+			}
+		}
+		if (!chosen) return { found: false };
+		chosen.scrollIntoView({ block: 'center', inline: 'center' });
+		const r = chosen.getBoundingClientRect();
+		const cx = r.left + r.width / 2;
+		const cy = r.top + r.height / 2;
+		const hit = document.elementFromPoint(cx, cy);
+		const canMouse = cx > 0 && cy > 0 && hit && (chosen.contains(hit) || hit.contains(chosen));
+		if (canMouse) {
+			return { found: true, useMouse: true, x: cx, y: cy };
+		}
+		if (typeof chosen.focus === 'function') chosen.focus();
+		chosen.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, pointerType: 'mouse' }));
+		chosen.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+		chosen.click();
+		return { found: true, useMouse: false, x: cx, y: cy };
+	})()`
+	if err := sess.EvalJSON(ctx, js, &target); err != nil || !target.Found {
+		return false, err
+	}
+	if target.UseMouse {
+		if err := sess.DispatchMouseClick(ctx, target.X, target.Y); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// cdpClickMenuOrTab clicks a menu item or settings tab (supporting button, [role="menuitem"], [role="tab"], [role="button"], a)
+// using a real trusted CDP mouse click when unobstructed so Radix UI menus and tabs respond immediately.
+func cdpClickMenuOrTab(ctx context.Context, sess *cdpSession, textMatches []string) (bool, error) {
+	textsJSON, _ := json.Marshal(textMatches)
+	var target struct {
+		Found    bool    `json:"found"`
+		UseMouse bool    `json:"useMouse"`
+		X        float64 `json:"x"`
+		Y        float64 `json:"y"`
+	}
+	js := fmt.Sprintf(`(() => {
+		const isVis = el => {
+			if (!el || el.disabled) return false;
+			const st = window.getComputedStyle(el);
+			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		const texts = %s.map(s => s.toLowerCase());
+		const vetoRe = /活动会话|登录会话|安全历史|安全与健康|家长控制|受信任联系人|退出登录|全部登出|active\s*sessions?|login\s*sessions?|security\s*history|safety\s*&\s*health|log\s*out|sign\s*out/i;
+		const candidates = Array.from(document.querySelectorAll('button, [role="menuitem"], [role="tab"], [role="button"], a')).filter(isVis);
+		const textOf = el => ((el.innerText || el.value || el.getAttribute('aria-label') || '')).trim().toLowerCase();
+		let chosen = null;
+		for (const want of texts) {
+			for (const el of candidates) {
+				const t = textOf(el);
+				if (t === want && !vetoRe.test(t)) { chosen = el; break; }
+			}
+			if (chosen) break;
+		}
+		if (!chosen) {
+			for (const want of texts) {
+				for (const el of candidates) {
+					const t = textOf(el);
+					if (t.length <= 24 && !vetoRe.test(t) && t.includes(want)) { chosen = el; break; }
+				}
+				if (chosen) break;
+			}
+		}
+		if (!chosen) return { found: false };
+		chosen.scrollIntoView({ block: 'center', inline: 'center' });
+		const r = chosen.getBoundingClientRect();
+		const cx = r.left + r.width / 2;
+		const cy = r.top + r.height / 2;
+		const hit = document.elementFromPoint(cx, cy);
+		const canMouse = cx > 0 && cy > 0 && hit && (chosen.contains(hit) || hit.contains(chosen));
+		if (canMouse) {
+			return { found: true, useMouse: true, x: cx, y: cy };
+		}
+		if (typeof chosen.focus === 'function') chosen.focus();
+		chosen.click();
+		return { found: true, useMouse: false, x: cx, y: cy };
+	})()`, string(textsJSON))
+	if err := sess.EvalJSON(ctx, js, &target); err != nil || !target.Found {
+		return false, err
+	}
+	if target.UseMouse {
+		if err := sess.DispatchMouseClick(ctx, target.X, target.Y); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 func cdpFillMFACodeInput(ctx context.Context, sess *cdpSession, code string) (bool, error) {
 	selectors := []string{
 		`input[name="code"]`,
@@ -2554,6 +3547,8 @@ func cdpFillMFACodeInput(ctx context.Context, sess *cdpSession, code string) (bo
 		`input[id*="code" i]`,
 		`input[id*="otp" i]`,
 		`input[data-testid*="mfa-code" i]`,
+		`input[placeholder="000000"]`,
+		`input[placeholder*="000"]`,
 		`input[placeholder*="验证码"]`,
 		`input[placeholder*="6 位"]`,
 		`input[placeholder*="6-digit" i]`,
@@ -2581,6 +3576,17 @@ func matchesSecurityEndpoint(curURL, expectedURL string) bool {
 	}
 	cPath := strings.TrimRight(cu.Path, "/")
 	ePath := strings.TrimRight(eu.Path, "/")
+	// ChatGPT automatically redirects #settings/Security to /settings/security; treat both as equivalent.
+	if (strings.EqualFold(ePath, "") && strings.EqualFold(eu.Fragment, "settings/Security")) ||
+		strings.EqualFold(ePath, "/settings/security") {
+		if strings.EqualFold(cPath, "/settings/security") {
+			return true
+		}
+		if cPath == "" && strings.EqualFold(cu.Fragment, "settings/Security") {
+			return true
+		}
+		return false
+	}
 	if cPath != ePath {
 		return false
 	}
@@ -2588,6 +3594,131 @@ func matchesSecurityEndpoint(curURL, expectedURL string) bool {
 }
 
 var base32TokenRE = regexp.MustCompile(`^[A-Z2-7]{16,64}$`)
+
+// runExtractAndRotateSingle ALWAYS starts with the official OpenAI Codex OAuth authorization URL
+// (redirecting to http://localhost:1455/auth/callback to exchange real OAuth tokens and import into the gateway),
+// and ONLY AFTER extraction succeeds reuses the same authenticated browser session to rotate 2FA in ChatGPT Security settings.
+func (m *codexAutomationManager) runExtractAndRotateSingle(
+	ctx context.Context,
+	s *Server,
+	ep codexAutomationEndpoints,
+	job *codexJob,
+	idx int,
+	acc GPTAccountInput,
+	req codexJobRequest,
+) error {
+	oldSecret := ""
+	if strings.TrimSpace(acc.TOTPSecret) != "" {
+		norm, err := NormalizeTOTPSecret(acc.TOTPSecret)
+		if err != nil {
+			return fmt.Errorf("当前 2FA 密钥无效: %w", err)
+		}
+		oldSecret = norm
+		acc.TOTPSecret = norm
+	}
+
+	// Stage 1: Official Codex OAuth authorize in its own clean browser window -> capture callback & import.
+	oauthSess, err := launchCDPSession(ctx, cdpLaunchOptions{
+		Proxy:         req.Proxy,
+		Headless:      req.Headless,
+		CallbackMatch: "/auth/callback",
+	})
+	if err != nil {
+		return err
+	}
+	job.setActiveSession(oauthSess)
+	job.addLog(acc.Email, "独立浏览器窗口（授权阶段）已启动，打开 OpenAI Codex OAuth 授权页并自动捕获回调")
+	oauthErr := m.performOAuthInSession(ctx, s, ep, oauthSess, job, idx, acc, req, false)
+	job.clearActiveSession(oauthSess)
+	oauthSess.Close()
+	if oauthErr != nil {
+		return oauthErr
+	}
+
+	// Stage 2: Open a brand-new independent browser window for ChatGPT login & Security 2FA rotation
+	// (avoid reusing the OAuth callback window so ChatGPT SPA session state stays completely clean).
+	job.setAccountState(idx, "running", "授权已完成，正在新开独立窗口登录并换绑 2FA", "", "running", "")
+	job.addLog(acc.Email, "OAuth 提号与导入已完成，已关闭授权窗口，正在另开全新浏览器窗口登录 ChatGPT 更换 2FA")
+	mfaSess, err := launchCDPSession(ctx, cdpLaunchOptions{
+		Proxy:         req.Proxy,
+		Headless:      req.Headless,
+		CallbackMatch: "/auth/callback",
+	})
+	if err != nil {
+		return fmt.Errorf("已提取配置并导入网关，但启动 2FA 换绑浏览器窗口失败: %w", err)
+	}
+	job.setActiveSession(mfaSess)
+	defer func() {
+		job.clearActiveSession(mfaSess)
+		mfaSess.Close()
+	}()
+
+	if err := mfaSess.Navigate(ctx, ep.ChatGPTLoginURL); err != nil {
+		return fmt.Errorf("已提取配置并导入网关，但打开 ChatGPT 登录页失败: %w", err)
+	}
+	if _, err := m.driveLoginLoop(ctx, s, ep, mfaSess, nil, job, idx, acc, req, "", true); err != nil {
+		return fmt.Errorf("已提取配置并导入网关，但新窗口登录 ChatGPT 失败: %w", err)
+	}
+	job.setAccountState(idx, "running", "已登录 ChatGPT，正在进入安全设置换绑 2FA", "", "running", "")
+	job.addLog(acc.Email, "新窗口已登录 ChatGPT，正在进入安全设置（#settings/Security）更换 2FA")
+	if err := mfaSess.Navigate(ctx, ep.ChatGPTSecurityURL); err != nil {
+		return fmt.Errorf("已提取配置并导入网关，但打开安全设置失败: %w", err)
+	}
+
+	newSecret, recoveryCode, err := m.driveMFARotation(ctx, s, ep, mfaSess, job, idx, acc, req, oldSecret)
+	if err != nil {
+		return fmt.Errorf("已提取配置并导入网关，但更换 2FA 失败: %w", err)
+	}
+
+	otpauthURI, qrDataURL, err := RenderTOTPQRDataURL(acc.Email, newSecret)
+	if err != nil {
+		return fmt.Errorf("生成新 2FA 二维码失败: %w", err)
+	}
+
+	job.mu.Lock()
+	job.Results[idx].NewTOTPSecret = newSecret
+	job.Results[idx].OTPAuthURI = otpauthURI
+	job.Results[idx].QRDataURL = qrDataURL
+	job.Results[idx].RecoveryCode = recoveryCode
+	if job.Results[idx].Extracted != nil && req.IncludeSensitive {
+		job.Results[idx].Extracted.TwoFactorSecret = newSecret
+	}
+	job.UpdatedAt = time.Now()
+	hook := job.on2FARotated
+	job.mu.Unlock()
+
+	var vaultSaved *bool
+	if hook != nil {
+		persisted, hookErr := hook(acc.Email, newSecret, recoveryCode)
+		if hookErr != nil {
+			f := false
+			job.mu.Lock()
+			job.Results[idx].VaultSaved = &f
+			job.Results[idx].VaultError = hookErr.Error()
+			job.UpdatedAt = time.Now()
+			job.mu.Unlock()
+			job.addLog(acc.Email, "警告：新 2FA 已在外部账号生效，但回写加密库失败: "+hookErr.Error())
+			return fmt.Errorf("新 2FA 已在外部账号生效，但回写加密库失败（请立即复制备份上方新密钥）：%w", hookErr)
+		}
+		if persisted {
+			tVal := true
+			vaultSaved = &tVal
+			job.mu.Lock()
+			job.Results[idx].VaultSaved = vaultSaved
+			job.Results[idx].VaultError = ""
+			job.UpdatedAt = time.Now()
+			job.mu.Unlock()
+		}
+	}
+
+	msg := "已完成 OAuth 提号、导入网关并换绑新 2FA"
+	if vaultSaved != nil && *vaultSaved {
+		msg = "已完成 OAuth 提号、导入网关并换绑新 2FA（已同步至 GPT 2FA 管理）"
+	}
+	job.setAccountState(idx, "success", "提号与 2FA 换绑全部完成", msg, "running", "")
+	job.addLog(acc.Email, msg)
+	return nil
+}
 
 func (m *codexAutomationManager) runRotate2FASingle(
 	ctx context.Context,
@@ -2628,7 +3759,7 @@ func (m *codexAutomationManager) runRotate2FASingle(
 	if err := sess.Navigate(ctx, ep.ChatGPTLoginURL); err != nil {
 		return fmt.Errorf("打开 ChatGPT 登录页失败: %w", err)
 	}
-	if _, err := m.driveLoginLoop(ctx, s, ep, sess, nil, job, idx, acc, "", true); err != nil {
+	if _, err := m.driveLoginLoop(ctx, s, ep, sess, nil, job, idx, acc, req, "", true); err != nil {
 		return fmt.Errorf("登录 ChatGPT 失败: %w", err)
 	}
 	job.addLog(acc.Email, "已登录 ChatGPT，正在进入安全设置（Security）")
@@ -2638,7 +3769,7 @@ func (m *codexAutomationManager) runRotate2FASingle(
 		return fmt.Errorf("打开安全设置失败: %w", err)
 	}
 
-	newSecret, recoveryCode, err := m.driveMFARotation(ctx, ep, sess, job, idx, acc, oldSecret)
+	newSecret, recoveryCode, err := m.driveMFARotation(ctx, s, ep, sess, job, idx, acc, req, oldSecret)
 	if err != nil {
 		return err
 	}
@@ -2699,18 +3830,25 @@ func (m *codexAutomationManager) runRotate2FASingle(
 
 func (m *codexAutomationManager) driveMFARotation(
 	ctx context.Context,
+	s *Server,
 	ep codexAutomationEndpoints,
 	sess *cdpSession,
 	job *codexJob,
 	idx int,
 	acc GPTAccountInput,
+	req codexJobRequest,
 	oldSecret string,
-) (string, string, error) {
+) (retSecret string, retRecovery string, retErr error) {
 	disableClicked := false
-	confirmDisableClicked := false
+	confirmDisableAttempts := 0
+	lastConfirmDisableAt := time.Time{}
 	oldDisabledConfirmed := false
-	enableClicked := false
-	revealClicked := false
+	enableAttempts := 0
+	lastEnableAttemptAt := time.Time{}
+	enrollIntroClicked := false
+	enrollNextClicked := false
+	revealAttempts := 0
+	lastRevealAttemptAt := time.Time{}
 	newSecret := ""
 	newCodeSubmitted := false
 	humanNotified := false
@@ -2720,7 +3858,39 @@ func (m *codexAutomationManager) driveMFARotation(
 	recheckNonce := ""
 	var recheckDeadline time.Time
 	loopStartedAt := time.Now()
-	lastNavAttemptAt := time.Time{}
+	lastPopupDismissAt := time.Time{}
+	lastSecurityTabClickAt := time.Time{}
+	lastSettingsMenuClickAt := time.Time{}
+	lastProfileClickAt := time.Time{}
+	lastHashRetryAt := time.Time{}
+	popupDismissCount := 0
+	hashRetryCount := 0
+	loginSyncAttempts := 0
+	preserveLogged := false
+
+	armWindowPreserve := func() {
+		if sess == nil {
+			return
+		}
+		sess.SetPreserveWindow(true)
+		if !preserveLogged {
+			preserveLogged = true
+			if sess.PreservesWindow() {
+				job.addLog(acc.Email, "已开启防锁号保护：移除旧 2FA 后在新 2FA 确认生效前，即使中途出错或取消也绝不关闭已登录浏览器窗口")
+			}
+		}
+	}
+	defer func() {
+		if retErr == nil {
+			sess.SetPreserveWindow(false)
+			return
+		}
+		if sess != nil && sess.PreservesWindow() {
+			msg := "【防锁号保护已触发】旧 2FA 可能已移除且新 2FA 尚未确认生效，已为您保留当前已登录浏览器窗口（未关闭），请直接在该窗口中手动完成新 2FA 绑定"
+			job.addLog(acc.Email, msg)
+			retErr = fmt.Errorf("%w（已保留已登录浏览器窗口，请在窗口中直接补绑新 2FA）", retErr)
+		}
+	}()
 
 	recheckTimeoutErr := func() error {
 		if oldDisabledConfirmed {
@@ -2842,12 +4012,28 @@ func (m *codexAutomationManager) driveMFARotation(
 					}
 					return "", "", errors.New("复查安全设置显示新 2FA 未生效，未报告成功")
 				}
-				if !st.IsSecurityPage && st.HasSecurityTab && time.Since(lastNavAttemptAt) > 1500*time.Millisecond {
-					lastNavAttemptAt = time.Now()
-					_, _ = cdpClickButton(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"}, nil)
+			}
+			// If ChatGPT reloaded onto the main workspace or another Settings tab during final recheck,
+			// immediately dismiss popups and click Avatar -> Settings -> Security so the fresh Security page loads.
+			if st.StaleMarker == "" && st.URL != "" && st.URL != "about:blank" && isTrustedAutomationURL(st.URL, ep) && st.ReadyState == "complete" && !st.IsSecurityPage {
+				if popupDismissCount < 16 && (lastPopupDismissAt.IsZero() || time.Since(lastPopupDismissAt) > 200*time.Millisecond) {
+					if dismissedLabel, dErr := cdpDismissChatGPTPopups(ctx, sess); dErr == nil && dismissedLabel != "" {
+						popupDismissCount++
+						lastPopupDismissAt = time.Now()
+					}
+				}
+				if st.HasSecurityTab && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 800*time.Millisecond) {
+					lastSecurityTabClickAt = time.Now()
+					_, _ = cdpClickMenuOrTab(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"})
+				} else if st.HasSettingsMenuItem && (lastSettingsMenuClickAt.IsZero() || time.Since(lastSettingsMenuClickAt) > 800*time.Millisecond) {
+					lastSettingsMenuClickAt = time.Now()
+					_, _ = cdpClickMenuOrTab(ctx, sess, []string{"设置", "settings"})
+				} else if st.HasProfileButton && (lastProfileClickAt.IsZero() || time.Since(lastProfileClickAt) > 1000*time.Millisecond) {
+					lastProfileClickAt = time.Now()
+					_, _ = cdpClickSidebarProfileButton(ctx, sess)
 				}
 			}
-			waitDur := 400 * time.Millisecond
+			waitDur := 250 * time.Millisecond
 			if rem := time.Until(recheckDeadline); rem <= 0 {
 				return "", "", recheckTimeoutErr()
 			} else if rem < waitDur {
@@ -2866,7 +4052,7 @@ func (m *codexAutomationManager) driveMFARotation(
 			if norm, err := NormalizeTOTPSecret(st.SecretCandidate); err == nil && norm != "" && base32TokenRE.MatchString(norm) {
 				if oldSecret == "" || norm != oldSecret {
 					newSecret = norm
-					job.addLog(acc.Email, "已从验证器绑定页面提取到新的 Base32 2FA 密钥")
+					job.addLog(acc.Email, "已静默提取到新的 Base32 2FA 密钥，准备生成新 6 位验证码")
 				}
 			}
 		}
@@ -2946,72 +4132,134 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Step 0: If ChatGPT landed on the main page or another Settings tab, open 设置 -> 账号安全与登录.
-		if !st.IsSecurityPage && !st.HasDisableButton && !st.HasEnableButton && !st.HasCodeInput && !st.HasEnrollModal && !disableClicked && !enableClicked {
-			if st.HasSecurityTab && time.Since(lastNavAttemptAt) > 1500*time.Millisecond {
-				lastNavAttemptAt = time.Now()
-				job.addLog(acc.Email, "正在切换到「账号安全与登录」设置页")
-				_, _ = cdpClickButton(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"}, nil)
+		// Step -1: If ChatGPT redirected to /auth/login?next=... or auth.openai.com (common after OAuth-only extraction
+		// or step-up re-authentication), complete the ChatGPT login automatically and return to Security settings.
+		if !verifyingFinalState && st.IsLoginPage && s != nil && loginSyncAttempts < 3 {
+			loginSyncAttempts++
+			job.setAccountState(idx, "running", "自动同步登录 ChatGPT 网页端", "", "running", "")
+			job.addLog(acc.Email, fmt.Sprintf("检测到 ChatGPT 跳转到登录页（%s），正在自动完成登录并回到安全设置（第 %d 次）", sanitizeLogURL(st.URL), loginSyncAttempts))
+			if _, err := m.driveLoginLoop(ctx, s, ep, sess, nil, job, idx, acc, req, "", true); err != nil {
+				return "", "", fmt.Errorf("同步登录 ChatGPT 失败: %w", err)
+			}
+			job.setAccountState(idx, "running", "登录完成，进入安全设置换绑 2FA", "", "running", "")
+			job.addLog(acc.Email, "ChatGPT 登录已完成，正在进入安全设置（#settings/Security）")
+			if err := sess.Navigate(ctx, ep.ChatGPTSecurityURL); err != nil {
+				return "", "", fmt.Errorf("登录后打开安全设置失败: %w", err)
+			}
+			loopStartedAt = time.Now()
+			lastSecurityTabClickAt = time.Time{}
+			lastSettingsMenuClickAt = time.Time{}
+			lastProfileClickAt = time.Time{}
+			lastHashRetryAt = time.Time{}
+			hashRetryCount = 0
+			select {
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			case <-time.After(400 * time.Millisecond):
+				continue
+			}
+		}
+
+		// Step 0: Immediately dismiss any new-account onboarding / welcome / promo / cookie popups on entry,
+		// then directly enter Settings -> Security (via bottom-left profile avatar if #settings/Security did not auto-open).
+		if st.IsSecuritySubView && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 800*time.Millisecond) {
+			lastSecurityTabClickAt = time.Now()
+			job.addLog(acc.Email, "检测到进入安全子页面（如活动会话），正在返回「账户安全与登录」主页")
+			clickedBack, _ := cdpClickMenuOrTab(ctx, sess, []string{"返回", "back", "账户安全与登录", "账号安全与登录", "安全与登录", "security & login", "security"})
+			if !clickedBack {
+				_ = sess.Navigate(ctx, ep.ChatGPTSecurityURL)
+			}
+			select {
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			case <-time.After(350 * time.Millisecond):
+				continue
+			}
+		}
+		if !st.IsSecurityPage && !st.HasDisableButton && !st.HasEnableButton && !st.HasCodeInput && !st.HasEnrollModal && !disableClicked && enableAttempts == 0 {
+			if popupDismissCount < 16 && (lastPopupDismissAt.IsZero() || time.Since(lastPopupDismissAt) > 200*time.Millisecond) {
+				if dismissedLabel, dErr := cdpDismissChatGPTPopups(ctx, sess); dErr == nil && dismissedLabel != "" {
+					popupDismissCount++
+					lastPopupDismissAt = time.Now()
+					job.addLog(acc.Email, fmt.Sprintf("已自动关闭新账号引导/提示弹窗（%s），继续进入安全设置", dismissedLabel))
+					select {
+					case <-ctx.Done():
+						return "", "", ctx.Err()
+					case <-time.After(180 * time.Millisecond):
+						continue
+					}
+				}
+			}
+			if st.HasSecurityTab && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 800*time.Millisecond) {
+				lastSecurityTabClickAt = time.Now()
+				job.addLog(acc.Email, "正在切换到「安全与登录」设置页")
+				_, _ = cdpClickMenuOrTab(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(800 * time.Millisecond):
+				case <-time.After(250 * time.Millisecond):
 					continue
 				}
 			}
-			if st.HasSettingsMenuItem && time.Since(lastNavAttemptAt) > 1500*time.Millisecond {
-				lastNavAttemptAt = time.Now()
-				job.addLog(acc.Email, "正在打开 ChatGPT「设置」")
-				_, _ = cdpClickButton(ctx, sess, []string{"设置", "settings"}, nil)
+			if st.HasSettingsMenuItem && (lastSettingsMenuClickAt.IsZero() || time.Since(lastSettingsMenuClickAt) > 800*time.Millisecond) {
+				lastSettingsMenuClickAt = time.Now()
+				job.addLog(acc.Email, "正在点击「设置」")
+				_, _ = cdpClickMenuOrTab(ctx, sess, []string{"设置", "settings"})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(800 * time.Millisecond):
+				case <-time.After(250 * time.Millisecond):
 					continue
 				}
 			}
-			if st.HasProfileButton && time.Since(loopStartedAt) > 2500*time.Millisecond && time.Since(lastNavAttemptAt) > 2500*time.Millisecond {
-				lastNavAttemptAt = time.Now()
-				job.addLog(acc.Email, "正在通过左下角账号菜单进入「设置」")
-				_, _ = cdpClickButton(ctx, sess, nil, []string{
-					`[data-testid="profile-button"]`,
-					`[data-testid="accounts-profile-button"]`,
-					`button[aria-label*="profile" i]`,
-					`button[aria-label*="account" i]`,
-					`button[aria-label*="个人资料"]`,
-					`button[aria-label*="账号"]`,
-					`button[aria-label*="账户"]`,
-				})
+			if st.HasProfileButton && time.Since(loopStartedAt) >= 250*time.Millisecond && (lastProfileClickAt.IsZero() || time.Since(lastProfileClickAt) > 1000*time.Millisecond) {
+				lastProfileClickAt = time.Now()
+				job.addLog(acc.Email, "正在点击左下角账号头像进入「设置」")
+				_, _ = cdpClickSidebarProfileButton(ctx, sess)
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(800 * time.Millisecond):
+				case <-time.After(250 * time.Millisecond):
+					continue
+				}
+			}
+			// Only fall back to #settings/Security hash retry when neither Settings nor sidebar profile button is mounted yet.
+			if !st.HasProfileButton && !st.HasSecurityTab && !st.HasSettingsMenuItem && hashRetryCount < 2 && time.Since(loopStartedAt) > 1200*time.Millisecond && (lastHashRetryAt.IsZero() || time.Since(lastHashRetryAt) > 1500*time.Millisecond) {
+				hashRetryCount++
+				lastHashRetryAt = time.Now()
+				job.addLog(acc.Email, "正在重新定位到安全设置页（#settings/Security）")
+				_ = sess.EvalJSON(ctx, `(() => { if (location.hash !== '#settings/Security') { location.hash = '#settings/Security'; } return true; })()`, nil)
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(350 * time.Millisecond):
 					continue
 				}
 			}
 		}
 
 		// Step A: If old MFA is enabled, toggle Authenticator app switch OFF (or click Disable/Remove) on the same page.
-		if st.HasDisableButton && !disableClicked && newSecret == "" && !newCodeSubmitted {
+		if st.HasDisableButton && !disableClicked && !st.HasConfirmDisable && newSecret == "" && !newCodeSubmitted {
 			disableClicked = true
+			armWindowPreserve()
 			job.setAccountState(idx, "running", "关闭旧的 Authenticator app 开关", "", "running", "")
 			if st.HasMFASwitch && st.MFASwitchOn {
 				job.addLog(acc.Email, "检测到 Authenticator app 已开启，正在关闭开关以移除旧验证器")
 				_, _ = cdpToggleMFASwitch(ctx, sess, true)
 			} else {
 				job.addLog(acc.Email, "检测到已开启 2FA，正在当前安全页直接删除旧验证器（不退出页面）")
-				_, _ = cdpClickButton(ctx, sess, []string{"delete", "remove", "turn off", "disable", "删除两步验证", "删除验证器", "移除验证器", "关闭两步验证", "删除", "移除", "关闭", "停用", "解绑"}, []string{`[data-testid="mfa-disable-button"]`})
+				_, _ = cdpClickMFAActionButton(ctx, sess, false)
 			}
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(800 * time.Millisecond):
+			case <-time.After(350 * time.Millisecond):
 				continue
 			}
 		}
 
-		// Confirm "移除验证器应用" modal (and fill old TOTP only if prompted).
-		if disableClicked && !enableClicked && newSecret == "" {
+		// Confirm "要移除身份验证方式吗?" / "移除验证器应用" modal (and fill old TOTP only if prompted).
+		if (disableClicked || st.HasConfirmDisable) && enableAttempts == 0 && newSecret == "" {
 			if st.HasCodeInput && oldSecret != "" && !oldDisableCodeSent {
 				code, err := job.nextTOTPCode(ctx, oldSecret)
 				if err != nil {
@@ -3021,55 +4269,92 @@ func (m *codexAutomationManager) driveMFARotation(
 				_, _ = cdpFillMFACodeInput(ctx, sess, code)
 				job.addLog(acc.Email, "已填写新时间窗的旧 2FA 验证码以确认移除")
 			}
-			if st.HasConfirmDisable && !confirmDisableClicked {
-				confirmDisableClicked = true
-				job.addLog(acc.Email, "确认移除旧验证器应用")
+			if st.HasConfirmDisable && confirmDisableAttempts < 3 && (confirmDisableAttempts == 0 || time.Since(lastConfirmDisableAt) >= 1200*time.Millisecond) {
+				disableClicked = true
+				armWindowPreserve()
+				confirmDisableAttempts++
+				lastConfirmDisableAt = time.Now()
+				job.addLog(acc.Email, fmt.Sprintf("检测到移除身份验证方式确认弹窗，正在点击「移除」（第 %d 次）", confirmDisableAttempts))
 				_, _ = cdpClickDialogButton(ctx, sess, []string{"confirm delete", "yes, delete", "yes, remove", "confirm disable", "yes, turn off", "remove authenticator", "确认移除", "确认删除", "确认关闭", "确认停用", "移除", "删除", "remove", "delete", "confirm", "确认"}, []string{`[data-testid="mfa-confirm-disable"]`, `button[type="submit"]`})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(900 * time.Millisecond):
+				case <-time.After(400 * time.Millisecond):
 					continue
 				}
 			}
 		}
 
 		// Step B: Immediately turn Authenticator app switch back ON (or click Enable/Add) on the SAME page without leaving.
-		if st.HasEnableButton && !enableClicked && newSecret == "" && !st.HasConfirmDisable {
-			enableClicked = true
+		// Retry up to 3 times (every 1.5s) if the enrollment modal did not open after the first toggle.
+		if st.HasEnableButton && newSecret == "" && !st.HasConfirmDisable && !st.HasEnrollModal && !st.HasCodeInput &&
+			enableAttempts < 3 && (enableAttempts == 0 || time.Since(lastEnableAttemptAt) >= 1500*time.Millisecond) {
+			enableAttempts++
+			lastEnableAttemptAt = time.Now()
 			oldDisabledConfirmed = true
+			armWindowPreserve()
 			job.setAccountState(idx, "running", "立即重新开启新 2FA", "", "running", "")
 			if st.HasMFASwitch && !st.MFASwitchOn {
-				job.addLog(acc.Email, "旧验证器已移除，正在当前页立即重新打开 Authenticator app 开关")
+				job.addLog(acc.Email, fmt.Sprintf("旧验证器已移除，正在当前页立即重新打开 Authenticator app 开关（第 %d 次）", enableAttempts))
 				_, _ = cdpToggleMFASwitch(ctx, sess, false)
 			} else {
-				job.addLog(acc.Email, "旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器")
-				_, _ = cdpClickButton(ctx, sess, []string{"add authenticator", "set up authenticator", "enable", "turn on", "set up", "add", "configure", "添加验证器", "重新添加", "开启两步验证", "设置两步验证", "添加", "开启", "启用", "设置"}, []string{`[data-testid="mfa-enable-button"]`})
+				job.addLog(acc.Email, fmt.Sprintf("旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器（第 %d 次）", enableAttempts))
+				_, _ = cdpClickMFAActionButton(ctx, sess, true)
 			}
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(800 * time.Millisecond):
+			case <-time.After(400 * time.Millisecond):
 				continue
 			}
 		}
 
-		// Step C: Only if the page defaulted to QR code without showing the manual Base32 key, switch to manual key.
-		if st.HasRevealSecretBtn && newSecret == "" && !revealClicked {
-			revealClicked = true
-			job.addLog(acc.Email, "选择手动获取 2FA 密钥（跳过二维码），读取新 Base32 Seed")
-			_, _ = cdpClickDialogButton(ctx, sess, []string{"trouble scanning", "can't scan", "enter code manually", "enter key manually", "enter setup key", "use setup key", "show key", "无法扫描", "无法扫码", "手动输入", "手动设置", "改用密钥", "获取密钥", "显示密钥", "查看密钥", "使用密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
+		// Step C1 (图一「设置身份验证器应用」): Click "继续" on the intro dialog listing Apple/Google/Microsoft apps.
+		if st.HasEnrollIntroBtn && !enrollIntroClicked && newSecret == "" {
+			enrollIntroClicked = true
+			job.setAccountState(idx, "running", "点击「继续」进入添加账户页", "", "running", "")
+			job.addLog(acc.Email, "检测到「设置身份验证器应用」引导弹窗，正在点击「继续」")
+			_, _ = cdpClickDialogButton(ctx, sess, []string{"继续", "continue", "next", "下一步"}, []string{`button[type="submit"]`})
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(700 * time.Millisecond):
+			case <-time.After(300 * time.Millisecond):
 				continue
 			}
 		}
 
-		// Step D: Once new secret is captured and verification input is visible, generate 6-digit TOTP and click 继续 / Verify.
+		// Step C2 (图二「将账户添加到应用中」): Switch from QR code tab to "密钥" / manual setup key tab.
+		if st.HasRevealSecretBtn && newSecret == "" && revealAttempts < 3 && (revealAttempts == 0 || time.Since(lastRevealAttemptAt) >= 1200*time.Millisecond) {
+			revealAttempts++
+			lastRevealAttemptAt = time.Now()
+			job.setAccountState(idx, "running", "切换到「密钥」读取新 2FA Seed", "", "running", "")
+			job.addLog(acc.Email, fmt.Sprintf("正在点击「密钥」切换获取新 2FA 密钥（第 %d 次）", revealAttempts))
+			_, _ = cdpClickDialogButton(ctx, sess, []string{"密钥", "key", "setup key", "trouble scanning", "can't scan", "enter code manually", "enter key manually", "enter setup key", "use setup key", "show key", "无法扫描", "无法扫码", "手动输入", "手动设置", "改用密钥", "获取密钥", "显示密钥", "查看密钥", "使用密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
+			select {
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+				continue
+			}
+		}
+
+		// Step C3 (图三拿到新密钥后点「继续」): Advance from setup key display screen to the 6-digit code input screen.
+		if newSecret != "" && st.HasEnrollNextBtn && !st.HasCodeInput && !enrollNextClicked {
+			enrollNextClicked = true
+			job.setAccountState(idx, "running", "已静默提取密钥，点击「继续」填写验证码", "", "running", "")
+			job.addLog(acc.Email, "已提取新 2FA 密钥，正在点击「继续」进入 6 位验证码回填页")
+			_, _ = cdpClickDialogButton(ctx, sess, []string{"继续", "continue", "next", "下一步"}, []string{`button[type="submit"]`})
+			select {
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+				continue
+			}
+		}
+
+		// Step D (图四「输入验证码」): Silently generate 6-digit TOTP from newSecret, fill into 000000 input, and click 继续.
 		if newSecret != "" && st.HasCodeInput && !newCodeSubmitted {
-			job.setAccountState(idx, "running", "填入新 6 位验证码并继续", "", "running", "")
+			job.setAccountState(idx, "running", "静默生成并回填新 6 位 2FA 验证码", "", "running", "")
 			code, err := job.nextTOTPCode(ctx, newSecret)
 			if err != nil {
 				return "", "", fmt.Errorf("生成新 2FA 验证码失败: %w", err)
@@ -3077,12 +4362,12 @@ func (m *codexAutomationManager) driveMFARotation(
 			ok, err := cdpFillMFACodeInput(ctx, sess, code)
 			if err == nil && ok {
 				newCodeSubmitted = true
-				job.addLog(acc.Email, "已用新 2FA 密钥生成 6 位验证码并点击继续提交")
+				job.addLog(acc.Email, "已后台静默生成新 6 位 2FA 验证码并回填点击「继续」提交")
 				_, _ = cdpClickDialogButton(ctx, sess, []string{"继续", "verify", "continue", "enable", "confirm", "submit", "验证", "确认", "绑定"}, []string{`button[type="submit"]`})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(900 * time.Millisecond):
+				case <-time.After(400 * time.Millisecond):
 					continue
 				}
 			}
@@ -3091,7 +4376,7 @@ func (m *codexAutomationManager) driveMFARotation(
 		select {
 		case <-ctx.Done():
 			return "", "", ctx.Err()
-		case <-time.After(450 * time.Millisecond):
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 }

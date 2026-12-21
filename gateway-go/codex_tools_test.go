@@ -669,6 +669,51 @@ func TestCodexExtractAndRotate2FAEndToEnd(t *testing.T) {
 		t.Fatalf("expected 1 login and 0 repeated TOTP codes, got logins=%d repeated=%d", posts1, rep1)
 	}
 
+	// Test 1B: rotate_and_extract MUST run OAuth authorize FIRST (capturing /auth/callback and extracting configs),
+	// THEN reuse the same authenticated session to rotate 2FA with only 1 password login!
+	mu.Lock()
+	passwordPosts = 0
+	repeatedCodes = 0
+	mfaEnabled = true
+	currentSecret = oldSecret
+	validSID = ""
+	usedCodes = make(map[string]bool)
+	rejectEnrollment = false
+	mu.Unlock()
+
+	jobBoth, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:             codexModeRotateAndExtract,
+		Headless:         true,
+		IncludeSensitive: true,
+		TimeoutSeconds:   90,
+	}, []GPTAccountInput{{
+		Email:      expectedEmail,
+		Password:   expectedPassword,
+		TOTPSecret: oldSecret,
+	}})
+	if err != nil {
+		t.Fatalf("startJob(rotate_and_extract) failed: %v", err)
+	}
+	snapBoth := waitForTestCodexJob(t, jobBoth, 60*time.Second)
+	if snapBoth.Status != "completed" || snapBoth.ExtractedCount != 1 || snapBoth.Results[0].NewTOTPSecret != newSecret {
+		t.Fatalf("rotate_and_extract failed: status=%s extracted=%d res=%+v logs=%+v", snapBoth.Status, snapBoth.ExtractedCount, snapBoth.Results, snapBoth.Logs)
+	}
+	if !strings.Contains(snapBoth.Sub2APIJSON, `"type": "sub2api-data"`) || !strings.Contains(snapBoth.CockpitJSON, newSecret) {
+		t.Fatalf("rotate_and_extract missing expected configs: sub2=%s cockpit=%s", snapBoth.Sub2APIJSON, snapBoth.CockpitJSON)
+	}
+	mu.Lock()
+	postsBoth := passwordPosts
+	repBoth := repeatedCodes
+	mfaEnabled = true
+	currentSecret = oldSecret
+	validSID = ""
+	usedCodes = make(map[string]bool)
+	rejectEnrollment = true
+	mu.Unlock()
+	if postsBoth != 1 || repBoth != 0 {
+		t.Fatalf("rotate_and_extract expected 1 login and 0 repeated TOTP codes, got logins=%d repeated=%d", postsBoth, repBoth)
+	}
+
 	// Test 2 (P0-02 regression): Rejected MFA enrollment MUST fail and NEVER publish NewTOTPSecret!
 	jobRej, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
 		Mode:           codexModeRotate2FA,
@@ -1080,5 +1125,528 @@ func TestCodexRotate2FAChatGPTChineseSwitchModalFlow(t *testing.T) {
 	}
 	if gotQR != 0 {
 		t.Fatalf("QR switch link must never be clicked when key is already shown, got %d clicks", gotQR)
+	}
+}
+
+func TestCodexRotate2FAFourStepChineseWizard(t *testing.T) {
+	if _, err := findChromiumBrowser(); err != nil {
+		t.Skip("no Chromium/Edge browser binary installed")
+	}
+	const (
+		expectedEmail    = "four-step@example.invalid"
+		expectedPassword = "Password!456"
+		oldSecret        = "JBSWY3DPEHPK3PXP"
+		newSecret        = "DKHGVZEQASBP3U54L63HGDHCIHGL2AQS"
+	)
+
+	var mu sync.Mutex
+	mfaEnabled := true
+	activeSecret := oldSecret
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mock/chatgpt/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.Redirect(w, r, "/mock/chatgpt/password", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<!doctype html><html><body><h1>登录或注册</h1><form method="POST"><input name="email" type="email" placeholder="电子邮箱地址"><button type="submit">继续</button></form></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/password", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.Redirect(w, r, "/mock/chatgpt/app", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<!doctype html><html><body><form method="POST"><input name="password" type="password"><button type="submit">继续</button></form></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/app", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprint(w, `<!doctype html><html><body><div data-sakura-chatgpt-ready="1">ChatGPT Ready</div></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/api/disable", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		mfaEnabled = false
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/mock/chatgpt/api/verify", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !totp.Validate(strings.TrimSpace(req.Code), newSecret) {
+			http.Error(w, "验证码无效", 400)
+			return
+		}
+		mu.Lock()
+		mfaEnabled = true
+		activeSecret = newSecret
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/mock/chatgpt/security", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		en := mfaEnabled
+		mu.Unlock()
+		checked := "false"
+		if en {
+			checked = "true"
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		fmt.Fprintf(w, `<!doctype html><html><body>
+			<div data-testid="settings-security-panel">
+				<h2>多因素身份验证 (MFA)</h2>
+				<div class="mfa-row">
+					<span id="auth-lbl">身份验证器应用</span>
+					<button id="auth-switch" role="switch" aria-labelledby="auth-lbl" aria-checked="%s" onclick="onToggle()">切换</button>
+				</div>
+			</div>
+
+			<!-- Remove confirmation modal (exact 2026 Chinese copy) -->
+			<div id="remove-modal" role="dialog" style="display:none">
+				<h3>要移除身份验证方式吗?</h3>
+				<p>你将无法再使用此方式登录账户</p>
+				<button type="button" onclick="hide('remove-modal')">取消</button>
+				<button type="button" onclick="confirmRemove()">移除</button>
+			</div>
+
+			<!-- Step 1: Intro modal -->
+			<div id="step1-modal" role="dialog" style="display:none">
+				<h3>设置身份验证器应用</h3>
+				<p>你需要使用身份验证器应用或能够生成验证码的密码管理器。可以使用已有的应用，也可以下载以下任意一款:</p>
+				<div>Apple 密码</div><div>Google 身份验证器</div><div>Microsoft Authenticator</div>
+				<button type="button" onclick="goStep2()">继续</button>
+			</div>
+
+			<!-- Step 2 & 3: Add account to app (QR / Key segmented tabs + wrapped 2-line secret) -->
+			<div id="step2-modal" role="dialog" style="display:none">
+				<h3>将账户添加到应用中</h3>
+				<p>将设置密钥复制并粘贴到身份验证器应用中，或直接使用该应用扫描二维码</p>
+				<div role="tablist">
+					<button id="tab-key" role="tab" aria-selected="false" onclick="showKey()">密钥</button>
+					<button id="tab-qr" role="tab" aria-selected="true">二维码</button>
+				</div>
+				<div id="qr-pane">[QR CODE]</div>
+				<div id="key-pane" style="display:none">
+					<div>%s<br>%s</div>
+					<button type="button">复制</button>
+				</div>
+				<button type="button" onclick="goStep4()">继续</button>
+			</div>
+
+			<!-- Step 4: Enter 6-digit code (placeholder="000000") -->
+			<div id="step4-modal" role="dialog" style="display:none">
+				<h3>输入验证码</h3>
+				<p>输入身份验证器应用中显示的 6 位验证码，完成设置</p>
+				<label>验证码</label>
+				<input id="otp-input" type="text" placeholder="000000">
+				<div id="otp-err" role="alert" style="display:none"></div>
+				<button type="button" onclick="submitCode()">继续</button>
+			</div>
+
+			<script>
+				const show = id => { document.getElementById(id).style.display = 'block'; };
+				const hide = id => { document.getElementById(id).style.display = 'none'; };
+				function onToggle() {
+					const sw = document.getElementById('auth-switch');
+					if (sw.getAttribute('aria-checked') === 'true') show('remove-modal');
+					else show('step1-modal');
+				}
+				async function confirmRemove() {
+					await fetch('/mock/chatgpt/api/disable', { method: 'POST' });
+					hide('remove-modal');
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'false');
+				}
+				function goStep2() { hide('step1-modal'); show('step2-modal'); }
+				function showKey() {
+					document.getElementById('tab-key').setAttribute('aria-selected', 'true');
+					document.getElementById('tab-qr').setAttribute('aria-selected', 'false');
+					hide('qr-pane'); show('key-pane');
+				}
+				function goStep4() { hide('step2-modal'); show('step4-modal'); }
+				async function submitCode() {
+					const code = document.getElementById('otp-input').value;
+					const resp = await fetch('/mock/chatgpt/api/verify', {
+						method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code })
+					});
+					if (!resp.ok) {
+						const err = document.getElementById('otp-err');
+						err.textContent = '验证码无效';
+						err.style.display = 'block';
+						return;
+					}
+					hide('step4-modal');
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'true');
+				}
+			</script>
+		</body></html>`, checked, newSecret[:22], newSecret[22:])
+	})
+
+	mockSrv := httptest.NewServer(mux)
+	defer mockSrv.Close()
+
+	srv := NewServer(nil, mockSrv.Client())
+	srv.codexJobs.setEndpoints(codexAutomationEndpoints{
+		AuthorizeURL:       mockSrv.URL + "/oauth/authorize",
+		TokenURL:           mockSrv.URL + "/oauth/token",
+		ChatGPTLoginURL:    mockSrv.URL + "/mock/chatgpt/login",
+		ChatGPTSecurityURL: mockSrv.URL + "/mock/chatgpt/security",
+		CallbackPort:       0,
+	})
+
+	job, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:           codexModeRotate2FA,
+		Headless:       true,
+		TimeoutSeconds: 60,
+	}, []GPTAccountInput{{
+		Email:      expectedEmail,
+		Password:   expectedPassword,
+		TOTPSecret: oldSecret,
+	}})
+	if err != nil {
+		t.Fatalf("startJob failed: %v", err)
+	}
+	snap := waitForTestCodexJob(t, job, 45*time.Second)
+	if snap.Status != "completed" || len(snap.Results) != 1 {
+		t.Fatalf("4-step Chinese wizard failed: status=%s results=%+v logs=%+v", snap.Status, snap.Results, snap.Logs)
+	}
+	if snap.Results[0].NewTOTPSecret != newSecret {
+		t.Fatalf("expected new_totp_secret=%q, got %q", newSecret, snap.Results[0].NewTOTPSecret)
+	}
+	mu.Lock()
+	gotActive := activeSecret
+	mu.Unlock()
+	if gotActive != newSecret {
+		t.Fatalf("expected active secret updated to %q, got %q", newSecret, gotActive)
+	}
+}
+
+func TestCodexRotate2FAPopupDismissAndBottomLeftProfileMenuFlow(t *testing.T) {
+	if _, err := findChromiumBrowser(); err != nil {
+		t.Skipf("no browser binary installed for CDP E2E test: %v", err)
+	}
+
+	const (
+		expectedEmail    = "popup-sidebar-2fa@example.invalid"
+		expectedPassword = "Popup#Pass2026"
+		oldSecret        = "JBSWY3DPEHPK3PXP"
+		newSecret        = "NBSWY3DPEHPK3PXQ44556677AABBCCDD"
+	)
+
+	var (
+		mu             sync.Mutex
+		mfaEnabled     = true
+		activeSecret   = oldSecret
+		popup1Closed   = false
+		popup2Closed   = false
+		profileClicked = false
+		settingsOpened = false
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mock/chatgpt/login", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><head><title>Log in</title></head><body>
+			<form method="POST" action="/mock/chatgpt/login/submit">
+				<input name="email" type="email" />
+				<input name="password" type="password" />
+				<button type="submit">继续</button>
+			</form></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/login/submit", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/mock/chatgpt/workspace", http.StatusFound)
+	})
+	mux.HandleFunc("/mock/chatgpt/api/event", func(w http.ResponseWriter, r *http.Request) {
+		ev := r.URL.Query().Get("name")
+		mu.Lock()
+		switch ev {
+		case "popup1":
+			popup1Closed = true
+		case "popup2":
+			popup2Closed = true
+		case "profile":
+			profileClicked = true
+		case "settings":
+			settingsOpened = true
+		}
+		mu.Unlock()
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/mock/chatgpt/api/disable", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		mfaEnabled = false
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/mock/chatgpt/api/verify", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !totp.Validate(strings.TrimSpace(body.Code), newSecret) {
+			http.Error(w, "验证码无效", 400)
+			return
+		}
+		mu.Lock()
+		mfaEnabled = true
+		activeSecret = newSecret
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/mock/chatgpt/workspace", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		en := mfaEnabled
+		p1 := popup1Closed
+		p2 := popup2Closed
+		mu.Unlock()
+		checked := "false"
+		if en {
+			checked = "true"
+		}
+		p1Style := "block"
+		p2Style := "block"
+		if p1 {
+			p1Style = "none"
+		}
+		if p2 {
+			p2Style = "none"
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// Simulates real 2026 ChatGPT:
+		// 1) Two stacked new-account welcome popups on entry
+		// 2) #settings/Security does NOT auto-open Settings
+		// 3) Bottom-left sidebar profile button (no profile data-testid -> tests bottom-left nav coordinate fallback + Radix pointerdown!)
+		// 4) Radix-style <div role="menuitem">设置</div> -> Settings dialog -> <div role="tab">安全与登录</div> -> Security panel
+		fmt.Fprintf(w, `<!doctype html><html><head><style>
+			html, body { margin:0; padding:0; height:100%%; }
+			nav { position:fixed; left:0; top:0; bottom:0; width:240px; background:#f5f5f5; display:flex; flex-direction:column; justify-content:space-between; }
+			#avatar-trigger { margin:12px; padding:10px 14px; background:#fff; border:1px solid #ddd; cursor:pointer; }
+			#user-menu { position:fixed; left:12px; bottom:70px; width:200px; background:#fff; border:1px solid #ccc; display:none; z-index:20; }
+			[role="menuitem"] { padding:10px; cursor:pointer; }
+			.overlay { position:fixed; inset:0; background:rgba(0,0,0,0.4); z-index:50; }
+			.card { position:fixed; left:300px; top:120px; width:360px; background:#fff; padding:20px; border:1px solid #ccc; z-index:60; }
+		</style></head><body>
+			<nav>
+				<div><button type="button">新聊天</button></div>
+				<div id="avatar-trigger" role="button" aria-haspopup="menu">Demo User</div>
+			</nav>
+			<main style="margin-left:260px;padding:24px;">
+				<div class="ProseMirror" contenteditable="true">询问 ChatGPT</div>
+			</main>
+
+			<!-- Two stacked welcome/onboarding popups on first load -->
+			<div id="popup-welcome-1" role="dialog" class="card" style="display:%s">
+				<h3>欢迎使用 ChatGPT</h3>
+				<p>体验全新模型与功能</p>
+				<button type="button" onclick="closeP1()">暂时跳过</button>
+			</div>
+			<div id="popup-welcome-2" role="dialog" class="card" style="display:%s">
+				<h3>个性化你的体验</h3>
+				<button type="button" aria-label="Close" style="position:absolute;right:8px;top:8px;width:28px;height:28px" onclick="closeP2()">×</button>
+				<p>随时可在设置中修改</p>
+			</div>
+
+			<!-- Radix-style user menu opened ONLY via pointerdown (not synthetic click alone) -->
+			<div id="user-menu" role="menu">
+				<div role="menuitem" onclick="openSettings()">设置</div>
+				<div role="menuitem">退出登录</div>
+			</div>
+
+			<!-- Settings modal (initially closed; opens on General tab, requires clicking 安全与登录 tab; includes 安全与健康 + 活动会话 traps) -->
+			<div id="settings-modal" role="dialog" class="card" style="display:none;width:540px;">
+				<div role="tablist">
+					<div role="tab" aria-selected="true">常规</div>
+					<div role="tab" aria-selected="false" onclick="alert('wrong tab')">安全与健康</div>
+					<div role="tab" aria-selected="false" onclick="openSecurityTab()">账户安全与登录</div>
+					<div role="tab" aria-selected="false">数据控制</div>
+				</div>
+				<div id="tab-general">常规设置内容</div>
+				<div id="tab-security" data-testid="settings-security-panel" style="display:none">
+					<h2>多因素身份验证 (MFA)</h2>
+					<div class="mfa-row">
+						<span id="auth-lbl">身份验证器应用</span>
+						<button id="auth-switch" role="switch" aria-labelledby="auth-lbl" aria-checked="%s" onclick="onToggle()">切换</button>
+					</div>
+					<div class="sessions-trap">
+						<button type="button" onclick="window.location.href='/mock/chatgpt/workspace?view=sessions'">活动会话 查看当前已开启会话的设备，或使用“全部登出”</button>
+					</div>
+				</div>
+			</div>
+
+			<div id="remove-modal" role="dialog" class="card" style="display:none;z-index:80">
+				<h3>要移除身份验证方式吗?</h3>
+				<p>你将无法再使用此方式登录账户</p>
+				<button type="button" onclick="hide('remove-modal')">取消</button>
+				<button type="button" onclick="confirmRemove()">移除</button>
+			</div>
+
+			<div id="step1-modal" role="dialog" class="card" style="display:none;z-index:80">
+				<h3>设置身份验证器应用</h3>
+				<div>Apple 密码</div><div>Google 身份验证器</div><div>Microsoft Authenticator</div>
+				<button type="button" onclick="goStep2()">继续</button>
+			</div>
+
+			<div id="step2-modal" role="dialog" class="card" style="display:none;z-index:80">
+				<h3>将账户添加到应用中</h3>
+				<div role="tablist">
+					<button id="tab-key" role="tab" aria-selected="false" onclick="showKey()">密钥</button>
+					<button id="tab-qr" role="tab" aria-selected="true">二维码</button>
+				</div>
+				<div id="qr-pane">[QR CODE]</div>
+				<div id="key-pane" style="display:none">
+					<div>%s<br>%s</div>
+					<button type="button">复制</button>
+				</div>
+				<button type="button" onclick="goStep4()">继续</button>
+			</div>
+
+			<div id="step4-modal" role="dialog" class="card" style="display:none;z-index:80">
+				<h3>输入验证码</h3>
+				<input id="otp-input" type="text" placeholder="000000">
+				<div id="otp-err" role="alert" style="display:none"></div>
+				<button type="button" onclick="submitCode()">继续</button>
+			</div>
+
+			<script>
+				const show = id => { document.getElementById(id).style.display = 'block'; };
+				const hide = id => { document.getElementById(id).style.display = 'none'; };
+				function closeP1() { hide('popup-welcome-1'); fetch('/mock/chatgpt/api/event?name=popup1'); }
+				function closeP2() { hide('popup-welcome-2'); fetch('/mock/chatgpt/api/event?name=popup2'); }
+				document.getElementById('avatar-trigger').addEventListener('pointerdown', (e) => {
+					if (e.button !== 0) return;
+					show('user-menu');
+					fetch('/mock/chatgpt/api/event?name=profile');
+				});
+				function openSettings() {
+					hide('user-menu');
+					show('settings-modal');
+					fetch('/mock/chatgpt/api/event?name=settings');
+				}
+				function openSecurityTab() {
+					hide('tab-general');
+					show('tab-security');
+					location.hash = '#settings/Security';
+				}
+				function onToggle() {
+					const sw = document.getElementById('auth-switch');
+					if (sw.getAttribute('aria-checked') === 'true') show('remove-modal');
+					else show('step1-modal');
+				}
+				async function confirmRemove() {
+					await fetch('/mock/chatgpt/api/disable', { method: 'POST' });
+					hide('remove-modal');
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'false');
+				}
+				function goStep2() { hide('step1-modal'); show('step2-modal'); }
+				function showKey() {
+					document.getElementById('tab-key').setAttribute('aria-selected', 'true');
+					document.getElementById('tab-qr').setAttribute('aria-selected', 'false');
+					hide('qr-pane'); show('key-pane');
+				}
+				function goStep4() { hide('step2-modal'); show('step4-modal'); }
+				async function submitCode() {
+					const code = document.getElementById('otp-input').value;
+					const resp = await fetch('/mock/chatgpt/api/verify', {
+						method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code })
+					});
+					if (!resp.ok) {
+						const err = document.getElementById('otp-err');
+						err.textContent = '验证码无效';
+						err.style.display = 'block';
+						return;
+					}
+					hide('step4-modal');
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'true');
+				}
+			</script>
+		</body></html>`, p1Style, p2Style, checked, newSecret[:22], newSecret[22:])
+	})
+
+	mockSrv := httptest.NewServer(mux)
+	defer mockSrv.Close()
+
+	srv := NewServer(nil, mockSrv.Client())
+	srv.codexJobs.setEndpoints(codexAutomationEndpoints{
+		AuthorizeURL:       mockSrv.URL + "/oauth/authorize",
+		TokenURL:           mockSrv.URL + "/oauth/token",
+		ChatGPTLoginURL:    mockSrv.URL + "/mock/chatgpt/login",
+		ChatGPTSecurityURL: mockSrv.URL + "/mock/chatgpt/workspace#settings/Security",
+		CallbackPort:       0,
+	})
+
+	started := time.Now()
+	job, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:           codexModeRotate2FA,
+		Headless:       true,
+		TimeoutSeconds: 45,
+	}, []GPTAccountInput{{
+		Email:      expectedEmail,
+		Password:   expectedPassword,
+		TOTPSecret: oldSecret,
+	}})
+	if err != nil {
+		t.Fatalf("startJob failed: %v", err)
+	}
+	snap := waitForTestCodexJob(t, job, 30*time.Second)
+	elapsed := time.Since(started)
+	if snap.Status != "completed" || len(snap.Results) != 1 {
+		t.Fatalf("popup + bottom-left profile menu 2FA flow failed (elapsed=%v): status=%s results=%+v logs=%+v", elapsed, snap.Status, snap.Results, snap.Logs)
+	}
+	if snap.Results[0].NewTOTPSecret != newSecret {
+		t.Fatalf("expected new_totp_secret=%q, got %q", newSecret, snap.Results[0].NewTOTPSecret)
+	}
+	mu.Lock()
+	gotP1, gotP2, gotProf, gotSet, gotActive := popup1Closed, popup2Closed, profileClicked, settingsOpened, activeSecret
+	mu.Unlock()
+	if !gotP1 || !gotP2 || !gotProf || !gotSet || gotActive != newSecret {
+		t.Fatalf("missing expected flow steps: popup1=%v popup2=%v profile=%v settings=%v active=%q", gotP1, gotP2, gotProf, gotSet, gotActive)
+	}
+	t.Logf("Popup dismiss + bottom-left Radix avatar -> Settings -> Security -> 4-step 2FA finished in %v", elapsed)
+}
+
+func TestCDPSessionPreserveWindowOnClose(t *testing.T) {
+	// Non-headless session with preserveOnClose armed must NOT delete its profile dir or kill process on Close().
+	dir := t.TempDir()
+	vis := &cdpSession{
+		profileDir: dir,
+		headless:   false,
+	}
+	vis.SetPreserveWindow(true)
+	if !vis.PreservesWindow() {
+		t.Fatal("expected non-headless session with preserve=true to report PreservesWindow()=true")
+	}
+	vis.Close()
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("expected preserved non-headless profile dir to remain intact after Close(), got err=%v", err)
+	}
+
+	// Once cleared (e.g. after new 2FA is verified), Close() must clean up normally.
+	vis.SetPreserveWindow(false)
+	if vis.PreservesWindow() {
+		t.Fatal("expected PreservesWindow()=false after clearing flag")
+	}
+	vis.Close()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected profile dir removed after clearing preserve flag and calling Close(), err=%v", err)
+	}
+
+	// Headless sessions must always clean up on Close() to prevent leaking invisible Chromium processes.
+	hDir := t.TempDir()
+	hl := &cdpSession{
+		profileDir: hDir,
+		headless:   true,
+	}
+	hl.SetPreserveWindow(true)
+	if hl.PreservesWindow() {
+		t.Fatal("expected headless session to report PreservesWindow()=false")
+	}
+	hl.Close()
+	if _, err := os.Stat(hDir); !os.IsNotExist(err) {
+		t.Fatalf("expected headless profile dir removed on Close(), err=%v", err)
 	}
 }

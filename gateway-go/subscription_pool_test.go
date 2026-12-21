@@ -232,7 +232,7 @@ func verifySubscriptionPools(t *testing.T, store *Store, rootToken, userToken, d
 	}
 	go send()
 	if auth := waitAuth(); auth != "Bearer codex-fixture-10" {
-		t.Fatal("non-idle fallback did not follow pool order")
+		t.Fatalf("non-idle fallback did not follow pool order: got %q", auth)
 	}
 	close(unblock)
 	for range 11 {

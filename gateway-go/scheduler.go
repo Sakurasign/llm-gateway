@@ -10,6 +10,18 @@ type channelLeases struct {
 	inFlight    map[leaseKey]int
 }
 
+func (s *channelLeases) currentInFlight(id int64) int {
+	if s == nil || id == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlight == nil {
+		return 0
+	}
+	return s.inFlight[leaseKey{id: id}]
+}
+
 // Imported routes can have different model IDs while sharing the same upstream credential.
 type leaseKey struct {
 	id     int64
@@ -44,7 +56,10 @@ func (s *channelLeases) acquirePreferred(ordered []Channel, preferredID int64) (
 
 	seen := make(map[leaseKey]struct{}, len(ordered))
 	var chosen Channel
-	chosenCount := -1
+	chosenSet := false
+	chosenLoadRate := 101
+	chosenIdle := false
+	chosenPreferred := false
 	for _, ch := range ordered {
 		if !ch.Enabled {
 			continue
@@ -55,17 +70,52 @@ func (s *channelLeases) acquirePreferred(ordered []Channel, preferredID int64) (
 		}
 		seen[key] = struct{}{}
 		n := s.inFlight[key]
-		if n >= limit {
+		chLimit := limit
+		if ch.maxInFlight > 0 {
+			chLimit = ch.maxInFlight
+		}
+		if n >= chLimit {
 			continue
 		}
-		if chosenCount < 0 || (n == 0 && chosenCount > 0) || ((n == 0) == (chosenCount == 0) && ch.ID == preferredID) {
-			chosen, chosenCount = ch, n
+		isIdle := n == 0
+		isPreferred := preferredID > 0 && ch.ID == preferredID
+		loadRate := (n * 100) / chLimit
+
+		// Sub2API-aligned scheduling order:
+		// 1. Priority ASC (lower number = higher priority; equal default 50 for normal pool accounts)
+		// 2. Idle-first spreading (idle accounts before busy accounts)
+		// 3. Sticky Session preferred account within the same idle/busy tier
+		// 4. LoadRate ASC (inFlight*100/concurrency)
+		// 5. LRU LastUsedUnix ASC (never-used 0 first, then oldest last_used_at first)
+		if !chosenSet {
+			chosen = ch
+			chosenSet = true
+			chosenLoadRate = loadRate
+			chosenIdle = isIdle
+			chosenPreferred = isPreferred
+			continue
 		}
-		if n == 0 && (preferredID == 0 || ch.ID == preferredID) {
-			break
+		better := false
+		switch {
+		case ch.priority != chosen.priority:
+			better = ch.priority < chosen.priority
+		case isIdle != chosenIdle:
+			better = isIdle
+		case isPreferred != chosenPreferred:
+			better = isPreferred
+		case loadRate != chosenLoadRate:
+			better = loadRate < chosenLoadRate
+		case ch.lastUsedUnix != chosen.lastUsedUnix:
+			better = ch.lastUsedUnix < chosen.lastUsedUnix
+		}
+		if better {
+			chosen = ch
+			chosenLoadRate = loadRate
+			chosenIdle = isIdle
+			chosenPreferred = isPreferred
 		}
 	}
-	if chosenCount < 0 {
+	if !chosenSet {
 		return Channel{}, nil, false
 	}
 

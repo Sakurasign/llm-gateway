@@ -68,26 +68,34 @@ function renderChart(): void {
     chart = echarts.init(chartEl.value)
   }
 
-  const axisColor = isDark.value ? '#8b95a5' : '#909399'
-  const splitColor = isDark.value ? '#1e242c' : '#f0f2f5'
+  const axisColor = isDark.value ? '#94a3b8' : '#64748b'
+  const splitColor = isDark.value ? 'rgba(148, 163, 184, 0.12)' : '#edf1f7'
+  const primaryColor = isDark.value ? '#818cf8' : '#4f46e5'
+  const emeraldColor = isDark.value ? '#34d399' : '#10b981'
 
   chart.setOption(
     {
       backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis' },
-      legend: { data: ['请求数', 'Token'], textStyle: { color: axisColor }, top: 0 },
-      grid: { left: 50, right: 50, top: 40, bottom: 30 },
+      tooltip: {
+        trigger: 'axis',
+        backgroundColor: isDark.value ? '#162033' : '#ffffff',
+        borderColor: isDark.value ? 'rgba(148,163,184,0.2)' : '#e5eaf2',
+        textStyle: { color: isDark.value ? '#f1f5f9' : '#0f172a', fontSize: 12 }
+      },
+      legend: { data: ['请求数', 'Token'], textStyle: { color: axisColor, fontSize: 12 }, top: 4, icon: 'roundRect' },
+      grid: { left: 48, right: 52, top: 42, bottom: 28 },
       xAxis: {
         type: 'category',
         data: lastSeries.map((r) => r.ts),
         axisLabel: { color: axisColor, fontSize: 11 },
-        axisLine: { lineStyle: { color: splitColor } }
+        axisLine: { lineStyle: { color: splitColor } },
+        axisTick: { show: false }
       },
       yAxis: [
         {
           type: 'value',
           axisLabel: { color: axisColor, fontSize: 11 },
-          splitLine: { lineStyle: { color: splitColor } }
+          splitLine: { lineStyle: { color: splitColor, type: 'dashed' } }
         },
         {
           type: 'value',
@@ -100,17 +108,26 @@ function renderChart(): void {
           name: '请求数',
           type: 'line',
           smooth: true,
+          symbolSize: 6,
+          lineStyle: { width: 2.5, color: primaryColor },
           data: lastSeries.map((r) => r.requests),
-          itemStyle: { color: '#4d9fff' },
-          areaStyle: { opacity: 0.12 }
+          itemStyle: { color: primaryColor },
+          areaStyle: {
+            color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+              { offset: 0, color: isDark.value ? 'rgba(129, 140, 248, 0.28)' : 'rgba(79, 70, 229, 0.20)' },
+              { offset: 1, color: isDark.value ? 'rgba(129, 140, 248, 0.01)' : 'rgba(79, 70, 229, 0.01)' }
+            ])
+          }
         },
         {
           name: 'Token',
           type: 'line',
           yAxisIndex: 1,
           smooth: true,
+          symbolSize: 6,
+          lineStyle: { width: 2.2, color: emeraldColor },
           data: lastSeries.map((r) => r.tokens),
-          itemStyle: { color: '#3ecf8e' }
+          itemStyle: { color: emeraldColor }
         }
       ]
     },

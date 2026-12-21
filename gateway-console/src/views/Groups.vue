@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { api, consoleSession } from '../api/client'
-import SubscriptionGroups from './SubscriptionGroups.vue'
+import Sub2GroupsView from './Sub2GroupsView.vue'
 import { accountRoutingModes } from '../api/display'
 import { accountPlatforms } from '../api/protocols'
 import type { AccountGroup, AccountGroupInput, AccountRoutingMode, UpstreamAccount } from '../api/types'
@@ -68,7 +68,7 @@ onMounted(() => { if (!consoleSession.value?.subscription_pools) void load() })
 </script>
 
 <template>
-  <SubscriptionGroups v-if="consoleSession?.subscription_pools" />
+  <Sub2GroupsView v-if="consoleSession?.subscription_pools" />
   <section v-else class="workspace-page" aria-labelledby="groups-heading">
     <div class="page-heading">
       <h1 id="groups-heading">分组管理</h1>

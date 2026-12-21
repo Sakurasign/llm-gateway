@@ -156,7 +156,7 @@ ALTER TABLE balance_ledger DROP CONSTRAINT IF EXISTS balance_ledger_kind_check;
 ALTER TABLE balance_ledger ADD CONSTRAINT balance_ledger_kind_check CHECK (kind IN ('LEGACY_OPENING','ADMIN_CREDIT','RESERVE','SETTLE_REFUND','SETTLE_EXTRA','SETTLE_EXACT','FULL_REFUND'));
 ALTER TABLE balance_ledger ADD COLUMN IF NOT EXISTS reconciled_by BIGINT REFERENCES users(id);
 CREATE INDEX IF NOT EXISTS idx_balance_ledger_user_id ON balance_ledger(user_id);
-` + subscriptionSchema + legacyBillsSchema + legacySubscriptionSchema + mfaSchema + gptVaultSchema + proxySchema + codexIntegrationsSchema
+` + subscriptionSchema + legacyBillsSchema + legacySubscriptionSchema + mfaSchema + gptVaultSchema + proxySchema + codexIntegrationsSchema + sub2ManagementSchema + sub2ScheduledTestsSchema
 
 type User struct {
 	ID                int64     `json:"id"`
@@ -197,6 +197,9 @@ type Channel struct {
 	legacyChannelID      int64
 	subscriptionIdentity string
 	subscriptionFormat   int
+	maxInFlight          int
+	priority             int
+	lastUsedUnix         int64
 	poolGroupID          *int64
 	nonce                []byte
 	ciphertext           []byte
@@ -559,12 +562,13 @@ func (s *Store) CreateAPIKey(ctx context.Context, userID, groupID int64, name st
 	if errors.Is(err, pgx.ErrNoRows) {
 		return APIKeyInfo{}, "", ErrKeyIssuanceDisabled
 	}
+	info.Managed = true
 	return info, rawKey, err
 }
 
 func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyInfo, error) {
 	rows, err := s.pool.Query(ctx,
-		`SELECT k.id,k.name,k.group_id,k.key_prefix,CASE WHEN k.revoked OR k.expires_at<=now() THEN 0 ELSE 1 END,k.created_at,
+		`SELECT k.id,k.name,k.group_id,k.key_prefix,CASE WHEN k.revoked OR k.expires_at<=now() THEN 0 ELSE 1 END,NOT k.revoked,k.created_at,
  EXTRACT(EPOCH FROM k.expires_at)::bigint,COALESCE(g.name,'') FROM api_keys k LEFT JOIN groups g ON k.group_id=g.id WHERE k.user_id=$1 ORDER BY k.id`,
 		userID,
 	)
@@ -575,7 +579,7 @@ func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyInfo, er
 	out := make([]APIKeyInfo, 0)
 	for rows.Next() {
 		var k APIKeyInfo
-		if err := rows.Scan(&k.ID, &k.Name, &k.GroupID, &k.KeyPrefix, &k.Status, &k.CreatedAt, &k.ExpiresAt, &k.GroupName); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.GroupID, &k.KeyPrefix, &k.Status, &k.Managed, &k.CreatedAt, &k.ExpiresAt, &k.GroupName); err != nil {
 			return nil, err
 		}
 		if k.GroupID == -1 {
@@ -690,7 +694,7 @@ func (s *Store) channelCandidates(ctx context.Context, endpoint, virtualModel st
 		}
 		if isFreeUnpricedProtocol(channel.Protocol) {
 			candidates = append(candidates, channel)
-		} else if _, err := s.GetPricing(channel.UpstreamModel); err == nil {
+		} else if _, err := s.GetPricingForChannel(channel.Protocol, channel.UpstreamModel); err == nil {
 			candidates = append(candidates, channel)
 		}
 	}

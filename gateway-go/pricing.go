@@ -83,3 +83,21 @@ func (s *Store) GetPricing(upstreamModel string) (Pricing, error) {
 	}
 	return Pricing{}, ErrNotFound
 }
+
+// GetPricingForChannel resolves pricing for a channel, falling back to the baseline Codex
+// subscription rate when an admin explicitly selects a newly-released upstream Codex model
+// that has not yet been added to pricing.json.
+func (s *Store) GetPricingForChannel(protocol, upstreamModel string) (Pricing, error) {
+	if price, err := s.GetPricing(upstreamModel); err == nil {
+		return price, nil
+	}
+	if protocol == codexProtocol {
+		for _, fallback := range []string{"gpt-5", "gpt-5.4", "gpt-4o-mini"} {
+			if price, err := s.GetPricing(fallback); err == nil {
+				price.Model = upstreamModel
+				return price, nil
+			}
+		}
+	}
+	return Pricing{}, ErrNotFound
+}

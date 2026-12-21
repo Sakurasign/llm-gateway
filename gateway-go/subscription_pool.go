@@ -180,29 +180,52 @@ func (s *Store) attachSubscriptionAccount(ctx context.Context, tx pgx.Tx, groupI
 	if err != nil {
 		return err
 	}
+	identity := account.identity(provider)
+	email := strings.TrimSpace(account.Email)
+	planType := ""
+	if provider == codexProtocol {
+		claims := parseCodexJWTClaims(account.AccessToken)
+		idClaims := parseCodexJWTClaims(account.IDToken)
+		email = firstNonEmpty(email, idClaims.Email, claims.Email)
+		planType = firstNonEmpty(idClaims.PlanType, claims.PlanType)
+	} else if provider == workBuddyProtocol {
+		planType = firstNonEmpty(account.Realm, "cn")
+	}
+	name := firstNonEmpty(email, identity)
 	var accountID int64
-	if err := tx.QueryRow(ctx, `INSERT INTO subscription_accounts(provider,identity,credential_nonce,credential_ciphertext,expires_at,refreshable,credential_format)
- VALUES($1,$2,$3,$4,$5,$6,1) ON CONFLICT (provider,identity) DO UPDATE SET
+	if err := tx.QueryRow(ctx, `INSERT INTO subscription_accounts(provider,identity,credential_nonce,credential_ciphertext,expires_at,refreshable,credential_format,name,email,plan_type)
+ VALUES($1,$2,$3,$4,$5,$6,1,$8,$9,$10) ON CONFLICT (provider,identity) DO UPDATE SET
  credential_nonce=CASE WHEN $7 THEN excluded.credential_nonce ELSE subscription_accounts.credential_nonce END,
  credential_ciphertext=CASE WHEN $7 THEN excluded.credential_ciphertext ELSE subscription_accounts.credential_ciphertext END,
  expires_at=CASE WHEN $7 THEN excluded.expires_at ELSE subscription_accounts.expires_at END,
  refreshable=CASE WHEN $7 THEN excluded.refreshable ELSE subscription_accounts.refreshable END,
- credential_format=CASE WHEN $7 THEN 1 ELSE subscription_accounts.credential_format END
- RETURNING id`, provider, account.identity(provider), nonce, encrypted, time.Unix(account.ExpiresAt, 0), account.RefreshToken != "", replaceCredential).Scan(&accountID); err != nil {
+ credential_format=CASE WHEN $7 THEN 1 ELSE subscription_accounts.credential_format END,
+ name=CASE WHEN subscription_accounts.name='' THEN excluded.name ELSE subscription_accounts.name END,
+ email=CASE WHEN excluded.email<>'' THEN excluded.email ELSE subscription_accounts.email END,
+ plan_type=CASE WHEN excluded.plan_type<>'' THEN excluded.plan_type ELSE subscription_accounts.plan_type END,
+ last_error=CASE WHEN $7 THEN '' ELSE subscription_accounts.last_error END,
+ updated_at=now()
+ RETURNING id`, provider, identity, nonce, encrypted, time.Unix(account.ExpiresAt, 0), account.RefreshToken != "", replaceCredential, name, email, planType).Scan(&accountID); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO subscription_group_members VALUES($1,$2) ON CONFLICT DO NOTHING`, groupID, accountID)
+	if groupID > 0 {
+		_, err = tx.Exec(ctx, `INSERT INTO subscription_group_members VALUES($1,$2) ON CONFLICT DO NOTHING`, groupID, accountID)
+	}
 	return err
 }
 
 func (s *Store) subscriptionCandidates(ctx context.Context, groupID int64, provider, model string, routeID int64) ([]Channel, error) {
 	realm := subscriptionRealmForModel(provider, model)
-	rows, err := s.pool.Query(ctx, `SELECT a.id,a.credential_nonce,a.credential_ciphertext,a.identity,a.credential_format FROM subscription_accounts a JOIN subscription_group_members m ON m.account_id=a.id
- WHERE m.group_id=$1 AND a.enabled AND (a.expires_at>now() OR a.refreshable) AND ($2='' OR split_part(a.identity,':',1)=$2)
+	rows, err := s.pool.Query(ctx, `SELECT a.id,a.credential_nonce,a.credential_ciphertext,a.identity,a.credential_format,a.concurrency,a.priority,COALESCE(EXTRACT(EPOCH FROM a.last_used_at)::bigint, 0) FROM subscription_accounts a
+ JOIN subscription_group_members m ON m.account_id=a.id
+ JOIN groups g ON g.id=m.group_id
+ WHERE m.group_id=$1 AND a.enabled AND a.schedulable AND (a.expires_at>now() OR a.refreshable) AND ($2='' OR split_part(a.identity,':',1)=$2)
  AND (a.cooldown_until IS NULL OR a.cooldown_until<=now())
  AND NOT EXISTS(SELECT 1 FROM subscription_model_cooldowns c WHERE c.account_id=a.id AND c.upstream_model=$3 AND c.cooldown_until>now())
+ AND (jsonb_array_length(a.selected_models) = 0 OR a.selected_models ? $3 OR a.selected_models ? regexp_replace($3, '^(cn|global):', ''))
  AND ($4::bigint>0 OR EXISTS(SELECT 1 FROM legacy_subscription_route_accounts ra WHERE ra.channel_id=$4 AND ra.account_id=a.id))
- AND a.provider=$5 ORDER BY a.id DESC`, groupID, realm, model, routeID, provider)
+ AND a.provider=$5
+ ORDER BY CASE WHEN g.preferred_account_id=a.id THEN 0 ELSE 1 END, a.priority ASC, COALESCE(EXTRACT(EPOCH FROM a.last_used_at)::bigint, 0) ASC, a.id DESC`, groupID, realm, model, routeID, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -210,10 +233,17 @@ func (s *Store) subscriptionCandidates(ctx context.Context, groupID int64, provi
 	data := make([]Channel, 0)
 	for rows.Next() {
 		var row Channel
+		var concurrency, priority int
+		var lastUsedUnix int64
 		row.Enabled = true
-		if err := rows.Scan(&row.ID, &row.nonce, &row.ciphertext, &row.subscriptionIdentity, &row.subscriptionFormat); err != nil {
+		if err := rows.Scan(&row.ID, &row.nonce, &row.ciphertext, &row.subscriptionIdentity, &row.subscriptionFormat, &concurrency, &priority, &lastUsedUnix); err != nil {
 			return nil, err
 		}
+		if concurrency > 0 {
+			row.maxInFlight = concurrency
+		}
+		row.priority = priority
+		row.lastUsedUnix = lastUsedUnix
 		data = append(data, row)
 	}
 	return data, rows.Err()
@@ -244,11 +274,13 @@ func (s *Server) subscriptionConnection(ctx context.Context, groupID int64, ch C
 		if err == nil {
 			credential = decoded
 			if credential.valid(ch.Protocol, time.Now()) {
+				_, _ = s.store.pool.Exec(ctx, `UPDATE subscription_accounts SET last_used_at=now(), last_error='' WHERE id=$1`, account.ID)
 				return credential, account.ID, release, nil
 			}
 			if credential.RefreshToken != "" {
 				updated, err := s.refreshSubscription(ctx, account.ID, ch.Protocol)
 				if err == nil {
+					_, _ = s.store.pool.Exec(ctx, `UPDATE subscription_accounts SET last_used_at=now(), last_error='' WHERE id=$1`, account.ID)
 					return updated, account.ID, release, nil
 				}
 			}
@@ -317,8 +349,9 @@ func rewriteSubscriptionRequest(protocol string, fields map[string]json.RawMessa
 // are transient and do not change which models a key is authorized to use.
 const subscriptionRouteHasAccount = `EXISTS (
  SELECT 1 FROM subscription_group_members m JOIN subscription_accounts a ON a.id=m.account_id
- WHERE m.group_id=c.pool_group_id AND a.provider=c.protocol AND a.enabled AND (a.expires_at>now() OR a.refreshable)
+ WHERE m.group_id=c.pool_group_id AND a.provider=c.protocol AND a.enabled AND a.schedulable AND (a.expires_at>now() OR a.refreshable)
  AND (c.protocol<>'workbuddy' OR split_part(a.identity,':',1)=CASE WHEN left(c.upstream_model,7)='global:' THEN 'global' ELSE 'cn' END)
+ AND (jsonb_array_length(a.selected_models) = 0 OR a.selected_models ? c.virtual_model OR a.selected_models ? c.upstream_model OR a.selected_models ? regexp_replace(c.upstream_model, '^(cn|global):', ''))
  AND (c.id>0 OR EXISTS(SELECT 1 FROM legacy_subscription_route_accounts ra WHERE ra.channel_id=c.id AND ra.account_id=a.id)))`
 
 func (s *Store) subscriptionGroups(ctx context.Context) ([]Group, error) {
@@ -345,7 +378,7 @@ func (s *Store) subscriptionGroups(ctx context.Context) ([]Group, error) {
 			seen[g.ID] = true
 			continue
 		}
-		if _, err := s.GetPricing(upstream); err == nil {
+		if _, err := s.GetPricingForChannel(protocol, upstream); err == nil {
 			groups = append(groups, g)
 			seen[g.ID] = true
 		}

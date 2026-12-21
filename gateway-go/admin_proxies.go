@@ -23,7 +23,7 @@ const proxySchema = `
 CREATE TABLE IF NOT EXISTS outbound_proxies (
  id BIGSERIAL PRIMARY KEY,
  name TEXT NOT NULL UNIQUE,
- protocol TEXT NOT NULL CHECK (protocol IN ('http', 'socks5')),
+ protocol TEXT NOT NULL CHECK (protocol IN ('http', 'https', 'socks5', 'socks5h')),
  host TEXT NOT NULL,
  port INT NOT NULL CHECK (port >= 1 AND port <= 65535),
  username TEXT NOT NULL DEFAULT '',
@@ -32,7 +32,28 @@ CREATE TABLE IF NOT EXISTS outbound_proxies (
  has_password BOOLEAN NOT NULL DEFAULT FALSE,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);`
+);
+ALTER TABLE outbound_proxies DROP CONSTRAINT IF EXISTS outbound_proxies_protocol_check;
+ALTER TABLE outbound_proxies ADD CONSTRAINT outbound_proxies_protocol_check CHECK (protocol IN ('http', 'https', 'socks5', 'socks5h'));
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS fallback_mode TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS backup_proxy_id BIGINT REFERENCES outbound_proxies(id) ON DELETE SET NULL;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS expiry_warn_days INT NOT NULL DEFAULT 7;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS exit_ip TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS country TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS country_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS region TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS city TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS latency_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS latency_ms BIGINT;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS latency_message TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_score INT;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_grade TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_checked_at BIGINT;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_items_json TEXT NOT NULL DEFAULT '[]';`
 
 type outboundProxyRecord struct {
 	ID          int64
@@ -111,12 +132,18 @@ FROM outbound_proxies WHERE id=$1`, id).Scan(
 }
 
 type outboundProxyInput struct {
-	Name     string  `json:"name"`
-	Protocol string  `json:"protocol"`
-	Host     string  `json:"host"`
-	Port     int     `json:"port"`
-	Username *string `json:"username"`
-	Password *string `json:"password"`
+	Name           string  `json:"name"`
+	Protocol       string  `json:"protocol"`
+	Host           string  `json:"host"`
+	Port           int     `json:"port"`
+	Username       *string `json:"username"`
+	Password       *string `json:"password"`
+	Status         string  `json:"status"`
+	ExpiresAt      *int64  `json:"expires_at"`
+	ClearExpiresAt bool    `json:"clear_expires_at"`
+	FallbackMode   string  `json:"fallback_mode"`
+	BackupProxyID  *int64  `json:"backup_proxy_id"`
+	ExpiryWarnDays *int    `json:"expiry_warn_days"`
 }
 
 func normalizeOutboundProxyInput(in outboundProxyInput) (name, protocol, host string, port int, username string, err error) {
@@ -125,8 +152,8 @@ func normalizeOutboundProxyInput(in outboundProxyInput) (name, protocol, host st
 		return "", "", "", 0, "", errors.New("代理名称不能为空且不超过 128 字符")
 	}
 	protocol = strings.ToLower(strings.TrimSpace(in.Protocol))
-	if protocol != "http" && protocol != "socks5" {
-		return "", "", "", 0, "", errors.New("协议仅支持 http 或 socks5")
+	if protocol != "http" && protocol != "https" && protocol != "socks5" && protocol != "socks5h" {
+		return "", "", "", 0, "", errors.New("协议仅支持 http、https、socks5 或 socks5h")
 	}
 	host = strings.TrimSpace(in.Host)
 	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
@@ -156,9 +183,10 @@ func normalizeOutboundProxyInput(in outboundProxyInput) (name, protocol, host st
 func (s *Server) handleListProxies(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	rows, err := s.store.pool.Query(r.Context(), `
-SELECT id, name, protocol, host, port, username, has_password
-FROM outbound_proxies
-ORDER BY id DESC`)
+SELECT p.id, p.name, p.protocol, p.host, p.port, p.username, p.has_password,
+       (SELECT count(*) FROM subscription_accounts a WHERE a.proxy_id = p.id) AS accounts
+FROM outbound_proxies p
+ORDER BY p.id DESC`)
 	if err != nil {
 		writeAPIError(w, 500, "server_error", "internal_error", "读取出站代理列表失败")
 		return
@@ -166,11 +194,11 @@ ORDER BY id DESC`)
 	defer rows.Close()
 	data := make([]map[string]any, 0)
 	for rows.Next() {
-		var id int64
+		var id, accountCount int64
 		var name, protocol, host, username string
 		var port int
 		var hasPassword bool
-		if err := rows.Scan(&id, &name, &protocol, &host, &port, &username, &hasPassword); err != nil {
+		if err := rows.Scan(&id, &name, &protocol, &host, &port, &username, &hasPassword, &accountCount); err != nil {
 			writeAPIError(w, 500, "server_error", "internal_error", "解析出站代理失败")
 			return
 		}
@@ -186,7 +214,7 @@ ORDER BY id DESC`)
 			"port":        port,
 			"username":    userVal,
 			"hasPassword": hasPassword,
-			"accounts":    0,
+			"accounts":    accountCount,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -220,11 +248,33 @@ func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if status != "inactive" {
+		status = "active"
+	}
+	fallbackMode := strings.ToLower(strings.TrimSpace(req.FallbackMode))
+	if fallbackMode != "proxy" && fallbackMode != "direct" {
+		fallbackMode = "none"
+	}
+	warnDays := 7
+	if req.ExpiryWarnDays != nil && *req.ExpiryWarnDays >= 0 {
+		warnDays = *req.ExpiryWarnDays
+	}
+	var expiresAt *time.Time
+	if req.ExpiresAt != nil && *req.ExpiresAt > 0 {
+		t := time.Unix(*req.ExpiresAt, 0).UTC()
+		expiresAt = &t
+	}
+	var backupProxyID *int64
+	if fallbackMode == "proxy" && req.BackupProxyID != nil && *req.BackupProxyID > 0 {
+		backupProxyID = req.BackupProxyID
+	}
+
 	var id int64
 	err = tx.QueryRow(r.Context(), `
-INSERT INTO outbound_proxies (name, protocol, host, port, username, has_password)
-VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id`, name, protocol, host, port, username, password != "").Scan(&id)
+INSERT INTO outbound_proxies (name, protocol, host, port, username, has_password, status, expires_at, fallback_mode, backup_proxy_id, expiry_warn_days)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+RETURNING id`, name, protocol, host, port, username, password != "", status, expiresAt, fallbackMode, backupProxyID, warnDays).Scan(&id)
 	if isUniqueViolation(err) {
 		writeAPIError(w, 409, "invalid_request_error", "conflict", "代理名称已存在")
 		return
@@ -309,10 +359,32 @@ FROM outbound_proxies WHERE id=$1 FOR UPDATE`, id).Scan(&oldProtocol, &oldHost, 
 		writeAPIError(w, 500, "server_error", "internal_error", "加密代理密码失败")
 		return
 	}
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	if status != "active" && status != "inactive" {
+		status = "active"
+	}
+	fallbackMode := strings.ToLower(strings.TrimSpace(req.FallbackMode))
+	if fallbackMode != "proxy" && fallbackMode != "direct" {
+		fallbackMode = "none"
+	}
+	warnDays := 7
+	if req.ExpiryWarnDays != nil && *req.ExpiryWarnDays >= 0 {
+		warnDays = *req.ExpiryWarnDays
+	}
+	var expiresAt *time.Time
+	if req.ExpiresAt != nil && *req.ExpiresAt > 0 {
+		t := time.Unix(*req.ExpiresAt, 0).UTC()
+		expiresAt = &t
+	}
+	var backupProxyID *int64
+	if fallbackMode == "proxy" && req.BackupProxyID != nil && *req.BackupProxyID > 0 && *req.BackupProxyID != id {
+		backupProxyID = req.BackupProxyID
+	}
 	_, err = tx.Exec(r.Context(), `
 UPDATE outbound_proxies
-SET name=$2, protocol=$3, host=$4, port=$5, username=$6, password_nonce=$7, password_ciphertext=$8, has_password=$9, updated_at=now()
-WHERE id=$1`, id, name, protocol, host, port, username, nonce, cipher, password != "")
+SET name=$2, protocol=$3, host=$4, port=$5, username=$6, password_nonce=$7, password_ciphertext=$8, has_password=$9,
+    status=$10, expires_at=$11, fallback_mode=$12, backup_proxy_id=$13, expiry_warn_days=$14, updated_at=now()
+WHERE id=$1`, id, name, protocol, host, port, username, nonce, cipher, password != "", status, expiresAt, fallbackMode, backupProxyID, warnDays)
 	if isUniqueViolation(err) {
 		writeAPIError(w, 409, "invalid_request_error", "conflict", "代理名称已存在")
 		return
@@ -593,4 +665,108 @@ func (s *Server) resolveCodexProxy(ctx context.Context, proxyID int64, rawProxy 
 		return clean, nil
 	}
 	return validateCodexProxy(rawProxy)
+}
+
+// resolveOrCreateOutboundProxyForOAuth binds a newly OAuth-authorized account to the exact proxy node
+// used during authorization:
+//   - If proxyID > 0, returns that managed outbound_proxies row.
+//   - Else if rawProxy is non-empty, finds an existing outbound_proxies row with the same protocol/host/port/username,
+//     or auto-creates one so Account Management displays and routes through the same node by default.
+//   - Else (direct mode), returns nil so the account defaults to direct connection.
+func (s *Store) resolveOrCreateOutboundProxyForOAuth(ctx context.Context, tx pgx.Tx, proxyID int64, rawProxy string) (*int64, string, error) {
+	if proxyID > 0 {
+		var id int64
+		var name string
+		err := tx.QueryRow(ctx, `SELECT id, name FROM outbound_proxies WHERE id=$1`, proxyID).Scan(&id, &name)
+		if err == nil && id > 0 {
+			return &id, name, nil
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, "", err
+		}
+	}
+
+	trimmed := strings.TrimSpace(rawProxy)
+	if trimmed == "" {
+		return nil, "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return nil, "", nil
+	}
+	proto := strings.ToLower(strings.TrimSpace(u.Scheme))
+	switch proto {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, "", nil
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	port := 0
+	if p := u.Port(); p != "" {
+		if n, convErr := strconv.Atoi(p); convErr == nil && n > 0 && n <= 65535 {
+			port = n
+		}
+	}
+	if port == 0 {
+		switch proto {
+		case "https":
+			port = 443
+		case "socks5", "socks5h":
+			port = 1080
+		default:
+			port = 80
+		}
+	}
+	username := ""
+	password := ""
+	if u.User != nil {
+		username = u.User.Username()
+		password, _ = u.User.Password()
+	}
+
+	var existingID int64
+	var existingName string
+	err = tx.QueryRow(ctx, `
+SELECT id, name FROM outbound_proxies
+WHERE LOWER(protocol)=$1 AND LOWER(host)=$2 AND port=$3 AND username=$4
+ORDER BY (status='active') DESC, id ASC
+LIMIT 1`, proto, host, port, username).Scan(&existingID, &existingName)
+	if err == nil && existingID > 0 {
+		return &existingID, existingName, nil
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", err
+	}
+
+	baseName := fmt.Sprintf("授权节点 %s://%s:%d", proto, host, port)
+	name := baseName
+	for suffix := 2; ; suffix++ {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM outbound_proxies WHERE name=$1)`, name).Scan(&exists); err != nil {
+			return nil, "", err
+		}
+		if !exists {
+			break
+		}
+		name = fmt.Sprintf("%s #%d", baseName, suffix)
+	}
+
+	var newID int64
+	err = tx.QueryRow(ctx, `
+INSERT INTO outbound_proxies (name, protocol, host, port, username, has_password, status)
+VALUES ($1, $2, $3, $4, $5, $6, 'active')
+RETURNING id`, name, proto, host, port, username, password != "").Scan(&newID)
+	if err != nil {
+		return nil, "", err
+	}
+	if password != "" {
+		nonce, cipher, sealErr := s.sealProxyPassword(newID, proto, host, port, password)
+		if sealErr != nil {
+			return nil, "", sealErr
+		}
+		if _, err := tx.Exec(ctx, `UPDATE outbound_proxies SET password_nonce=$2, password_ciphertext=$3 WHERE id=$1`, newID, nonce, cipher); err != nil {
+			return nil, "", err
+		}
+	}
+	return &newID, name, nil
 }
