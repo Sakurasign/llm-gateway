@@ -88,6 +88,37 @@ watch(
 const totpPreview = ref<CodexTOTPPreview>()
 const totpLoading = ref(false)
 
+// Live batch smart-parse preview
+const batchPreview = ref<{ accounts: { email: string; has_password: boolean; has_2fa: boolean; totp_secret: string }[]; skipped: number; issues: string[] }>()
+let batchPreviewTimer: ReturnType<typeof setTimeout> | null = null
+let batchPreviewSeq = 0
+
+watch(
+  () => form.value.batch_text,
+  val => {
+    if (batchPreviewTimer !== null) {
+      clearTimeout(batchPreviewTimer)
+      batchPreviewTimer = null
+    }
+    if (!val.trim()) {
+      batchPreviewSeq++
+      batchPreview.value = undefined
+      return
+    }
+    const seq = ++batchPreviewSeq
+    batchPreviewTimer = setTimeout(async () => {
+      try {
+        const res = await api.parseCodexAccounts(val)
+        if (!unmounted && seq === batchPreviewSeq) {
+          batchPreview.value = res
+        }
+      } catch {
+        // Ignore transient preview errors.
+      }
+    }, 300)
+  }
+)
+
 // Active job & serialized polling (prevents overlapping/out-of-order responses)
 const starting = ref(false)
 const rotatingLive = ref(false)
@@ -789,9 +820,35 @@ onUnmounted(() => {
                   aria-label="批量 GPT 账号"
                   autocomplete="off"
                   spellcheck="false"
-                  placeholder="可直接粘贴含无关信息的内容，例如：&#10;user1@example.com----password1----https://2fa.live/tok/JBSWY3DPEHPK3PXP&#10;user2@example.com----password2----GEZDGNBVGY3TQOJQ"
+                  placeholder="可直接粘贴含无关信息的内容，例如：&#10;user1@example.com----password1----https://2fa.live/tok/JBSWY3DPEHPK3PXP&#10;账号user2@example.com----密码password2--2faGEZDGNBVGY3TQOJQ"
                 />
               </el-form-item>
+              <div v-if="batchPreview" style="margin-bottom: 14px">
+                <el-alert
+                  v-if="batchPreview.issues.length > 0"
+                  type="warning"
+                  :closable="false"
+                  :title="batchPreview.issues.join('；')"
+                  style="margin-bottom: 8px"
+                />
+                <div v-if="batchPreview.accounts.length > 0" class="dim" style="margin-bottom: 6px">
+                  已识别 <strong>{{ batchPreview.accounts.length }}</strong> 个账号{{ batchPreview.skipped > 0 ? `（已自动忽略 ${batchPreview.skipped} 行无关信息）` : '' }}：
+                </div>
+                <el-table v-if="batchPreview.accounts.length > 0" :data="batchPreview.accounts" size="small" border max-height="180">
+                  <el-table-column prop="email" label="GPT 邮箱" min-width="200" show-overflow-tooltip />
+                  <el-table-column label="已识别密码" width="100">
+                    <template #default="{ row }">
+                      <el-tag size="small" :type="row.has_password ? 'success' : 'info'">{{ row.has_password ? '已提取' : '无密码' }}</el-tag>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="已识别 2FA" min-width="150">
+                    <template #default="{ row }">
+                      <el-tag v-if="row.has_2fa" size="small" type="success">{{ row.totp_secret }}</el-tag>
+                      <span v-else class="dim">无 2FA</span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </div>
             </template>
 
             <el-alert v-if="totpPreview" type="info" :closable="true" style="margin-bottom: 14px" @close="totpPreview = undefined">

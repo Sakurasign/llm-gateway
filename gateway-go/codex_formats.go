@@ -968,6 +968,7 @@ func NormalizeTOTPSecret(raw string) (string, error) {
 		}
 		s = tail
 	}
+	s = strip2FALabelFromRawSecret(s)
 	clean := strings.ToUpper(strings.NewReplacer(" ", "", "-", "", "\t", "", "\r", "", "\n", "").Replace(s))
 	if len(clean) < 16 || len(clean) > 128 {
 		return "", errors.New("2FA 密钥长度无效（需为至少 16 位 Base32 密钥或 otpauth://totp 链接）")
@@ -983,6 +984,51 @@ func NormalizeTOTPSecret(raw string) (string, error) {
 		return "", errors.New("无法使用该 2FA 密钥生成验证码")
 	}
 	return clean, nil
+}
+
+var (
+	nonBase32SecretLabelRE = regexp.MustCompile(`(?i)^(?:(?:这个是|这是|我的|账号|登录|谷歌|动态)?(?:2fa|totp|mfa|两步验证|双重验证|验证器|秘钥|密钥)(?:密钥|秘钥|码)?[:：=\s]+|(?:这个是|这是|我的|账号|登录|谷歌|动态)(?:2fa|totp|mfa|两步验证|双重验证|验证器|秘钥|密钥)[:：=\s]*|(?:2fa|totp|mfa)(?:密钥|秘钥|码)[:：=\s]*|(?:两步验证|双重验证|验证器|秘钥|密钥)[:：=\s]*)(.+)$`)
+	upperBase32BodyRE      = regexp.MustCompile(`^[A-Z2-7\s-]+$`)
+)
+
+func isValidRFC4648Base32Secret(raw string) bool {
+	clean := strings.ToUpper(strings.NewReplacer(" ", "", "-", "", "\t", "", "\r", "", "\n", "").Replace(raw))
+	if len(clean) < 16 || len(clean) > 128 {
+		return false
+	}
+	padded := clean
+	if rem := len(padded) % 8; rem != 0 {
+		padded += strings.Repeat("=", 8-rem)
+	}
+	_, err := base32.StdEncoding.DecodeString(padded)
+	return err == nil
+}
+
+// strip2FALabelFromRawSecret strips common glued prefixes like "2fa<UPPERCASE_BASE32>"
+// (including inside URLs such as https://2fa.live/tok/2fa<BASE32>) or Chinese labels
+// without ever altering a legitimate all-uppercase Base32 key that happens to begin with "2FA".
+func strip2FALabelFromRawSecret(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return s
+	}
+	if m := nonBase32SecretLabelRE.FindStringSubmatch(s); len(m) == 2 {
+		if tail := strings.TrimSpace(m[1]); tail != "" {
+			return tail
+		}
+	}
+	if len(s) >= 19 && strings.EqualFold(s[:3], "2fa") {
+		tail := strings.TrimSpace(s[3:])
+		// Mixed/lowercase "2fa" glued before an uppercase Base32 key (e.g. "2faJBSWY3DPEHPK3PXP").
+		if s[:3] != "2FA" && upperBase32BodyRE.MatchString(tail) && isValidRFC4648Base32Secret(tail) {
+			return tail
+		}
+		// All-uppercase "2FA" glued before a Base32 key when the combined string is invalid Base32 (e.g. 3+32=35 chars).
+		if !isValidRFC4648Base32Secret(s) && isValidRFC4648Base32Secret(tail) {
+			return tail
+		}
+	}
+	return s
 }
 
 // GenerateTOTPWithWait generates a fresh 6-digit RFC 6238 code and waits for the next 30s step if
@@ -1147,7 +1193,7 @@ func ParseGPTAccountSmart(text string) ([]GPTAccountInput, int, []string) {
 			}
 			totpSecret = norm
 		}
-		if email == "" || !looksLikeEmail(email) || password == "" {
+		if email == "" || !looksLikeEmail(email) || (password == "" && totpSecret == "") {
 			skipped++
 			continue
 		}
@@ -1238,12 +1284,18 @@ func isAllowedAccountPrefix(prefix string) bool {
 	return false
 }
 
-// extractEmailPrefix allows lines with clean leading labels like "账号:user@example.com" or "1. user@example.com",
+var gluedEmailPrefixRE = regexp.MustCompile(`(?i)^(?:gpt账号|gpt账户|gpt邮箱|openai账号|chatgpt账号|账号邮箱|登录邮箱|登录账号|账号|账户|邮箱)[:：=\-—\s]*([^\s:：,，;；]+@[^\s:：,，;；]+)$`)
+
+// extractEmailPrefix allows lines with clean leading labels like "账号:user@example.com", "账号user@example.com", or "1. user@example.com",
 // while rejecting arbitrary natural-language prose like "请联系 user@example.com: 感谢支持".
 func extractEmailPrefix(raw string) string {
 	s := strings.TrimSpace(raw)
 	if looksLikeEmail(s) {
 		return s
+	}
+	// Handle glued Chinese/explicit account labels with no space/colon (e.g. "账号user@example.com").
+	if m := gluedEmailPrefixRE.FindStringSubmatch(s); len(m) == 2 && looksLikeEmail(m[1]) {
+		return strings.TrimSpace(m[1])
 	}
 	// Find the boundary immediately before the trailing email token.
 	splitIdx := strings.LastIndexAny(s, " \t:：,，;；()[]{}<>\"'、")
@@ -1260,6 +1312,61 @@ func extractEmailPrefix(raw string) string {
 		return ""
 	}
 	return email
+}
+
+var (
+	gluedChinesePasswordPrefixRE  = regexp.MustCompile(`^(?:账号密码|登录密码|账户密码|gpt密码|GPT密码|密码|口令)[:：=\s]*(.+)$`)
+	labeledEnglishPasswordPrefixRE = regexp.MustCompile(`(?i)^(?:password|passwd|pass|pwd)[:：=]\s*(.+)$`)
+	strictUpperBase32RE           = regexp.MustCompile(`^[A-Z2-7\s-]+$`)
+)
+
+func stripLabeledPasswordPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if m := gluedChinesePasswordPrefixRE.FindStringSubmatch(trimmed); len(m) == 2 && m[1] != "" {
+		return m[1]
+	}
+	if m := labeledEnglishPasswordPrefixRE.FindStringSubmatch(trimmed); len(m) == 2 && m[1] != "" {
+		return m[1]
+	}
+	return raw
+}
+
+// looksLikeStandalone2FASecret detects values that are unmistakably a 2FA secret rather than a password
+// (explicit otpauth/2fa.live URL, labeled "2faXXXX" token, or pure uppercase Base32 TOTP seed).
+func looksLikeStandalone2FASecret(raw string) (string, bool) {
+	cand := trimSmartSubtoken(strings.TrimSpace(raw))
+	if cand == "" {
+		return "", false
+	}
+	if isExplicit2FAToken(cand) {
+		if norm, err := NormalizeTOTPSecret(cand); err == nil && norm != "" {
+			return norm, true
+		}
+		return "", false
+	}
+	if norm, ok := extractLabeled2FASecret(cand); ok {
+		return norm, true
+	}
+	if !strictUpperBase32RE.MatchString(cand) {
+		return "", false
+	}
+	compact := strings.NewReplacer(" ", "", "-", "").Replace(cand)
+	if len(compact) < 16 || len(compact) > 64 {
+		return "", false
+	}
+	hasDigit := strings.ContainsAny(compact, "234567")
+	standardLen := len(compact) == 16 || len(compact) == 26 || len(compact) == 32 || len(compact) == 52
+	if !hasDigit && !standardLen {
+		return "", false
+	}
+	norm, err := NormalizeTOTPSecret(compact)
+	if err != nil || norm == "" {
+		return "", false
+	}
+	return norm, true
 }
 
 func appendUniqueSecret(list []string, val string) []string {
@@ -1429,16 +1536,26 @@ func splitAccountLineSmart(line string) ([]string, error) {
 		return nil, errIrrelevantLine
 	}
 
-	delims := []string{"----", "\t", "|", ";", ",", ":"}
+	delims := []string{"----", "---", "--", "——", "\t", "|", ";", ",", ":"}
 	bestDelim := ""
 	bestPos := len(trimmedLeft) + 1
 	for _, d := range delims {
-		if pos := strings.Index(trimmedLeft[atIdx+1:], d); pos >= 0 {
-			absPos := atIdx + 1 + pos
+		searchFrom := atIdx + 1
+		for searchFrom < len(trimmedLeft) {
+			rel := strings.Index(trimmedLeft[searchFrom:], d)
+			if rel < 0 {
+				break
+			}
+			absPos := searchFrom + rel
+			searchFrom = absPos + len(d)
+			if extractEmailPrefix(trimmedLeft[:absPos]) == "" {
+				continue
+			}
 			if absPos < bestPos || (absPos == bestPos && len(d) > len(bestDelim)) {
 				bestPos = absPos
 				bestDelim = d
 			}
+			break
 		}
 	}
 	if bestDelim == "" {
@@ -1461,10 +1578,13 @@ func splitAccountLineSmart(line string) ([]string, error) {
 			if cols[0] == "" {
 				return nil, errors.New("缺少密码")
 			}
-			if cleanPW, sec, ok := splitTrailing2FAFromPassword(cols[0]); ok {
-				return []string{email, cleanPW, sec}, nil
+			if sec, ok := looksLikeStandalone2FASecret(cols[0]); ok {
+				return []string{email, "", sec}, nil
 			}
-			return []string{email, cols[0]}, nil
+			if cleanPW, sec, ok := splitTrailing2FAFromPassword(cols[0]); ok {
+				return []string{email, stripLabeledPasswordPrefix(cleanPW), sec}, nil
+			}
+			return []string{email, stripLabeledPasswordPrefix(cols[0])}, nil
 		}
 		var allMatches []string
 		first2FAIdx := -1
@@ -1492,6 +1612,14 @@ func splitAccountLineSmart(line string) ([]string, error) {
 					first2FAIdx = i
 				}
 				matchIdxSet[i] = true
+				continue
+			}
+			if norm, ok := extractLabeled2FASecret(cand); ok {
+				allMatches = appendUniqueSecret(allMatches, norm)
+				if first2FAIdx < 0 {
+					first2FAIdx = i
+				}
+				matchIdxSet[i] = true
 			}
 		}
 		if len(allMatches) > 1 {
@@ -1506,7 +1634,7 @@ func splitAccountLineSmart(line string) ([]string, error) {
 			}
 			// Preserve colons inside passwords preceding the 2FA token (e.g. "pw:part:https://2fa.live/tok/..."),
 			// never silently truncating the password (P1-02).
-			password := strings.Join(cols[:first2FAIdx], ":")
+			password := stripLabeledPasswordPrefix(strings.Join(cols[:first2FAIdx], ":"))
 			if password == "" {
 				return nil, errors.New("缺少密码")
 			}
@@ -1519,19 +1647,28 @@ func splitAccountLineSmart(line string) ([]string, error) {
 			return nil, errors.New("缺少密码")
 		}
 		// Single 3rd column on colon line: pass through so ParseGPTAccountSmart validates it strictly.
-		return []string{email, cols[0], cols[1]}, nil
+		return []string{email, stripLabeledPasswordPrefix(cols[0]), cols[1]}, nil
 	}
 
 	cols = strings.Split(rest, bestDelim)
 	password := cols[0]
 	if password == "" {
+		// Handle lines like "email--------2FA" where password is empty between delimiters.
+		if len(cols) >= 2 {
+			if sec, ok := looksLikeStandalone2FASecret(cols[1]); ok {
+				return []string{email, "", sec}, nil
+			}
+		}
 		return nil, errors.New("缺少密码")
 	}
 	if len(cols) == 1 {
-		if cleanPW, sec, ok := splitTrailing2FAFromPassword(password); ok {
-			return []string{email, cleanPW, sec}, nil
+		if sec, ok := looksLikeStandalone2FASecret(password); ok {
+			return []string{email, "", sec}, nil
 		}
-		return []string{email, password}, nil
+		if cleanPW, sec, ok := splitTrailing2FAFromPassword(password); ok {
+			return []string{email, stripLabeledPasswordPrefix(cleanPW), sec}, nil
+		}
+		return []string{email, stripLabeledPasswordPrefix(password)}, nil
 	}
 
 	var allMatches []string
@@ -1583,13 +1720,36 @@ func splitAccountLineSmart(line string) ([]string, error) {
 		return nil, errors.New("该行包含多个不同的 2FA 密钥候选，存在解析歧义，请改用单账号表单")
 	}
 	if len(allMatches) == 1 {
-		return []string{email, password, allMatches[0]}, nil
+		cleanPW := stripLabeledPasswordPrefix(password)
+		if splitPW, trailingSec, ok := splitTrailing2FAFromPassword(cleanPW); ok {
+			if trailingSec == allMatches[0] {
+				cleanPW = stripLabeledPasswordPrefix(splitPW)
+			} else {
+				return nil, errors.New("该行包含多个不同的 2FA 密钥候选，存在解析歧义，请改用单账号表单")
+			}
+		}
+		return []string{email, cleanPW, allMatches[0]}, nil
+	}
+	// If column 0 itself is unmistakably a 2FA secret (e.g. "email----2FA----password" or "email----2FA----http://..."),
+	// never treat it as the password.
+	if sec, ok := looksLikeStandalone2FASecret(password); ok {
+		altPW := ""
+		for _, rawCol := range cols[1:] {
+			c := strings.TrimSpace(rawCol)
+			lowC := strings.ToLower(c)
+			if c == "" || strings.HasPrefix(lowC, "http://") || strings.HasPrefix(lowC, "https://") || strings.HasPrefix(lowC, "otpauth://") {
+				continue
+			}
+			altPW = stripLabeledPasswordPrefix(rawCol)
+			break
+		}
+		return []string{email, altPW, sec}, nil
 	}
 	if cleanPW, sec, ok := splitTrailing2FAFromPassword(password); ok {
-		return []string{email, cleanPW, sec}, nil
+		return []string{email, stripLabeledPasswordPrefix(cleanPW), sec}, nil
 	}
 	// No valid or explicit 2FA found in extra columns -> treat extra columns as irrelevant notes.
-	return []string{email, password}, nil
+	return []string{email, stripLabeledPasswordPrefix(password)}, nil
 }
 
 // splitAccountLineStrict chooses the delimiter that appears FIRST right after the email address

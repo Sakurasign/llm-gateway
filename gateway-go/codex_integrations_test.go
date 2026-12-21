@@ -222,6 +222,36 @@ func TestCodexIntegrationsPortedFromExtractor(t *testing.T) {
 		t.Fatalf("urlWithQueryEmail mismatch: len=%d issues=%v parsed=%+v", len(parsedURL), urlIssues, parsedURL)
 	}
 
+	// 9b. Glued Chinese prefixes ("账号...", "密码..."), mixed "--2fa...", URL tail "/tok/2fa...",
+	// 2FA-only lines, and reversed "email----2FA----password" lines must NEVER put 2FA into Password.
+	const key32A = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+	const key32B = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+	cardInput := "=== 卡密内容 ===\n" +
+		"账号alpha+tag@example.invalid----密码AbC%Def123456--2fa" + key32A + "----http://1.2.3.4:28017/api/plus/v4/getcode?id=alpha@example.invalid\n" +
+		"账号beta@example.invalid----密码$p0@A^BC@!defg#h----https://2fa.live/tok/2fa" + key32B + "\n" +
+		"gamma@example.invalid----" + key32A + "\n" +
+		"delta@example.invalid----" + key32B + "----RealPass!88\n"
+	cardRows, cardSkipped, cardIssues := ParseGPTAccountSmart(cardInput)
+	if len(cardIssues) != 0 || cardSkipped != 1 || len(cardRows) != 4 {
+		t.Fatalf("cardInput parse mismatch: len=%d skipped=%d issues=%v rows=%+v", len(cardRows), cardSkipped, cardIssues, cardRows)
+	}
+	if cardRows[0].Email != "alpha+tag@example.invalid" || cardRows[0].Password != "AbC%Def123456" || cardRows[0].TOTPSecret != key32A {
+		t.Fatalf("cardRows[0] mismatch: %+v", cardRows[0])
+	}
+	if cardRows[1].Email != "beta@example.invalid" || cardRows[1].Password != "$p0@A^BC@!defg#h" || cardRows[1].TOTPSecret != key32B {
+		t.Fatalf("cardRows[1] mismatch: %+v", cardRows[1])
+	}
+	if cardRows[2].Email != "gamma@example.invalid" || cardRows[2].Password != "" || cardRows[2].TOTPSecret != key32A {
+		t.Fatalf("cardRows[2] 2FA-only row must not treat 2FA as password: %+v", cardRows[2])
+	}
+	if cardRows[3].Email != "delta@example.invalid" || cardRows[3].Password != "RealPass!88" || cardRows[3].TOTPSecret != key32B {
+		t.Fatalf("cardRows[3] reversed 2FA/password row mismatch: %+v", cardRows[3])
+	}
+	// Legitimate all-uppercase 16-char Base32 key starting with "2FA" must stay intact.
+	if keep2FA, err := NormalizeTOTPSecret("2FAAAAAAAAAAAAAA"); err != nil || keep2FA != "2FAAAAAAAAAAAAAA" {
+		t.Fatalf("legitimate 2FA-prefixed Base32 key was altered: got=%q err=%v", keep2FA, err)
+	}
+
 	// 10. Three-way config conversion round-trip: Cockpit <-> Sub2API <-> CPA
 	cockpitRaw, _ := json.Marshal(BuildCockpitToolsExport([]CodexExtractedAccount{acc}, false))
 	convFromCockpit, fmt1, err := ParseCodexConvertInput(cockpitRaw)
