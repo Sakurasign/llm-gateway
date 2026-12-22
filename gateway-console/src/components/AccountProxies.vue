@@ -1136,7 +1136,16 @@ onMounted(() => {
   </div>
 
   <!-- Universal Import / Subscription Node Unpack Dialog -->
-  <el-dialog v-model="importDialog" title="导入 / 拆分订阅节点到 IP 管理" width="min(820px, 96vw)" destroy-on-close>
+  <el-dialog
+    v-model="importDialog"
+    title="导入 / 拆分订阅节点到 IP 管理"
+    width="min(880px, 94vw)"
+    class="sakura-proxy-dialog"
+    align-center
+    append-to-body
+    draggable
+    destroy-on-close
+  >
     <div class="import-hero">
       <div class="import-formats-note">
         支持<strong>任意格式</strong>直接粘贴或上传文件，系统会自动把里面的代理节点拆出来放进 IP 管理：
@@ -1156,7 +1165,7 @@ onMounted(() => {
     <el-input
       v-model="importRaw"
       type="textarea"
-      :rows="6"
+      :rows="previewResult ? 3 : 6"
       placeholder="粘贴订阅链接（https://...）、Clash YAML 全文、Base64 订阅、vless:// / vmess:// / trojan:// / hy2:// 节点链接，或 1.2.3.4:1080:user:pass 等任意代理列表..."
       @input="previewResult = null"
     />
@@ -1287,7 +1296,7 @@ onMounted(() => {
   </el-dialog>
 
   <!-- Saved Subscription Sources Dialog -->
-  <el-dialog v-model="subsDialog" title="代理订阅源管理（一键同步拆分节点）" width="min(780px, 95vw)" destroy-on-close>
+  <el-dialog v-model="subsDialog" title="代理订阅源管理（一键同步拆分节点）" width="min(820px, 94vw)" class="sakura-proxy-dialog" align-center append-to-body draggable destroy-on-close>
     <div class="sub-add-bar">
       <el-input v-model="newSubForm.name" placeholder="订阅名称（可选）" style="width: 150px" />
       <el-input v-model="newSubForm.url" placeholder="粘贴机场订阅链接或代理商提取 API 链接 https://..." style="flex: 1" />
@@ -1338,7 +1347,7 @@ onMounted(() => {
   </el-dialog>
 
   <!-- Single Create / Edit Proxy Dialog -->
-  <el-dialog v-model="formDialog" :title="editingProxy ? '编辑代理节点' : '添加单个代理节点'" width="min(580px, 94vw)" destroy-on-close>
+  <el-dialog v-model="formDialog" :title="editingProxy ? '编辑代理节点' : '添加单个代理节点'" width="min(600px, 94vw)" class="sakura-proxy-dialog" align-center append-to-body draggable destroy-on-close>
     <div class="quick-paste-bar">
       <el-input
         v-model="quickPasteLine"
@@ -1424,7 +1433,7 @@ onMounted(() => {
   </el-dialog>
 
   <!-- Quality Check Report Dialog -->
-  <el-dialog v-model="qualityDialog" :title="qualityReportTitle" width="min(680px, 95vw)" destroy-on-close>
+  <el-dialog v-model="qualityDialog" :title="qualityReportTitle" width="min(700px, 94vw)" class="sakura-proxy-dialog" align-center append-to-body draggable destroy-on-close>
     <div v-if="qualityReport" class="quality-report">
       <div class="qr-summary-card">
         <div class="qr-summary-left">
@@ -1476,7 +1485,7 @@ onMounted(() => {
   </el-dialog>
 
   <!-- Bound Accounts Dialog -->
-  <el-dialog v-model="accountsDialog" :title="`关联账号：${accountsProxy?.name || ''}`" width="min(560px, 94vw)" destroy-on-close>
+  <el-dialog v-model="accountsDialog" :title="`关联账号：${accountsProxy?.name || ''}`" width="min(580px, 94vw)" class="sakura-proxy-dialog" align-center append-to-body draggable destroy-on-close>
     <el-table v-loading="accountsLoading" :data="proxyAccounts" size="small" empty-text="暂无账号绑定此代理">
       <el-table-column prop="name" label="账号名称" min-width="180" />
       <el-table-column label="平台 / 类型" width="140">
@@ -1493,7 +1502,7 @@ onMounted(() => {
   </el-dialog>
 
   <!-- Export Dialog -->
-  <el-dialog v-model="exportDialog" title="导出代理配置" width="min(580px, 94vw)" destroy-on-close>
+  <el-dialog v-model="exportDialog" title="导出代理配置" width="min(600px, 94vw)" class="sakura-proxy-dialog" align-center append-to-body draggable destroy-on-close>
     <el-input v-model="exportJson" type="textarea" :rows="10" readonly />
     <template #footer>
       <el-button @click="exportDialog = false">关闭</el-button>
@@ -1559,7 +1568,25 @@ onMounted(() => {
 .stat-ok { color: #059669; }
 :global(html.dark) .stat-ok { color: #34d399; }
 .preview-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.preview-table-wrap { max-height: 270px; overflow: auto; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--panel); }
+.preview-table-wrap { max-height: min(360px, 40vh); overflow: auto; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--panel); }
+
+:global(.sakura-proxy-dialog) {
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  margin: 0 auto !important;
+}
+:global(.sakura-proxy-dialog .el-dialog__header),
+:global(.sakura-proxy-dialog .el-dialog__footer) {
+  flex-shrink: 0;
+}
+:global(.sakura-proxy-dialog .el-dialog__body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-top: 12px;
+  padding-bottom: 12px;
+}
 .preview-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .preview-table th, .preview-table td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--border-subtle); }
 .preview-table th { position: sticky; top: 0; background: var(--panel-2); font-weight: 600; z-index: 1; }
