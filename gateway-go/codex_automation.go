@@ -1543,7 +1543,6 @@ const jsInspectAuthPage = `(() => {
     return t.includes('sms') || t.includes('phone') || t.includes('verify') || t === 'continue' || raw.includes('短信') || raw.includes('手机') || raw.includes('验证') || raw.includes('继续');
   });
 
-  const lowerTitle = (document.title || '').toLowerCase();
   const isAuthErrorPage = lowerTitle.includes('authentication error') || lower.includes('authentication error') || lower.includes('copy diagnostics');
 
   const hasConsent = !isAuthErrorPage && !emailEl && !passwordEl && !codeEl && !phoneEl && !hasPhoneTrigger && (
