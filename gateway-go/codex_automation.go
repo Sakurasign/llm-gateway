@@ -1590,9 +1590,18 @@ const jsInspectAuthPage = `(() => {
   const errNodes = Array.from(document.querySelectorAll('[role="alert"], [data-error="true"], .error-message, [class*="error" i]')).filter(isVisible);
   for (const node of errNodes) {
     const t = (node.innerText || '').trim();
-    if (t && t.length < 240 && !t.toLowerCase().includes('cookie')) {
+    const tl = t.toLowerCase();
+    if (t && t.length < 240 && !tl.includes('cookie') && tl !== 'diagnostics' && !tl.startsWith('diagnostics\n') && tl !== 'diagnostics copy diagnostics') {
       errorText = t;
       break;
+    }
+  }
+  if (isAuthErrorPage && (!errorText || errorText.toLowerCase().includes('copy diagnostics'))) {
+    const mainEl = document.querySelector('main') || document.body;
+    const rawMain = (mainEl && mainEl.innerText ? mainEl.innerText : bodyText || '').replace(/\s+/g, ' ').trim();
+    const cleaned = rawMain.replace(/copy diagnostics/ig, '').replace(/diagnostics\s*$/ig, '').trim();
+    if (cleaned) {
+      errorText = cleaned.slice(0, 320);
     }
   }
 
@@ -2180,10 +2189,19 @@ func (m *codexAutomationManager) driveLoginLoop(
 		if st.ErrorText != "" && st.ErrorText != lastErr {
 			lastErr = st.ErrorText
 			low := strings.ToLower(st.ErrorText)
+			if strings.Contains(low, "deleted or deactivated") ||
+				strings.Contains(low, "has been deleted") ||
+				strings.Contains(low, "was deleted") ||
+				strings.Contains(low, "account has been deactivated") ||
+				strings.Contains(low, "account is deactivated") ||
+				strings.Contains(low, "do not have an account") ||
+				strings.Contains(st.ErrorText, "已被删除") ||
+				strings.Contains(st.ErrorText, "已停用") {
+				return "", errors.New("上游账号已被删除或停用: " + sanitizeUpstreamMessage(st.ErrorText, acc.Password, acc.TOTPSecret, smsCfg.APIKey))
+			}
 			if strings.Contains(low, "wrong email or password") ||
 				strings.Contains(low, "incorrect email") ||
 				strings.Contains(low, "invalid credentials") ||
-				strings.Contains(low, "account has been deactivated") ||
 				strings.Contains(st.ErrorText, "密码错误") ||
 				strings.Contains(st.ErrorText, "邮箱或密码不正确") ||
 				strings.Contains(st.ErrorText, "电子邮件地址或密码不正确") {
@@ -2192,7 +2210,11 @@ func (m *codexAutomationManager) driveLoginLoop(
 			job.addLog(acc.Email, "页面返回验证提示: "+sanitizeUpstreamMessage(st.ErrorText, acc.Password, acc.TOTPSecret, smsCfg.APIKey))
 		}
 		if strings.Contains(strings.ToLower(st.Title), "authentication error") || strings.Contains(strings.ToLower(st.ErrorText), "copy diagnostics") {
-			return "", errors.New("OpenAI 返回 Authentication Error（常见原因：当前代理出口 IP 或 Docker Alpine Chromium 指纹触发 OpenAI MFA 风控，请更换更纯净的住宅 IP 节点或使用 Windows 宿主机真实浏览器模式重试）")
+			detail := sanitizeUpstreamMessage(st.ErrorText, acc.Password, acc.TOTPSecret, smsCfg.APIKey)
+			if detail != "" {
+				return "", errors.New("OpenAI 登录报错（Authentication Error）: " + detail)
+			}
+			return "", errors.New("OpenAI 返回 Authentication Error（账号异常或当前出口 IP 被风控）")
 		}
 
 		if st.HasPhoneTrigger && smsAutoReady && smsPhoneTriggerClicks < 2 {
@@ -3122,9 +3144,18 @@ const jsInspectMFAPage = `(() => {
   const errNodes = Array.from(document.querySelectorAll('[role="alert"], [data-error="true"], .error-message, [class*="error" i]')).filter(isVisible);
   for (const node of errNodes) {
     const t = (node.innerText || '').trim();
-    if (t && t.length < 240 && !t.toLowerCase().includes('cookie')) {
+    const tl = t.toLowerCase();
+    if (t && t.length < 240 && !tl.includes('cookie') && tl !== 'diagnostics' && !tl.startsWith('diagnostics\n') && tl !== 'diagnostics copy diagnostics') {
       errorText = t;
       break;
+    }
+  }
+  if (isAuthErrorPage && (!errorText || errorText.toLowerCase().includes('copy diagnostics'))) {
+    const mainEl = document.querySelector('main') || document.body;
+    const rawMain = (mainEl && mainEl.innerText ? mainEl.innerText : bodyText || '').replace(/\s+/g, ' ').trim();
+    const cleaned = rawMain.replace(/copy diagnostics/ig, '').replace(/diagnostics\s*$/ig, '').trim();
+    if (cleaned) {
+      errorText = cleaned.slice(0, 320);
     }
   }
 
