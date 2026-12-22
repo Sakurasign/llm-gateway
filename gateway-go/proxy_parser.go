@@ -260,7 +260,7 @@ func fetchSubscriptionBody(ctx context.Context, rawURL, userAgent string) (body 
 	if suggestedName == "" {
 		suggestedName = u.Hostname()
 	}
-	const maxSubBytes = 10 << 20 // 10 MiB
+	const maxSubBytes = 16 << 20 // 16 MiB
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSubBytes+1))
 	if err != nil {
 		return nil, suggestedName, fmt.Errorf("读取订阅内容失败: %w", err)
@@ -611,17 +611,25 @@ func parseClashYAML(text string) *parseProxyContentResult {
 	res := &parseProxyContentResult{DetectedFormat: "clash_yaml"}
 	var rawList []map[string]any
 
-	var fullDoc map[string]any
-	if err := yaml.Unmarshal([]byte(text), &fullDoc); err == nil && len(fullDoc) > 0 {
-		res.dnsCtx = extractClashDNSContext(fullDoc)
-	}
-
+	// Single-pass unmarshal of only dns, hosts, and proxies so giant Clash configs with
+	// 10,000+ rules parse rapidly without allocating rule slices.
 	var doc struct {
+		DNS     map[string]any   `yaml:"dns"`
+		Hosts   map[string]any   `yaml:"hosts"`
 		Proxies []map[string]any `yaml:"proxies"`
 	}
-	if err := yaml.Unmarshal([]byte(text), &doc); err == nil && len(doc.Proxies) > 0 {
-		rawList = doc.Proxies
-	} else {
+	if err := yaml.Unmarshal([]byte(text), &doc); err == nil {
+		if len(doc.DNS) > 0 || len(doc.Hosts) > 0 {
+			res.dnsCtx = extractClashDNSContext(map[string]any{
+				"dns":   doc.DNS,
+				"hosts": doc.Hosts,
+			})
+		}
+		if len(doc.Proxies) > 0 {
+			rawList = doc.Proxies
+		}
+	}
+	if len(rawList) == 0 {
 		// Also accept a bare YAML list of proxy objects: `- {name: ..., type: ..., server: ..., port: ...}`
 		var list []map[string]any
 		if err := yaml.Unmarshal([]byte(text), &list); err == nil && len(list) > 0 {

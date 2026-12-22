@@ -888,7 +888,7 @@ func (s *Server) handleParseProxyPreview(w http.ResponseWriter, r *http.Request)
 		DefaultProtocol string `json:"default_protocol"`
 		CustomDNS       string `json:"custom_dns"`
 	}
-	if err := decodeJSON(r, 8<<20, &req); err != nil {
+	if err := decodeJSON(r, 16<<20, &req); err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求 JSON 格式无效")
 		return
 	}
@@ -1181,7 +1181,7 @@ func (s *Server) handleSub2BatchCreateProxies(w http.ResponseWriter, r *http.Req
 		SubscriptionName string               `json:"subscription_name"`
 		Items            []outboundProxyInput `json:"items"`
 	}
-	if err := decodeJSON(r, 8<<20, &req); err != nil {
+	if err := decodeJSON(r, 16<<20, &req); err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求 JSON 格式无效")
 		return
 	}
@@ -1380,7 +1380,7 @@ func (s *Server) handleSub2ImportProxies(w http.ResponseWriter, r *http.Request)
 		CustomDNS       string `json:"custom_dns"`
 		SkipDuplicates  *bool  `json:"skip_duplicates"`
 	}
-	if err := decodeJSON(r, 8<<20, &req); err != nil || strings.TrimSpace(req.RawJSON) == "" {
+	if err := decodeJSON(r, 16<<20, &req); err != nil || strings.TrimSpace(req.RawJSON) == "" {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请提供代理配置、订阅链接或节点列表")
 		return
 	}
