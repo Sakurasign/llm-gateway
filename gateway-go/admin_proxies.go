@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,10 +21,24 @@ import (
 )
 
 const proxySchema = `
+CREATE TABLE IF NOT EXISTS proxy_subscriptions (
+ id BIGSERIAL PRIMARY KEY,
+ name TEXT NOT NULL UNIQUE,
+ url TEXT NOT NULL,
+ default_protocol TEXT NOT NULL DEFAULT 'http',
+ custom_dns TEXT NOT NULL DEFAULT '',
+ user_agent TEXT NOT NULL DEFAULT 'clash-verge/v2.2.3 clash.meta',
+ last_synced_at TIMESTAMPTZ,
+ last_status TEXT NOT NULL DEFAULT '',
+ last_error TEXT NOT NULL DEFAULT '',
+ node_count INT NOT NULL DEFAULT 0,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS outbound_proxies (
  id BIGSERIAL PRIMARY KEY,
  name TEXT NOT NULL UNIQUE,
- protocol TEXT NOT NULL CHECK (protocol IN ('http', 'https', 'socks5', 'socks5h')),
+ protocol TEXT NOT NULL,
  host TEXT NOT NULL,
  port INT NOT NULL CHECK (port >= 1 AND port <= 65535),
  username TEXT NOT NULL DEFAULT '',
@@ -34,7 +49,7 @@ CREATE TABLE IF NOT EXISTS outbound_proxies (
  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE outbound_proxies DROP CONSTRAINT IF EXISTS outbound_proxies_protocol_check;
-ALTER TABLE outbound_proxies ADD CONSTRAINT outbound_proxies_protocol_check CHECK (protocol IN ('http', 'https', 'socks5', 'socks5h'));
+ALTER TABLE outbound_proxies ADD CONSTRAINT outbound_proxies_protocol_check CHECK (protocol IN ('http', 'https', 'socks5', 'socks5h', 'vless', 'vmess', 'trojan', 'ss', 'ssr', 'hysteria2', 'hysteria', 'tuic', 'anytls', 'wireguard', 'snell', 'ssh'));
 ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
 ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS fallback_mode TEXT NOT NULL DEFAULT 'none';
@@ -53,17 +68,40 @@ ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_score INT;
 ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_grade TEXT NOT NULL DEFAULT '';
 ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_summary TEXT NOT NULL DEFAULT '';
 ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_checked_at BIGINT;
-ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_items_json TEXT NOT NULL DEFAULT '[]';`
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS quality_items_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS node_config_nonce BYTEA NOT NULL DEFAULT '\x'::bytea;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS node_config_ciphertext BYTEA NOT NULL DEFAULT '\x'::bytea;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS has_node_config BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS subscription_id BIGINT REFERENCES proxy_subscriptions(id) ON DELETE SET NULL;
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS source_tag TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS entry_ip TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbound_proxies ADD COLUMN IF NOT EXISTS entry_dns TEXT NOT NULL DEFAULT '';`
+
+type proxyNodeConfigPayload struct {
+	Clash  map[string]any `json:"clash,omitempty"`
+	RawURI string         `json:"raw_uri,omitempty"`
+}
 
 type outboundProxyRecord struct {
-	ID          int64
-	Name        string
-	Protocol    string
-	Host        string
-	Port        int
-	Username    string
-	Password    string
-	HasPassword bool
+	ID             int64
+	Name           string
+	Protocol       string
+	Host           string
+	Port           int
+	Username       string
+	Password       string
+	HasPassword    bool
+	Status         string
+	ExpiresAt      *time.Time
+	FallbackMode   string
+	BackupProxyID  *int64
+	HasNodeConfig  bool
+	NodeConfig     map[string]any
+	RawURI         string
+	SubscriptionID *int64
+	SourceTag      string
+	EntryIP        string
+	EntryDNS       string
 }
 
 func (p outboundProxyRecord) addr() string {
@@ -107,13 +145,56 @@ func (s *Store) openProxyPassword(id int64, protocol, host string, port int, non
 	return string(raw), nil
 }
 
+func outboundProxyNodeAAD(id int64, protocol, host string, port int) []byte {
+	return []byte("sakura-outbound-proxy-node-v1\x00" + strconv.FormatInt(id, 10) + "\x00" + protocol + "\x00" + strings.ToLower(host) + "\x00" + strconv.Itoa(port))
+}
+
+func (s *Store) sealProxyNodeConfig(id int64, protocol, host string, port int, payload proxyNodeConfigPayload) ([]byte, []byte, bool, error) {
+	if len(payload.Clash) == 0 && strings.TrimSpace(payload.RawURI) == "" {
+		return []byte{}, []byte{}, false, nil
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	nonce := make([]byte, s.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, nil, false, err
+	}
+	return nonce, s.aead.Seal(nil, nonce, raw, outboundProxyNodeAAD(id, protocol, host, port)), true, nil
+}
+
+func (s *Store) openProxyNodeConfig(id int64, protocol, host string, port int, nonce, ciphertext []byte) (proxyNodeConfigPayload, error) {
+	if len(ciphertext) == 0 {
+		return proxyNodeConfigPayload{}, nil
+	}
+	if len(nonce) != s.aead.NonceSize() {
+		return proxyNodeConfigPayload{}, errors.New("invalid proxy node config nonce")
+	}
+	raw, err := s.aead.Open(nil, nonce, ciphertext, outboundProxyNodeAAD(id, protocol, host, port))
+	if err != nil {
+		return proxyNodeConfigPayload{}, err
+	}
+	var payload proxyNodeConfigPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return proxyNodeConfigPayload{}, err
+	}
+	return payload, nil
+}
+
 func (s *Store) loadOutboundProxy(ctx context.Context, id int64) (outboundProxyRecord, error) {
 	var rec outboundProxyRecord
-	var nonce, cipher []byte
+	var nonce, cipher, nodeNonce, nodeCipher []byte
 	err := s.pool.QueryRow(ctx, `
-SELECT id, name, protocol, host, port, username, password_nonce, password_ciphertext, has_password
+SELECT id, name, protocol, host, port, username, password_nonce, password_ciphertext, has_password,
+       status, expires_at, fallback_mode, backup_proxy_id,
+       has_node_config, node_config_nonce, node_config_ciphertext,
+       subscription_id, source_tag, entry_ip, entry_dns
 FROM outbound_proxies WHERE id=$1`, id).Scan(
 		&rec.ID, &rec.Name, &rec.Protocol, &rec.Host, &rec.Port, &rec.Username, &nonce, &cipher, &rec.HasPassword,
+		&rec.Status, &rec.ExpiresAt, &rec.FallbackMode, &rec.BackupProxyID,
+		&rec.HasNodeConfig, &nodeNonce, &nodeCipher,
+		&rec.SubscriptionID, &rec.SourceTag, &rec.EntryIP, &rec.EntryDNS,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return rec, ErrNotFound
@@ -128,37 +209,51 @@ FROM outbound_proxies WHERE id=$1`, id).Scan(
 		}
 		rec.Password = pwd
 	}
+	if rec.HasNodeConfig && len(nodeCipher) > 0 {
+		payload, err := s.openProxyNodeConfig(rec.ID, rec.Protocol, rec.Host, rec.Port, nodeNonce, nodeCipher)
+		if err != nil {
+			return rec, err
+		}
+		rec.NodeConfig = payload.Clash
+		rec.RawURI = payload.RawURI
+	}
 	return rec, nil
 }
 
 type outboundProxyInput struct {
-	Name           string  `json:"name"`
-	Protocol       string  `json:"protocol"`
-	Host           string  `json:"host"`
-	Port           int     `json:"port"`
-	Username       *string `json:"username"`
-	Password       *string `json:"password"`
-	Status         string  `json:"status"`
-	ExpiresAt      *int64  `json:"expires_at"`
-	ClearExpiresAt bool    `json:"clear_expires_at"`
-	FallbackMode   string  `json:"fallback_mode"`
-	BackupProxyID  *int64  `json:"backup_proxy_id"`
-	ExpiryWarnDays *int    `json:"expiry_warn_days"`
+	Name           string         `json:"name"`
+	Protocol       string         `json:"protocol"`
+	Host           string         `json:"host"`
+	Port           int            `json:"port"`
+	Username       *string        `json:"username"`
+	Password       *string        `json:"password"`
+	Status         string         `json:"status"`
+	ExpiresAt      *int64         `json:"expires_at"`
+	ClearExpiresAt bool           `json:"clear_expires_at"`
+	FallbackMode   string         `json:"fallback_mode"`
+	BackupProxyID  *int64         `json:"backup_proxy_id"`
+	ExpiryWarnDays *int           `json:"expiry_warn_days"`
+	NodeConfig     map[string]any `json:"node_config,omitempty"`
+	RawURI         string         `json:"raw_uri,omitempty"`
+	RawLine        string         `json:"raw_line,omitempty"`
+	SourceTag      string         `json:"source_tag,omitempty"`
+	SubscriptionID *int64         `json:"subscription_id,omitempty"`
+	EntryIP        string         `json:"entry_ip,omitempty"`
+	EntryDNS       string         `json:"entry_dns,omitempty"`
 }
 
 func normalizeOutboundProxyInput(in outboundProxyInput) (name, protocol, host string, port int, username string, err error) {
 	name = strings.TrimSpace(in.Name)
-	if name == "" || len(name) > 128 {
+	if name == "" || len([]rune(name)) > 128 {
 		return "", "", "", 0, "", errors.New("代理名称不能为空且不超过 128 字符")
 	}
-	protocol = strings.ToLower(strings.TrimSpace(in.Protocol))
-	if protocol != "http" && protocol != "https" && protocol != "socks5" && protocol != "socks5h" {
-		return "", "", "", 0, "", errors.New("协议仅支持 http、https、socks5 或 socks5h")
+	protocol = normalizeProxyProtocolAlias(in.Protocol)
+	if !isSupportedProxyProtocol(protocol) {
+		return "", "", "", 0, "", errors.New("不支持的代理协议（支持 HTTP/HTTPS/SOCKS5/SOCKS5H 及 VLESS/VMess/Trojan/SS/SSR/Hysteria2/TUIC/AnyTLS/WireGuard 等）")
 	}
-	host = strings.TrimSpace(in.Host)
-	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-	if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n/@?#") {
-		return "", "", "", 0, "", errors.New("代理主机格式无效")
+	host, err = validateProxyHost(in.Host)
+	if err != nil {
+		return "", "", "", 0, "", err
 	}
 	port = in.Port
 	if port < 1 || port > 65535 {
@@ -166,18 +261,55 @@ func normalizeOutboundProxyInput(in outboundProxyInput) (name, protocol, host st
 	}
 	if in.Username != nil {
 		username = strings.TrimSpace(*in.Username)
-		if len(username) > 128 || strings.ContainsAny(username, "\r\n\x00") {
+		if len(username) > 256 || strings.ContainsAny(username, "\r\n\x00") {
 			return "", "", "", 0, "", errors.New("代理用户名格式无效")
 		}
 	}
-	if in.Password != nil && (len(*in.Password) > 256 || strings.ContainsAny(*in.Password, "\r\n\x00")) {
+	if in.Password != nil && (len(*in.Password) > 512 || strings.ContainsAny(*in.Password, "\r\n\x00")) {
 		return "", "", "", 0, "", errors.New("代理密码格式无效")
 	}
-	candidate := outboundProxyRecord{Protocol: protocol, Host: host, Port: port}.addr()
-	if _, err := validateCodexProxy(candidate); err != nil {
-		return "", "", "", 0, "", err
+	if isCoreProxyProtocol(protocol) && len(in.NodeConfig) == 0 && strings.TrimSpace(in.RawURI) == "" {
+		return "", "", "", 0, "", errors.New("加密协议节点缺少节点配置（请通过导入/粘贴分享链接或 Clash YAML 添加）")
 	}
 	return name, protocol, host, port, username, nil
+}
+
+// hydrateProxyInputFromRawLine fills in protocol/host/port/auth/node_config if the caller passed a raw_line.
+func hydrateProxyInputFromRawLine(in *outboundProxyInput) {
+	if in == nil || strings.TrimSpace(in.RawLine) == "" {
+		return
+	}
+	res := parseProxyContentText(in.RawLine, in.Protocol)
+	if len(res.Nodes) == 0 {
+		return
+	}
+	n := res.Nodes[0]
+	if strings.TrimSpace(in.Name) == "" {
+		in.Name = n.Name
+	}
+	in.Protocol = n.Protocol
+	in.Host = n.Host
+	in.Port = n.Port
+	if n.Username != "" {
+		u := n.Username
+		in.Username = &u
+	}
+	if n.Password != "" {
+		p := n.Password
+		in.Password = &p
+	}
+	if len(n.NodeConfig) > 0 {
+		in.NodeConfig = n.NodeConfig
+	}
+	if n.RawURI != "" {
+		in.RawURI = n.RawURI
+	}
+	if n.EntryIP != "" && in.EntryIP == "" {
+		in.EntryIP = n.EntryIP
+	}
+	if n.EntryDNS != "" && in.EntryDNS == "" {
+		in.EntryDNS = n.EntryDNS
+	}
 }
 
 func (s *Server) handleListProxies(w http.ResponseWriter, r *http.Request) {
@@ -231,6 +363,7 @@ func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "代理配置 JSON 无效")
 		return
 	}
+	hydrateProxyInputFromRawLine(&req)
 	name, protocol, host, port, username, err := normalizeOutboundProxyInput(req)
 	if err != nil {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", err.Error())
@@ -239,6 +372,13 @@ func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 	password := ""
 	if req.Password != nil {
 		password = *req.Password
+	}
+	entryIP := strings.TrimSpace(req.EntryIP)
+	entryDNS := strings.TrimSpace(req.EntryDNS)
+	if entryIP == "" && entryDNS != "" && net.ParseIP(host) == nil {
+		if ip, rErr := resolveIPv4ViaCustomDNS(r.Context(), host, entryDNS); rErr == nil {
+			entryIP = ip
+		}
 	}
 
 	tx, err := s.store.pool.Begin(r.Context())
@@ -272,9 +412,9 @@ func (s *Server) handleCreateProxy(w http.ResponseWriter, r *http.Request) {
 
 	var id int64
 	err = tx.QueryRow(r.Context(), `
-INSERT INTO outbound_proxies (name, protocol, host, port, username, has_password, status, expires_at, fallback_mode, backup_proxy_id, expiry_warn_days)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-RETURNING id`, name, protocol, host, port, username, password != "", status, expiresAt, fallbackMode, backupProxyID, warnDays).Scan(&id)
+INSERT INTO outbound_proxies (name, protocol, host, port, username, has_password, status, expires_at, fallback_mode, backup_proxy_id, expiry_warn_days, subscription_id, source_tag, entry_ip, entry_dns)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+RETURNING id`, name, protocol, host, port, username, password != "", status, expiresAt, fallbackMode, backupProxyID, warnDays, req.SubscriptionID, strings.TrimSpace(req.SourceTag), entryIP, entryDNS).Scan(&id)
 	if isUniqueViolation(err) {
 		writeAPIError(w, 409, "invalid_request_error", "conflict", "代理名称已存在")
 		return
@@ -294,10 +434,25 @@ RETURNING id`, name, protocol, host, port, username, password != "", status, exp
 			return
 		}
 	}
+	if len(req.NodeConfig) > 0 || strings.TrimSpace(req.RawURI) != "" {
+		nNonce, nCipher, hasNC, err := s.store.sealProxyNodeConfig(id, protocol, host, port, proxyNodeConfigPayload{
+			Clash:  req.NodeConfig,
+			RawURI: strings.TrimSpace(req.RawURI),
+		})
+		if err != nil {
+			writeAPIError(w, 500, "server_error", "internal_error", "加密节点配置失败")
+			return
+		}
+		if _, err := tx.Exec(r.Context(), `UPDATE outbound_proxies SET node_config_nonce=$2, node_config_ciphertext=$3, has_node_config=$4 WHERE id=$1`, id, nNonce, nCipher, hasNC); err != nil {
+			writeAPIError(w, 500, "server_error", "internal_error", "保存节点配置失败")
+			return
+		}
+	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeAPIError(w, 500, "server_error", "internal_error", "提交代理失败")
 		return
 	}
+	s.invalidateProxyRuntime(id)
 	writeJSON(w, 201, map[string]int64{"id": id})
 }
 
@@ -313,11 +468,7 @@ func (s *Server) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "代理配置 JSON 无效")
 		return
 	}
-	name, protocol, host, port, username, err := normalizeOutboundProxyInput(req)
-	if err != nil {
-		writeAPIError(w, 400, "invalid_request_error", "bad_request", err.Error())
-		return
-	}
+	hydrateProxyInputFromRawLine(&req)
 
 	tx, err := s.store.pool.Begin(r.Context())
 	if err != nil {
@@ -326,13 +477,17 @@ func (s *Server) handleUpdateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	var oldProtocol, oldHost string
+	var oldProtocol, oldHost, oldEntryIP, oldEntryDNS string
 	var oldPort int
-	var oldNonce, oldCipher []byte
-	var oldHasPassword bool
+	var oldNonce, oldCipher, oldNCNonce, oldNCCipher []byte
+	var oldHasPassword, oldHasNC bool
 	err = tx.QueryRow(r.Context(), `
-SELECT protocol, host, port, password_nonce, password_ciphertext, has_password
-FROM outbound_proxies WHERE id=$1 FOR UPDATE`, id).Scan(&oldProtocol, &oldHost, &oldPort, &oldNonce, &oldCipher, &oldHasPassword)
+SELECT protocol, host, port, password_nonce, password_ciphertext, has_password,
+       has_node_config, node_config_nonce, node_config_ciphertext, entry_ip, entry_dns
+FROM outbound_proxies WHERE id=$1 FOR UPDATE`, id).Scan(
+		&oldProtocol, &oldHost, &oldPort, &oldNonce, &oldCipher, &oldHasPassword,
+		&oldHasNC, &oldNCNonce, &oldNCCipher, &oldEntryIP, &oldEntryDNS,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeAPIError(w, 404, "invalid_request_error", "not_found", "代理不存在")
 		return
@@ -342,11 +497,28 @@ FROM outbound_proxies WHERE id=$1 FOR UPDATE`, id).Scan(&oldProtocol, &oldHost, 
 		return
 	}
 
+	var existingPayload proxyNodeConfigPayload
+	if oldHasNC && len(oldNCCipher) > 0 {
+		if prev, pErr := s.store.openProxyNodeConfig(id, oldProtocol, oldHost, oldPort, oldNCNonce, oldNCCipher); pErr == nil {
+			existingPayload = prev
+		}
+	}
+	// Preserve existing node_config for encrypted nodes when user only updates name/status/expiry/entry_ip/entry_dns.
+	if len(req.NodeConfig) == 0 && strings.TrimSpace(req.RawURI) == "" && isCoreProxyProtocol(normalizeProxyProtocolAlias(req.Protocol)) {
+		req.NodeConfig = existingPayload.Clash
+		req.RawURI = existingPayload.RawURI
+	}
+
+	name, protocol, host, port, username, err := normalizeOutboundProxyInput(req)
+	if err != nil {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", err.Error())
+		return
+	}
+
 	password := ""
 	if req.Password != nil && *req.Password != "" {
 		password = *req.Password
 	} else if oldHasPassword && username != "" {
-		// Preserve existing password when omitted on edit (re-encrypt with updated AAD if host/port/protocol changed).
 		prev, err := s.store.openProxyPassword(id, oldProtocol, oldHost, oldPort, oldNonce, oldCipher)
 		if err != nil {
 			writeAPIError(w, 500, "server_error", "internal_error", "读取已保存代理密码失败")
@@ -357,6 +529,37 @@ FROM outbound_proxies WHERE id=$1 FOR UPDATE`, id).Scan(&oldProtocol, &oldHost, 
 	nonce, cipher, err := s.store.sealProxyPassword(id, protocol, host, port, password)
 	if err != nil {
 		writeAPIError(w, 500, "server_error", "internal_error", "加密代理密码失败")
+		return
+	}
+	entryIP := strings.TrimSpace(req.EntryIP)
+	entryDNS := strings.TrimSpace(req.EntryDNS)
+	if entryIP == "" && entryDNS != "" && net.ParseIP(host) == nil {
+		if ip, rErr := resolveIPv4ViaCustomDNS(r.Context(), host, entryDNS); rErr == nil {
+			entryIP = ip
+		}
+	}
+	if len(req.NodeConfig) > 0 {
+		req.NodeConfig["name"] = name
+		req.NodeConfig["server"] = host
+		req.NodeConfig["port"] = port
+		if entryIP != "" {
+			req.NodeConfig["_sakura_entry_ip"] = entryIP
+			req.NodeConfig["_sakura_entry_host"] = host
+		} else {
+			delete(req.NodeConfig, "_sakura_entry_ip")
+		}
+		if entryDNS != "" {
+			req.NodeConfig["_sakura_entry_dns"] = entryDNS
+		} else {
+			delete(req.NodeConfig, "_sakura_entry_dns")
+		}
+	}
+	ncNonce, ncCipher, hasNC, err := s.store.sealProxyNodeConfig(id, protocol, host, port, proxyNodeConfigPayload{
+		Clash:  req.NodeConfig,
+		RawURI: strings.TrimSpace(req.RawURI),
+	})
+	if err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "加密节点配置失败")
 		return
 	}
 	status := strings.ToLower(strings.TrimSpace(req.Status))
@@ -383,8 +586,10 @@ FROM outbound_proxies WHERE id=$1 FOR UPDATE`, id).Scan(&oldProtocol, &oldHost, 
 	_, err = tx.Exec(r.Context(), `
 UPDATE outbound_proxies
 SET name=$2, protocol=$3, host=$4, port=$5, username=$6, password_nonce=$7, password_ciphertext=$8, has_password=$9,
-    status=$10, expires_at=$11, fallback_mode=$12, backup_proxy_id=$13, expiry_warn_days=$14, updated_at=now()
-WHERE id=$1`, id, name, protocol, host, port, username, nonce, cipher, password != "", status, expiresAt, fallbackMode, backupProxyID, warnDays)
+    status=$10, expires_at=$11, fallback_mode=$12, backup_proxy_id=$13, expiry_warn_days=$14,
+    node_config_nonce=$15, node_config_ciphertext=$16, has_node_config=$17,
+    entry_ip=$18, entry_dns=$19, updated_at=now()
+WHERE id=$1`, id, name, protocol, host, port, username, nonce, cipher, password != "", status, expiresAt, fallbackMode, backupProxyID, warnDays, ncNonce, ncCipher, hasNC, entryIP, entryDNS)
 	if isUniqueViolation(err) {
 		writeAPIError(w, 409, "invalid_request_error", "conflict", "代理名称已存在")
 		return
@@ -397,6 +602,7 @@ WHERE id=$1`, id, name, protocol, host, port, username, nonce, cipher, password 
 		writeAPIError(w, 500, "server_error", "internal_error", "提交代理更新失败")
 		return
 	}
+	s.invalidateProxyRuntime(id)
 	writeJSON(w, 200, map[string]int64{"id": id})
 }
 
@@ -416,6 +622,7 @@ func (s *Server) handleDeleteProxy(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 404, "invalid_request_error", "not_found", "代理不存在")
 		return
 	}
+	s.invalidateProxyRuntime(id)
 	writeJSON(w, 200, map[string]bool{"deleted": true})
 }
 
@@ -640,29 +847,43 @@ func (s *Server) handleTestProxy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]int{"upstreamStatus": resp.StatusCode})
 }
 
-// resolveCodexProxy resolves either a managed outbound_proxies row (by proxyID) or a raw proxy URL.
-// For authenticated saved proxies, Chromium cannot accept credentials safely in CLI flags, so a
-// rejection or clean unauthenticated proxy URL is returned.
+// resolveCodexProxy resolves either a managed outbound_proxies row (by proxyID) or a raw proxy URL
+// into an unauthenticated proxy URL safe for Chromium CLI flags.
+//   - For airport/encrypted protocols (VLESS/VMess/Trojan/SS/SSR/Hysteria2/TUIC/etc.), starts/ensures
+//     the built-in Mihomo local mixed SOCKS5H/HTTP tunnel on 127.0.0.1:<port>.
+//   - For authenticated HTTP/HTTPS/SOCKS5/SOCKS5H proxies, starts/reuses an in-process local loopback
+//     proxy bridge on 127.0.0.1:<port> so credentials NEVER appear in Chromium CLI flags.
 func (s *Server) resolveCodexProxy(ctx context.Context, proxyID int64, rawProxy string) (string, error) {
 	if proxyID > 0 {
 		if s.store == nil {
 			return "", errors.New("代理库不可用")
 		}
-		rec, err := s.store.loadOutboundProxy(ctx, proxyID)
+		rec, err := s.resolveEffectiveOutboundProxy(ctx, proxyID)
 		if errors.Is(err, ErrNotFound) {
 			return "", errors.New("所选出站代理不存在，请刷新后重试")
 		}
 		if err != nil {
-			return "", errors.New("读取所选出站代理失败")
-		}
-		clean, err := validateCodexProxy(rec.addr())
-		if err != nil {
 			return "", err
 		}
-		if rec.Username != "" || rec.HasPassword {
-			return "", errors.New("当前浏览器自动化暂不支持带账密认证的出站代理，请使用免密代理或通过本地代理转发")
+		if rec == nil {
+			// Fallback mode degraded to direct connection.
+			return "", nil
 		}
-		return clean, nil
+		if isCoreProxyProtocol(rec.Protocol) {
+			addr, err := s.ensureCoreProxyListener(ctx, *rec)
+			if err != nil {
+				return "", err
+			}
+			return "http://" + addr, nil
+		}
+		if rec.Username != "" || rec.HasPassword || rec.Password != "" {
+			addr, err := s.ensureLocalAuthBridge(*rec)
+			if err != nil {
+				return "", err
+			}
+			return "http://" + addr, nil
+		}
+		return validateCodexProxy(rec.addr())
 	}
 	return validateCodexProxy(rawProxy)
 }

@@ -21,7 +21,8 @@ func (s *Server) refreshSubscription(ctx context.Context, accountID int64, proto
 		var nonce, encrypted []byte
 		var identity string
 		var format int
-		if err := s.store.pool.QueryRow(refreshCtx, `SELECT credential_nonce,credential_ciphertext,identity,credential_format FROM subscription_accounts WHERE id=$1 AND provider=$2`, accountID, protocol).Scan(&nonce, &encrypted, &identity, &format); err != nil {
+		var proxyID *int64
+		if err := s.store.pool.QueryRow(refreshCtx, `SELECT credential_nonce,credential_ciphertext,identity,credential_format,proxy_id FROM subscription_accounts WHERE id=$1 AND provider=$2`, accountID, protocol).Scan(&nonce, &encrypted, &identity, &format, &proxyID); err != nil {
 			return nil, err
 		}
 		credential, err := s.store.openSubscriptionCredential(protocol, identity, format, nonce, encrypted)
@@ -34,7 +35,7 @@ func (s *Server) refreshSubscription(ctx context.Context, accountID int64, proto
 		if credential.RefreshToken == "" {
 			return nil, ErrUnauthorized
 		}
-		updated, err := s.exchangeSubscriptionRefresh(refreshCtx, protocol, credential)
+		updated, err := s.exchangeSubscriptionRefreshWithProxy(refreshCtx, protocol, credential, proxyID)
 		if err != nil {
 			return nil, err
 		}
@@ -73,6 +74,10 @@ type subscriptionTokenResponse struct {
 const codexOAuthClient = "app_EMoamEEZ73f0CkXaXp7hrann"
 
 func (s *Server) exchangeSubscriptionRefresh(ctx context.Context, protocol string, credential subscriptionCredential) (subscriptionCredential, error) {
+	return s.exchangeSubscriptionRefreshWithProxy(ctx, protocol, credential, nil)
+}
+
+func (s *Server) exchangeSubscriptionRefreshWithProxy(ctx context.Context, protocol string, credential subscriptionCredential, proxyID *int64) (subscriptionCredential, error) {
 	var request *http.Request
 	var err error
 	if protocol == codexProtocol {
@@ -100,7 +105,13 @@ func (s *Server) exchangeSubscriptionRefresh(ctx context.Context, protocol strin
 	if err != nil {
 		return credential, err
 	}
-	resp, err := s.client.Do(request)
+	httpClient := s.client
+	if proxyID != nil && *proxyID > 0 {
+		if pc, pErr := s.pooledHTTPClientForProxyID(ctx, proxyID); pErr == nil && pc != nil {
+			httpClient = pc
+		}
+	}
+	resp, err := httpClient.Do(request)
 	if err != nil {
 		return credential, err
 	}

@@ -21,12 +21,15 @@ RUN go mod download
 COPY gateway-go ./
 RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /out/gateway-go .
 
-# ---- Stage 3: Minimal Go + Headed Chromium (Xvfb) runtime ----
+# ---- Stage 3: Minimal Go + Headed Chromium (Xvfb) + Mihomo proxy core runtime ----
 FROM alpine:3.21
+ARG TARGETARCH
+ARG MIHOMO_VERSION=v1.19.35
 RUN apk add --no-cache \
       ca-certificates \
       tzdata \
       curl \
+      gzip \
       chromium \
       xvfb \
       dbus \
@@ -35,6 +38,16 @@ RUN apk add --no-cache \
       harfbuzz \
       ttf-freefont \
       font-noto-cjk \
+    && ARCH="${TARGETARCH:-amd64}" \
+    && if [ "$ARCH" = "arm64" ]; then \
+         MIHOMO_FILE="mihomo-linux-arm64-${MIHOMO_VERSION}.gz"; \
+       else \
+         MIHOMO_FILE="mihomo-linux-amd64-v1-${MIHOMO_VERSION}.gz"; \
+       fi \
+    && curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${MIHOMO_FILE}" \
+       | gunzip > /usr/local/bin/mihomo \
+    && chmod +x /usr/local/bin/mihomo \
+    && /usr/local/bin/mihomo -v \
     && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix \
     && addgroup -S -g 10001 sakura \
     && adduser -S -u 10001 -G sakura -h /home/sakura sakura
@@ -53,6 +66,7 @@ ENV SAKURA_LISTEN=0.0.0.0:18081 \
     SAKURA_BROWSER_NO_SANDBOX=1 \
     SAKURA_BROWSER_FORCE_HEADLESS=0 \
     SAKURA_BROWSER_VIRTUAL_DISPLAY=1 \
+    SAKURA_MIHOMO_PATH=/usr/local/bin/mihomo \
     DISPLAY=:99 \
     TZ=Asia/Shanghai
 

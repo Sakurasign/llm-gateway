@@ -149,6 +149,7 @@ func main() {
 	}
 
 	srv := NewServer(store, nil)
+	defer srv.CloseProxyRuntime()
 	srv.reviewJournal, err = makeReviewJournal(store)
 	if err != nil {
 		log.Fatalf("create billing recovery directory: %T", err)

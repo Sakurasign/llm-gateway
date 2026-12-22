@@ -37,13 +37,14 @@ type Server struct {
 	subscriptionAuth    subscriptionAuthorization
 	codexJobs           codexAutomationManager
 	reviewJournal       reviewJournal
+	proxyRuntime        *proxyRuntimeManager
 }
 
 func NewServer(store *Store, client *http.Client) *Server {
 	if client == nil {
 		client = NewUpstreamHTTPClient()
 	}
-	s := &Server{store: store, client: client}
+	s := &Server{store: store, client: client, proxyRuntime: newProxyRuntimeManager()}
 	s.startScheduledTestsLoop()
 	return s
 }
@@ -149,6 +150,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/api/v1/accounts/codex/confirm", s.requireAdmin(s.handleConfirmCodexDesktopOAuth))
 	mux.HandleFunc("GET /admin/api/v1/proxies", s.requireAdmin(s.handleListSub2Proxies))
 	mux.HandleFunc("POST /admin/api/v1/proxies", s.requireAdmin(s.handleCreateProxy))
+	mux.HandleFunc("GET /admin/api/v1/proxies/core-status", s.requireAdmin(s.handleProxyCoreStatus))
+	mux.HandleFunc("POST /admin/api/v1/proxies/parse-preview", s.requireAdmin(s.handleParseProxyPreview))
 	mux.HandleFunc("POST /admin/api/v1/proxies/batch-create", s.requireAdmin(s.handleSub2BatchCreateProxies))
 	mux.HandleFunc("POST /admin/api/v1/proxies/batch-delete", s.requireAdmin(s.handleSub2BatchDeleteProxies))
 	mux.HandleFunc("POST /admin/api/v1/proxies/direct-check", s.requireAdmin(s.handleSub2DirectIPQualityCheck))
@@ -158,7 +161,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/api/v1/proxies/{id}", s.requireAdmin(s.handleDeleteProxy))
 	mux.HandleFunc("POST /admin/api/v1/proxies/{id}/test", s.requireAdmin(s.handleSub2TestProxy))
 	mux.HandleFunc("POST /admin/api/v1/proxies/{id}/quality-check", s.requireAdmin(s.handleSub2CheckProxyQuality))
+	mux.HandleFunc("POST /admin/api/v1/proxies/{id}/resolve-entry-ip", s.requireAdmin(s.handleResolveProxyEntryIP))
 	mux.HandleFunc("GET /admin/api/v1/proxies/{id}/accounts", s.requireAdmin(s.handleSub2ProxyAccounts))
+	mux.HandleFunc("GET /admin/api/v1/proxy-subscriptions", s.requireAdmin(s.handleListProxySubscriptions))
+	mux.HandleFunc("POST /admin/api/v1/proxy-subscriptions", s.requireAdmin(s.handleCreateProxySubscription))
+	mux.HandleFunc("POST /admin/api/v1/proxy-subscriptions/{id}/sync", s.requireAdmin(s.handleSyncProxySubscription))
+	mux.HandleFunc("DELETE /admin/api/v1/proxy-subscriptions/{id}", s.requireAdmin(s.handleDeleteProxySubscription))
 	mux.HandleFunc("GET /admin/api/v1/stats/{section}", s.requireAdmin(s.handleAdminStats))
 	mux.HandleFunc("GET /admin/api/v1/logs", s.requireAdmin(s.handleAdminLogs))
 	mux.HandleFunc("GET /admin/api/v1/logs/{id}", s.requireAdmin(s.handleAdminLogDetail))
@@ -800,7 +808,20 @@ func (s *Server) handleProxy(endpoint string) http.HandlerFunc {
 			upReq.Header.Set("Accept", "text/event-stream, application/json")
 		}
 
-		resp, err := s.client.Do(upReq)
+		upstreamClient := s.client
+		if selectedAccountID != 0 {
+			if accProxyID := s.lookupAccountProxyID(r.Context(), selectedAccountID); accProxyID != nil && *accProxyID > 0 {
+				if proxiedClient, pErr := s.pooledHTTPClientForProxyID(r.Context(), accProxyID); pErr == nil && proxiedClient != nil {
+					upstreamClient = proxiedClient
+				} else if pErr != nil {
+					settleBg(SettleParams{RequestID: reqID, UserID: userID, RefundOnly: true, HTTPStatus: http.StatusBadGateway})
+					writeAPIError(w, http.StatusBadGateway, "upstream_error", "proxy_unavailable", "账号绑定出站代理不可用: "+pErr.Error())
+					return
+				}
+			}
+		}
+
+		resp, err := upstreamClient.Do(upReq)
 		if err != nil {
 			if isFreeProtocol {
 				settleBg(SettleParams{RequestID: reqID, UserID: userID, RefundOnly: true, HTTPStatus: http.StatusBadGateway})

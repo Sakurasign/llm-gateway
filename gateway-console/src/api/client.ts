@@ -413,6 +413,65 @@ export interface Sub2ProxyItem {
   quality_summary?: string
   quality_checked?: number | null
   quality_items?: Sub2ProxyQualityItem[]
+  has_node_config?: boolean
+  subscription_id?: number | null
+  source_tag?: string
+  entry_ip?: string
+  entry_dns?: string
+  created_at: string
+}
+
+export interface ProxyCoreStatus {
+  available: boolean
+  binary_path?: string
+  version?: string
+  running: boolean
+  active_listeners: number
+  bridge_count: number
+  install_hint?: string
+}
+
+export interface ParsedProxyPreviewNode {
+  name: string
+  protocol: string
+  host: string
+  port: number
+  username?: string
+  password?: string
+  entry_ip?: string
+  entry_dns?: string
+  node_config?: Record<string, unknown>
+  raw_uri?: string
+  source_format?: string
+  summary?: string
+  needs_core: boolean
+  duplicate: boolean
+}
+
+export interface ProxyParsePreviewResult {
+  nodes: ParsedProxyPreviewNode[]
+  total: number
+  detected_format: string
+  source_urls?: string[]
+  suggested_name?: string
+  warnings?: string[]
+  skipped_lines: number
+  dns_policy_count?: number
+  pinned_entry_count?: number
+  core_needed_count?: number
+  core_status: ProxyCoreStatus
+}
+
+export interface ProxySubscriptionItem {
+  id: number
+  name: string
+  url: string
+  default_protocol: string
+  custom_dns: string
+  last_synced_at?: string | null
+  last_status: string
+  last_error: string
+  node_count: number
   created_at: string
 }
 
@@ -907,6 +966,7 @@ export const api = {
     search?: string
     protocol?: string
     status?: string
+    subscription_id?: number
     sort_by?: string
     sort_order?: string
   } = {}) => {
@@ -917,21 +977,75 @@ export const api = {
     const qs = q.toString()
     return request<{ items: Sub2ProxyItem[]; data: Sub2ProxyItem[]; total: number; page: number; page_size: number; pages: number }>(`/admin/api/v1/proxies${qs ? `?${qs}` : ''}`)
   },
-  saveProxy: (input: AccountProxyInput & { status?: string; expires_at?: number | null; fallback_mode?: string; backup_proxy_id?: number | null; expiry_warn_days?: number }, id?: number) =>
+  getProxyCoreStatus: () => request<ProxyCoreStatus>('/admin/api/v1/proxies/core-status'),
+  parseProxyPreview: (input: { text: string; default_protocol?: string; custom_dns?: string }) =>
+    request<ProxyParsePreviewResult>('/admin/api/v1/proxies/parse-preview', body('POST', input)),
+  resolveProxyEntryIP: (id: number, customDNS = '') =>
+    request<{ entry_ip: string; entry_dns: string; message: string }>(`/admin/api/v1/proxies/${id}/resolve-entry-ip`, body('POST', { custom_dns: customDNS })),
+  saveProxy: (input: Omit<AccountProxyInput, 'protocol'> & {
+    protocol: string
+    status?: string
+    expires_at?: number | null
+    fallback_mode?: string
+    backup_proxy_id?: number | null
+    expiry_warn_days?: number
+    raw_line?: string
+    entry_ip?: string
+    entry_dns?: string
+    node_config?: Record<string, unknown>
+    raw_uri?: string
+  }, id?: number) =>
     request(`/admin/api/v1/proxies${id ? `/${id}` : ''}`, body(id ? 'PUT' : 'POST', input)),
   deleteProxy: (id: number) => request(`/admin/api/v1/proxies/${id}`, body('DELETE')),
   testProxy: (id: number) => request<Sub2ProxyTestResult>(`/admin/api/v1/proxies/${id}/test`, body('POST')),
   checkProxyQuality: (id: number) => request<Sub2ProxyQualityResult>(`/admin/api/v1/proxies/${id}/quality-check`, body('POST')),
   checkDirectIPQuality: () => request<Sub2ProxyQualityResult>('/admin/api/v1/proxies/direct-check', body('POST')),
   getProxyAccounts: (id: number) => request<{ data: Sub2ProxyAccountSummary[] }>(`/admin/api/v1/proxies/${id}/accounts`),
-  batchCreateProxies: (input: { text?: string; items?: unknown[] }) =>
-    request<{ created: number; skipped: number; errors: string[] }>('/admin/api/v1/proxies/batch-create', body('POST', input)),
+  batchCreateProxies: (input: {
+    text?: string
+    default_protocol?: string
+    custom_dns?: string
+    skip_duplicates?: boolean
+    source_tag?: string
+    save_subscription?: boolean
+    subscription_name?: string
+    items?: unknown[]
+  }) =>
+    request<{
+      created: number
+      updated?: number
+      skipped: number
+      detected_format?: string
+      pinned_entry_count?: number
+      subscription_id?: number | null
+      warnings?: string[]
+      errors: string[]
+    }>('/admin/api/v1/proxies/batch-create', body('POST', input)),
   batchDeleteProxies: (ids: number[]) =>
     request<{ deleted_ids: number[]; skipped: { id: number; reason: string }[] }>('/admin/api/v1/proxies/batch-delete', body('POST', { ids })),
   exportProxiesData: (ids: number[] = []) =>
     request<{ count: number; json: string }>('/admin/api/v1/proxies/data/export', body('POST', { ids })),
-  importProxiesData: (rawJson: string) =>
-    request<{ created: number; skipped: number }>('/admin/api/v1/proxies/data/import', body('POST', { raw_json: rawJson })),
+  importProxiesData: (rawJson: string, defaultProtocol = 'http', customDNS = '') =>
+    request<{ created: number; updated?: number; skipped: number; detected_format?: string; pinned_entry_count?: number; warnings?: string[] }>(
+      '/admin/api/v1/proxies/data/import',
+      body('POST', { raw_json: rawJson, default_protocol: defaultProtocol, custom_dns: customDNS })
+    ),
+  listProxySubscriptions: () => request<{ data: ProxySubscriptionItem[] }>('/admin/api/v1/proxy-subscriptions'),
+  createProxySubscription: (input: { name?: string; url: string; default_protocol?: string; custom_dns?: string; auto_sync?: boolean }) =>
+    request<{ id: number; created: number; updated: number; skipped: number; pinned_entry_count?: number; sync_error?: string; warnings?: string[] }>(
+      '/admin/api/v1/proxy-subscriptions',
+      body('POST', input)
+    ),
+  syncProxySubscription: (id: number, pruneMissing = false) =>
+    request<{ created: number; updated: number; skipped: number; pruned: number; total_parsed: number; pinned_entry_count?: number; warnings?: string[] }>(
+      `/admin/api/v1/proxy-subscriptions/${id}/sync`,
+      body('POST', { prune_missing: pruneMissing })
+    ),
+  deleteProxySubscription: (id: number, deleteNodes = false) =>
+    request<{ deleted: boolean; deleted_nodes: number }>(
+      `/admin/api/v1/proxy-subscriptions/${id}${deleteNodes ? '?delete_nodes=1' : ''}`,
+      body('DELETE')
+    ),
   groups: () => request<DataList<AccountGroup>>('/admin/api/v1/groups'),
   preferGroupAccount: (id: number, accountId: number | null) =>
     request(`/admin/api/v1/groups/${id}/preferred-account`, body('PUT', { accountId })),

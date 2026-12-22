@@ -99,10 +99,13 @@ func validateCodexProxy(raw string) (string, error) {
 	if host == "" {
 		return "", errors.New("代理主机不能为空")
 	}
-	// Always block cloud metadata and reserved internal hostnames regardless of SAKURA_ALLOW_PRIVATE_PROXY (P1-05).
-	if host == "metadata" || host == "metadata.google.internal" || host == "instance-data" ||
-		strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localhost") {
-		return "", errors.New("不允许使用元数据或内部保留域名作为代理")
+	// Always block cloud metadata and reserved internal hostnames regardless of SAKURA_ALLOW_PRIVATE_PROXY (P1-05),
+	// while permitting Docker's explicit host-gateway alias (host.docker.internal).
+	if host != "host.docker.internal" && host != "gateway.docker.internal" {
+		if host == "metadata" || host == "metadata.google.internal" || host == "instance-data" ||
+			strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localhost") {
+			return "", errors.New("不允许使用元数据或内部保留域名作为代理")
+		}
 	}
 	allowPrivate := os.Getenv("SAKURA_ALLOW_PRIVATE_PROXY") == "1"
 	_, aliyunMetadataNet, _ := net.ParseCIDR("100.64.0.0/10")

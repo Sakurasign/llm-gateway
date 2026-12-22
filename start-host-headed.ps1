@@ -120,6 +120,35 @@ $env:SAKURA_ADMIN_PASSWORD = Get-EnvVal 'SAKURA_ADMIN_PASSWORD'
 $env:SAKURA_CONSOLE_DIR = $consoleDist
 $env:SAKURA_BILLING_JOURNAL_DIR = $journalDir
 $env:SAKURA_ALLOW_PRIVATE_PROXY = Get-EnvVal 'SAKURA_ALLOW_PRIVATE_PROXY' '1'
+
+# 4.5 自动准备内置 Mihomo 代理内核（用于 VLESS / VMess / Trojan / SS / Hy2 / TUIC 等订阅节点）
+$binDir = Join-Path $dataDir 'bin'
+$mihomoExe = Join-Path $binDir 'mihomo.exe'
+if (-not (Test-Path $mihomoExe)) {
+  try {
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $mihomoVer = 'v1.19.35'
+    $zipUrl = "https://github.com/MetaCubeX/mihomo/releases/download/$mihomoVer/mihomo-windows-amd64-v1-$mihomoVer.zip"
+    $tmpZip = Join-Path $binDir 'mihomo.zip'
+    Write-Host "[Sakura] 首次启动正在下载内置 Mihomo 代理内核 ($mihomoVer) ..."
+    Invoke-WebRequest -UseBasicParsing -Uri $zipUrl -OutFile $tmpZip -TimeoutSec 60
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $tmpExtract = Join-Path $binDir 'mihomo-extract'
+    if (Test-Path $tmpExtract) { Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $tmpExtract)
+    Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
+    $extracted = Get-ChildItem -Path $tmpExtract -Recurse -Filter 'mihomo*.exe' | Select-Object -First 1
+    if ($extracted) {
+      Move-Item -Path $extracted.FullName -Destination $mihomoExe -Force
+    }
+    Remove-Item $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue
+  } catch {
+    Write-Warning "[Sakura] 自动下载 Mihomo 内核失败（不影响 HTTP/SOCKS5 代理）：$_"
+  }
+}
+if (Test-Path $mihomoExe) {
+  $env:SAKURA_MIHOMO_PATH = $mihomoExe
+}
 Remove-Item Env:\SAKURA_BROWSER_FORCE_HEADLESS -ErrorAction SilentlyContinue
 Remove-Item Env:\SAKURA_BROWSER_NO_SANDBOX -ErrorAction SilentlyContinue
 Remove-Item Env:\SAKURA_BROWSER_PATH -ErrorAction SilentlyContinue

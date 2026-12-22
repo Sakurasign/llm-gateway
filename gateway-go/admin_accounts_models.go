@@ -172,7 +172,7 @@ func (s *Server) httpClientForAccountProxy(ctx context.Context, proxyID *int64, 
 		}
 		return &http.Client{Timeout: timeout}, noop, nil
 	}
-	rec, err := s.store.loadOutboundProxy(ctx, *proxyID)
+	rec, err := s.resolveEffectiveOutboundProxy(ctx, *proxyID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			if s.client != nil && s.client.Transport != nil {
@@ -182,7 +182,13 @@ func (s *Server) httpClientForAccountProxy(ctx context.Context, proxyID *int64, 
 		}
 		return nil, noop, err
 	}
-	return buildSub2ProxyHTTPClient(&rec, timeout)
+	if rec == nil {
+		if s.client != nil && s.client.Transport != nil {
+			return &http.Client{Transport: s.client.Transport, Timeout: timeout}, noop, nil
+		}
+		return &http.Client{Timeout: timeout}, noop, nil
+	}
+	return s.buildManagedProxyHTTPClient(ctx, rec, timeout)
 }
 
 func (s *Server) resolveValidAccountCredential(ctx context.Context, accountID int64) (provider, identity string, cred subscriptionCredential, proxyID *int64, err error) {
