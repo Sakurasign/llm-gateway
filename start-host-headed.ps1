@@ -46,18 +46,36 @@ $consoleDist = Join-Path $root 'gateway-console\dist'
 
 New-Item -ItemType Directory -Force -Path $journalDir | Out-Null
 
-# 1. 停止已运行的宿主机旧实例（如有，避免覆盖 gateway-go.exe 时被占用）
+$port = Get-EnvVal 'GATEWAY_PORT' '18081'
+$pgPort = Get-EnvVal 'POSTGRES_HOST_PORT' '15433'
+
+# 1. 停止已运行的宿主机旧实例（同时检查 pidfile、同路径进程及占用目标端口的 gateway-go 进程，避免端口冲突或覆盖 exe 失败）
+$pidsToStop = New-Object System.Collections.Generic.HashSet[int]
 if (Test-Path $pidFile) {
   $oldPid = (Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1).Trim()
-  if ($oldPid -match '^\d+$') {
-    $proc = Get-Process -Id ([int]$oldPid) -ErrorAction SilentlyContinue
-    if ($proc -and $proc.ProcessName -like 'gateway-go*') {
-      Write-Host "[Sakura] 停止旧的宿主机进程 PID=$oldPid ..."
-      Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-      Start-Sleep -Milliseconds 400
-    }
-  }
+  if ($oldPid -match '^\d+$') { [void]$pidsToStop.Add([int]$oldPid) }
   Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+}
+foreach ($p in (Get-Process -Name 'gateway-go' -ErrorAction SilentlyContinue)) {
+  if ($p.Path -and ($p.Path -ieq $exePath)) {
+    [void]$pidsToStop.Add($p.Id)
+  }
+}
+foreach ($conn in (Get-NetTCPConnection -LocalPort ([int]$port) -State Listen -ErrorAction SilentlyContinue)) {
+  $owner = Get-Process -Id $conn.OwningProcess -ErrorAction SilentlyContinue
+  if ($owner -and $owner.ProcessName -like 'gateway-go*') {
+    [void]$pidsToStop.Add($owner.Id)
+  }
+}
+foreach ($killId in $pidsToStop) {
+  $proc = Get-Process -Id $killId -ErrorAction SilentlyContinue
+  if ($proc -and $proc.ProcessName -like 'gateway-go*') {
+    Write-Host "[Sakura] 停止旧的宿主机进程 PID=$killId ..."
+    Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+  }
+}
+if ($pidsToStop.Count -gt 0) {
+  Start-Sleep -Milliseconds 500
 }
 
 # 2. 如需重建或缺少二进制，则编译 Windows 版 gateway-go.exe
@@ -105,8 +123,6 @@ if (Get-Command docker -ErrorAction SilentlyContinue) {
 }
 
 # 4. 配置宿主机有头模式环境变量（明确关闭强制无头）
-$port = Get-EnvVal 'GATEWAY_PORT' '18081'
-$pgPort = Get-EnvVal 'POSTGRES_HOST_PORT' '15433'
 $env:SAKURA_LISTEN = "127.0.0.1:$port"
 $env:SAKURA_PG_HOST = '127.0.0.1'
 $env:SAKURA_PG_PORT = $pgPort
@@ -164,10 +180,15 @@ $started = Start-Process -FilePath $exePath `
 
 Set-Content -Path $pidFile -Value $started.Id -Encoding ASCII
 
-# 6. 等待 /healthz 就绪
+# 6. 等待 /healthz 就绪（同时校验新进程未提前退出，防止误命中残留旧进程）
 $healthy = $false
 for ($i = 0; $i -lt 30; $i++) {
   Start-Sleep -Milliseconds 400
+  if ($started.HasExited) {
+    Write-Host "=== stderr ==="
+    Get-Content $errFile -Tail 40 -ErrorAction SilentlyContinue
+    throw "宿主机 gateway-go.exe 启动后立即退出 (ExitCode=$($started.ExitCode))。"
+  }
   try {
     $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$port/healthz" -TimeoutSec 2
     if ($resp.StatusCode -eq 200) { $healthy = $true; break }
