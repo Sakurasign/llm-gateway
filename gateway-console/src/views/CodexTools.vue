@@ -52,7 +52,7 @@ const convertIncludeSensitive = usePersistedRef<boolean>('codex.convert_include_
 const converting = ref(false)
 const convertResult = ref<CodexConvertResult>()
 
-// Unified Tab 1: Single-login Extract Sub2API / Cockpit Tools Config & Optional 2FA Rotation
+// Unified Tab 1: Single-login Extract Sub2API / Cockpit Tools Config
 const inputMode = usePersistedRef<'single' | 'batch'>('codex.input_mode', 'single', isInputMode)
 const form = ref({
   email: '',
@@ -62,7 +62,6 @@ const form = ref({
   proxy_id: loadPref<number>('codex.proxy_id', 0), // 0 = 直连；>0 = IP 管理中的出站代理 ID；-1 = 手动输入临时代理
   proxy: loadPref<string>('codex.manual_proxy', ''),
   pool_group_id: loadPref<number>('codex.pool_group_id', 0), // 0 = 自动写入默认 Codex 账号池；-1 = 仅导出不写入网关
-  rotate_2fa: loadPref<boolean>('codex.rotate_2fa', false),
   keep_session: loadPref<boolean>('codex.keep_session', true),
   save_to_vault: loadPref<boolean>('codex.save_to_vault', true),
   sms_enabled: loadPref<boolean>('codex.sms_enabled', false),
@@ -77,17 +76,15 @@ watch(
     form.value.proxy_id,
     form.value.proxy,
     form.value.pool_group_id,
-    form.value.rotate_2fa,
     form.value.keep_session,
     form.value.save_to_vault,
     form.value.sms_enabled,
     form.value.sms_country
   ] as const,
-  ([proxyId, manualProxy, poolGroupId, rotate2fa, keepSession, saveToVault, smsEnabled, smsCountry]) => {
+  ([proxyId, manualProxy, poolGroupId, keepSession, saveToVault, smsEnabled, smsCountry]) => {
     savePref('codex.proxy_id', proxyId)
     savePref('codex.manual_proxy', manualProxy)
     savePref('codex.pool_group_id', poolGroupId)
-    savePref('codex.rotate_2fa', rotate2fa)
     savePref('codex.keep_session', keepSession)
     savePref('codex.save_to_vault', saveToVault)
     savePref('codex.sms_enabled', smsEnabled)
@@ -550,10 +547,6 @@ async function startJob() {
       ElMessage.warning('请输入 GPT 邮箱')
       return
     }
-    if (form.value.rotate_2fa && !form.value.password) {
-      ElMessage.warning('同时更换 2FA 时需要填写 GPT 登录密码')
-      return
-    }
   } else if (!form.value.batch_text.trim()) {
     ElMessage.warning('请粘贴至少一行账号（支持 邮箱----密码----2FA 或每行纯邮箱走验证码登录）')
     return
@@ -565,7 +558,7 @@ async function startJob() {
 
   starting.value = true
   try {
-    const mode = form.value.rotate_2fa ? 'rotate_and_extract' as const : 'extract' as const
+    const mode = 'extract' as const
     const headless = headlessOnly.value || !form.value.show_browser
     const targetPoolId = form.value.pool_group_id > 0 ? form.value.pool_group_id : 0
     const autoAddToGateway = form.value.pool_group_id >= 0
@@ -591,7 +584,7 @@ async function startJob() {
           proxy: rawProxy,
           headless,
           include_sensitive: form.value.include_sensitive,
-          keep_session: !form.value.rotate_2fa && form.value.keep_session,
+          keep_session: form.value.keep_session,
           save_to_vault: form.value.save_to_vault,
           auto_add_to_gateway: autoAddToGateway,
           pool_group_id: targetPoolId,
@@ -622,9 +615,9 @@ async function startJob() {
     pollError.value = ''
     startPolling(snap.id)
     ElMessage.success(
-      form.value.rotate_2fa
-        ? (autoAddToGateway ? '已启动全自动后台换绑 2FA、加入网关并生成配置（无需手动登录）' : '已启动全自动后台换绑 2FA 并提取配置（仅导出，不写入网关）')
-        : (autoAddToGateway ? '已启动全自动后台添加至网关并生成 Sub2 / Cockpit 配置（无需手动登录）' : '已启动全自动后台提取 Sub2 / Cockpit 配置（仅导出，不写入网关）')
+      autoAddToGateway
+        ? '已启动全自动后台添加至网关并生成 Sub2 / Cockpit 配置（无需手动登录）'
+        : '已启动全自动后台提取 Sub2 / Cockpit 配置（仅导出，不写入网关）'
     )
   } catch (e) {
     if (!unmounted) {
@@ -876,7 +869,7 @@ onUnmounted(() => {
                 <el-form-item label="GPT 邮箱" required>
                   <el-input v-model="form.email" aria-label="提取 GPT 邮箱" placeholder="user@example.com" autocomplete="off" />
                 </el-form-item>
-                <el-form-item :label="form.rotate_2fa ? 'GPT 密码' : 'GPT 密码（可留空，留空自动走邮箱验证码登录）'" :required="form.rotate_2fa">
+                <el-form-item label="GPT 密码（可留空，留空自动走邮箱验证码登录）">
                   <el-input v-model="form.password" aria-label="提取 GPT 密码" type="password" show-password autocomplete="new-password" placeholder="输入密码，或留空走一次性邮箱验证码登录" />
                 </el-form-item>
               </div>
@@ -966,11 +959,8 @@ onUnmounted(() => {
             </div>
 
             <div class="option-panel">
-              <el-checkbox v-model="form.rotate_2fa">
-                <strong>同时自动更换新的 2FA</strong>
-              </el-checkbox>
               <el-checkbox v-model="form.save_to_vault">自动同步保存到「GPT 2FA 管理」</el-checkbox>
-              <el-checkbox v-if="inputMode === 'single' && !form.rotate_2fa" v-model="form.keep_session">
+              <el-checkbox v-if="inputMode === 'single'" v-model="form.keep_session">
                 完成后保留后台会话 5 分钟
               </el-checkbox>
               <el-checkbox v-model="form.sms_enabled">
@@ -1021,9 +1011,9 @@ onUnmounted(() => {
 
             <div class="action-bar">
               <el-button type="primary" native-type="submit" :loading="starting" :disabled="jobActive">
-                {{ form.rotate_2fa ? '先 OAuth 提号导入，再换绑新 2FA' : '开始 OAuth 提号并导入网关' }}
+                开始 OAuth 提号并导入网关
               </el-button>
-              <span class="dim">{{ form.save_to_vault ? '账号与新 2FA 将通过 AES-256-GCM 加密同步到「GPT 2FA 管理」。' : '仅在当前内存会话使用，不写入 2FA 管理。' }}</span>
+              <span class="dim">{{ form.save_to_vault ? '账号与 2FA 将通过 AES-256-GCM 加密同步到「GPT 2FA 管理」，如需更换 2FA 可在「GPT 2FA 管理」一键更换。' : '仅在当前内存会话使用，不写入 2FA 管理。' }}</span>
             </div>
           </el-form>
         </section>
