@@ -67,6 +67,7 @@ ENV SAKURA_LISTEN=0.0.0.0:18081 \
     SAKURA_BROWSER_FORCE_HEADLESS=0 \
     SAKURA_BROWSER_VIRTUAL_DISPLAY=1 \
     SAKURA_MIHOMO_PATH=/usr/local/bin/mihomo \
+    CHROMIUM_USER_FLAGS="--disable-gpu --ozone-platform=x11" \
     DISPLAY=:99 \
     TZ=Asia/Shanghai
 

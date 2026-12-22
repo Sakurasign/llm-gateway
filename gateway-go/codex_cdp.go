@@ -377,6 +377,13 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 	isHeadless := opts.Headless || isBrowserHeadlessForced()
 	if isHeadless {
 		args = append(args, "--headless=new", "--disable-gpu")
+	} else if os.Getenv("SAKURA_BROWSER_VIRTUAL_DISPLAY") == "1" || os.Getenv("SAKURA_BROWSER_NO_SANDBOX") == "1" {
+		// In Docker Xvfb virtual display mode there is no Vulkan/GPU device; without --disable-gpu
+		// Alpine Chromium's GPU process crashes in a loop and stalls CDP Page.enable until timeout.
+		args = append(args, "--disable-gpu")
+		if runtime.GOOS == "linux" && strings.TrimSpace(os.Getenv("DISPLAY")) != "" {
+			args = append(args, "--ozone-platform=x11")
+		}
 	}
 	// Only enabled via server-side container configuration (never from HTTP input) for Docker Chromium.
 	if os.Getenv("SAKURA_BROWSER_NO_SANDBOX") == "1" {

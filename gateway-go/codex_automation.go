@@ -1543,7 +1543,10 @@ const jsInspectAuthPage = `(() => {
     return t.includes('sms') || t.includes('phone') || t.includes('verify') || t === 'continue' || raw.includes('短信') || raw.includes('手机') || raw.includes('验证') || raw.includes('继续');
   });
 
-  const hasConsent = !emailEl && !passwordEl && !codeEl && !phoneEl && !hasPhoneTrigger && (
+  const lowerTitle = (document.title || '').toLowerCase();
+  const isAuthErrorPage = lowerTitle.includes('authentication error') || lower.includes('authentication error') || lower.includes('copy diagnostics');
+
+  const hasConsent = !isAuthErrorPage && !emailEl && !passwordEl && !codeEl && !phoneEl && !hasPhoneTrigger && (
     lowerUrl.includes('consent') ||
     lowerUrl.includes('authorize') ||
     lowerUrl.includes('workspace') ||
@@ -2187,6 +2190,9 @@ func (m *codexAutomationManager) driveLoginLoop(
 				return "", errors.New("上游登录拒绝：邮箱或密码不正确")
 			}
 			job.addLog(acc.Email, "页面返回验证提示: "+sanitizeUpstreamMessage(st.ErrorText, acc.Password, acc.TOTPSecret, smsCfg.APIKey))
+		}
+		if strings.Contains(strings.ToLower(st.Title), "authentication error") || strings.Contains(strings.ToLower(st.ErrorText), "copy diagnostics") {
+			return "", errors.New("OpenAI 返回 Authentication Error（常见原因：当前代理出口 IP 或 Docker Alpine Chromium 指纹触发 OpenAI MFA 风控，请更换更纯净的住宅 IP 节点或使用 Windows 宿主机真实浏览器模式重试）")
 		}
 
 		if st.HasPhoneTrigger && smsAutoReady && smsPhoneTriggerClicks < 2 {
