@@ -176,12 +176,13 @@ type Group struct {
 type APIKeyInfo struct {
 	ID        int64     `json:"id"`
 	Name      string    `json:"name"`
-	GroupID   int64     `json:"-"`
+	GroupID   int64     `json:"group_id"`
 	KeyPrefix string    `json:"prefix"`
 	Status    int       `json:"status"`
 	ExpiresAt *int64    `json:"expires_at"`
 	Managed   bool      `json:"managed"`
 	GroupName string    `json:"group_name"`
+	Platform  string    `json:"platform,omitempty"`
 	CreatedAt time.Time `json:"-"`
 }
 
@@ -569,7 +570,7 @@ func (s *Store) CreateAPIKey(ctx context.Context, userID, groupID int64, name st
 func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyInfo, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT k.id,k.name,k.group_id,k.key_prefix,CASE WHEN k.revoked OR k.expires_at<=now() THEN 0 ELSE 1 END,NOT k.revoked,k.created_at,
- EXTRACT(EPOCH FROM k.expires_at)::bigint,COALESCE(g.name,'') FROM api_keys k LEFT JOIN groups g ON k.group_id=g.id WHERE k.user_id=$1 ORDER BY k.id`,
+ EXTRACT(EPOCH FROM k.expires_at)::bigint,COALESCE(g.name,''),COALESCE(g.subscription_provider,'') FROM api_keys k LEFT JOIN groups g ON k.group_id=g.id WHERE k.user_id=$1 ORDER BY k.id`,
 		userID,
 	)
 	if err != nil {
@@ -579,13 +580,17 @@ func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyInfo, er
 	out := make([]APIKeyInfo, 0)
 	for rows.Next() {
 		var k APIKeyInfo
-		if err := rows.Scan(&k.ID, &k.Name, &k.GroupID, &k.KeyPrefix, &k.Status, &k.Managed, &k.CreatedAt, &k.ExpiresAt, &k.GroupName); err != nil {
+		var subProv string
+		if err := rows.Scan(&k.ID, &k.Name, &k.GroupID, &k.KeyPrefix, &k.Status, &k.Managed, &k.CreatedAt, &k.ExpiresAt, &k.GroupName, &subProv); err != nil {
 			return nil, err
 		}
 		if k.GroupID == -1 {
 			k.GroupName = "旧密钥（已隔离）"
 		} else if k.GroupID == 0 {
 			k.GroupName = "通用渠道"
+			k.Platform = "general"
+		} else {
+			k.Platform = providerToSub2Platform(subProv)
 		}
 		out = append(out, k)
 	}

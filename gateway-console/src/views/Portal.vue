@@ -5,6 +5,7 @@ import { Coin, CopyDocument, DataAnalysis, Key, Plus, Refresh, Search, Tickets }
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { portal, type PortalKey, type PortalUsage } from '../api/client'
 import { displayTime } from '../api/display'
+import { buildCcSwitchImportDeeplink, type CcSwitchClientType } from '../utils/ccswitchImport'
 
 const route = useRoute()
 const router = useRouter()
@@ -43,7 +44,10 @@ async function createKey() {
   creating.value = true
   createError.value = ''
   try {
-    connection.value = await portal.createKey(newKeyName.value.trim(), newKeyGroup.value)
+    connection.value = {
+      ...(await portal.createKey(newKeyName.value.trim(), newKeyGroup.value)),
+      key_name: newKeyName.value.trim()
+    }
     showCreate.value = false
     showConnection.value = true
     await load()
@@ -53,7 +57,10 @@ async function createKey() {
     else createError.value = message
   } finally { creating.value = false }
 }
-const connection = ref<{ apiKey: string; models: string[] }>()
+const connection = ref<{ apiKey: string; models: string[]; platform?: string; group_name?: string; key_name?: string }>()
+const showCcsClientSelect = ref(false)
+const ccsImportingId = ref<number | null>(null)
+const pendingCcsData = ref<{ apiKey: string; models: string[]; platform?: string; groupName?: string; keyName?: string } | null>(null)
 const endpoint = `${window.location.origin}/v1`
 const number = new Intl.NumberFormat('zh-CN')
 const cost = (micro: number) => `$${(micro / 1000000).toFixed(6)}`
@@ -131,10 +138,103 @@ async function useKey(key: PortalKey, copyKey = false) {
     const result = await portal.useKey(key.id)
     if (copyKey) await copy(result.apiKey, '已复制 API 密钥')
     else {
-      connection.value = result
+      connection.value = { ...result, key_name: key.name }
       showConnection.value = true
     }
   } catch (e) { handleError(e) }
+}
+
+function defaultCcsClientForPlatform(platform?: string | null): CcSwitchClientType | null {
+  const p = (platform || '').toLowerCase()
+  if (p === 'openai' || p === 'codex' || p === 'codex_subscription') return 'codex'
+  if (p === 'anthropic' || p === 'claude') return 'claude'
+  if (p === 'gemini') return 'gemini'
+  return null
+}
+
+function buildDeeplinkFromData(data: { apiKey: string; models: string[]; platform?: string; groupName?: string; keyName?: string }, clientType: CcSwitchClientType): string {
+  const suffix = data.groupName && data.groupName !== '通用渠道' ? ` · ${data.groupName}` : data.keyName ? ` · ${data.keyName}` : ''
+  const providerName = `Sakura Gateway${suffix}`
+  const preferredModel = data.models.find(m => /gpt-5|codex/i.test(m)) || data.models[0]
+  return buildCcSwitchImportDeeplink({
+    baseUrl: window.location.origin,
+    platform: data.platform,
+    clientType,
+    providerName,
+    apiKey: data.apiKey,
+    model: clientType === 'codex' ? preferredModel : undefined
+  })
+}
+
+function launchCcSwitchDeeplink(deeplink: string) {
+  try {
+    window.open(deeplink, '_self')
+    setTimeout(() => {
+      if (document.hasFocus()) {
+        ElMessage.warning('未检测到本机 CC-Switch 客户端或协议未注册，请先安装 CC-Switch 或复制导入链接手动导入。')
+      }
+    }, 300)
+  } catch {
+    ElMessage.warning('无法唤起 CC-Switch，请先安装 CC-Switch 或手动复制 API 密钥。')
+  }
+}
+
+async function importToCcswitch(row: PortalKey) {
+  if (ccsImportingId.value !== null) return
+  ccsImportingId.value = row.id
+  try {
+    const result = await portal.useKey(row.id)
+    const data = {
+      apiKey: result.apiKey,
+      models: result.models || [],
+      platform: result.platform || row.platform || '',
+      groupName: result.group_name || row.group_name || '',
+      keyName: row.name
+    }
+    const directClient = defaultCcsClientForPlatform(data.platform)
+    if (directClient) {
+      launchCcSwitchDeeplink(buildDeeplinkFromData(data, directClient))
+    } else {
+      pendingCcsData.value = data
+      showCcsClientSelect.value = true
+    }
+  } catch (e) {
+    handleError(e)
+  } finally {
+    ccsImportingId.value = null
+  }
+}
+
+function importConnectionToCcswitch() {
+  if (!connection.value) return
+  const data = {
+    apiKey: connection.value.apiKey,
+    models: connection.value.models || [],
+    platform: connection.value.platform || '',
+    groupName: connection.value.group_name || '',
+    keyName: connection.value.key_name || ''
+  }
+  const directClient = defaultCcsClientForPlatform(data.platform)
+  if (directClient) {
+    launchCcSwitchDeeplink(buildDeeplinkFromData(data, directClient))
+  } else {
+    pendingCcsData.value = data
+    showCcsClientSelect.value = true
+  }
+}
+
+function handleCcsClientSelect(clientType: CcSwitchClientType) {
+  if (pendingCcsData.value) {
+    launchCcSwitchDeeplink(buildDeeplinkFromData(pendingCcsData.value, clientType))
+  }
+  showCcsClientSelect.value = false
+  pendingCcsData.value = null
+}
+
+function copyCcsDeeplink(clientType: CcSwitchClientType) {
+  if (!pendingCcsData.value) return
+  const link = buildDeeplinkFromData(pendingCcsData.value, clientType)
+  void copy(link, '已复制 CC-Switch 导入链接').catch(handleError)
 }
 
 function copyConnectionKey() {
@@ -211,9 +311,10 @@ watch(page, () => { if (view.value === 'portal-usage') void load() })
           <el-table-column label="密钥" min-width="180"><template #default="{ row }"><code>{{ row.prefix }}••••</code></template></el-table-column>
           <el-table-column label="状态" min-width="96"><template #default="{ row }"><el-tag :type="enabled(row) ? 'success' : 'info'" round>{{ keyState(row) }}</el-tag></template></el-table-column>
           <el-table-column label="到期时间" min-width="145"><template #default="{ row }">{{ displayTime(row.expires_at, '无期限') }}</template></el-table-column>
-          <el-table-column label="操作" min-width="195"><template #default="{ row }">
+          <el-table-column label="操作" min-width="255"><template #default="{ row }">
             <el-button link type="primary" :disabled="!enabled(row)" @click="useKey(row)">查看接入</el-button>
             <el-button link :disabled="!enabled(row)" @click="useKey(row, true)">复制</el-button>
+            <el-button link type="success" :disabled="!enabled(row)" :loading="ccsImportingId === row.id" @click="importToCcswitch(row)">导入 CCS</el-button>
             <el-button link type="danger" @click="revokeKey(row)">删除</el-button>
           </template></el-table-column>
         </el-table>
@@ -265,12 +366,36 @@ watch(page, () => { if (view.value === 'portal-usage') void load() })
       </el-form>
       <template #footer><el-button :disabled="creating" @click="showCreate = false">取消</el-button><el-button type="primary" :loading="creating" :disabled="!newKeyName.trim() || newKeyGroup == null" @click="createKey">创建</el-button></template>
     </el-dialog>
-    <el-dialog v-model="showConnection" title="接入信息" width="min(540px, 94vw)" destroy-on-close @closed="connection = undefined">
+    <el-dialog v-model="showConnection" title="接入信息" width="min(540px, 94vw)" align-center append-to-body destroy-on-close @closed="connection = undefined">
       <el-form v-if="connection" label-position="top">
         <el-form-item label="Base URL"><el-input :model-value="endpoint" readonly><template #append><el-button :icon="CopyDocument" aria-label="复制 Base URL" @click="copyEndpoint" /></template></el-input></el-form-item>
         <el-form-item label="API Key"><el-input :model-value="connection.apiKey" type="password" show-password readonly><template #append><el-button :icon="CopyDocument" aria-label="复制 API Key" @click="copyConnectionKey" /></template></el-input></el-form-item>
         <el-form-item label="可用模型">{{ connection.models.join('、') || '暂无可用模型' }}</el-form-item>
       </el-form>
+      <template #footer>
+        <el-button type="success" plain @click="importConnectionToCcswitch">一键导入到本机 CC-Switch</el-button>
+        <el-button type="primary" @click="showConnection = false">完成</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog v-model="showCcsClientSelect" title="导入到本机 CC-Switch" width="min(460px, 94vw)" align-center append-to-body destroy-on-close @closed="pendingCcsData = null">
+      <p class="dim" style="margin-top: 0; margin-bottom: 14px">请选择要导入到 CC-Switch 的客户端类型：</p>
+      <div style="display: flex; flex-direction: column; gap: 10px">
+        <div style="display: flex; gap: 8px">
+          <el-button type="primary" style="flex: 1" @click="handleCcsClientSelect('codex')">导入为 Codex（OpenAI Responses）</el-button>
+          <el-button :icon="CopyDocument" title="复制 ccswitch:// 链接" @click="copyCcsDeeplink('codex')" />
+        </div>
+        <div style="display: flex; gap: 8px">
+          <el-button style="flex: 1" @click="handleCcsClientSelect('claude')">导入为 Claude Code（Anthropic）</el-button>
+          <el-button :icon="CopyDocument" title="复制 ccswitch:// 链接" @click="copyCcsDeeplink('claude')" />
+        </div>
+        <div style="display: flex; gap: 8px">
+          <el-button style="flex: 1" @click="handleCcsClientSelect('gemini')">导入为 Gemini CLI</el-button>
+          <el-button :icon="CopyDocument" title="复制 ccswitch:// 链接" @click="copyCcsDeeplink('gemini')" />
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="showCcsClientSelect = false">取消</el-button>
+      </template>
     </el-dialog>
   </section>
 </template>

@@ -175,6 +175,8 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /models", s.handleModels)
+	mux.HandleFunc("GET /v1/usage", s.handleAPIKeyUsage)
+	mux.HandleFunc("GET /usage", s.handleAPIKeyUsage)
 	mux.HandleFunc("POST /v1/chat/completions", s.handleProxy("/v1/chat/completions"))
 	mux.HandleFunc("POST /chat/completions", s.handleProxy("/v1/chat/completions"))
 	mux.HandleFunc("POST /v1/responses", s.handleProxy("/v1/responses"))

@@ -105,11 +105,13 @@ type VersionedList<T> = DataList<T> & { version: number }
 export interface PortalKey {
   id: number
   name: string
+  group_id?: number
   prefix: string
   status: number
   expires_at: number | null
   managed: boolean
   group_name: string | null
+  platform?: string | null
 }
 
 export interface PortalUsage {
@@ -128,7 +130,7 @@ export const portal = {
   keys: () => request<DataList<PortalKey>>('/portal/api/v1/keys'),
   groups: () => request<DataList<{ id: number; name: string }>>('/portal/api/v1/groups'),
   createKey: (name: string, groupId: number) => request<{ apiKey: string; models: string[] }>('/portal/api/v1/keys', body('POST', { name, groupId })),
-  useKey: (id: number) => request<{ apiKey: string; models: string[] }>(`/portal/api/v1/keys/${id}/use`),
+  useKey: (id: number) => request<{ apiKey: string; models: string[]; platform?: string; group_name?: string }>(`/portal/api/v1/keys/${id}/use`),
   revokeKey: (id: number) => request<{ deleted: number }>(`/portal/api/v1/keys/${id}`, body('DELETE')),
   usage: (page: number, filters: { from?: string; to?: string; keyId?: number; trend?: boolean } = {}) => {
     const query = new URLSearchParams({ page: String(page) })
