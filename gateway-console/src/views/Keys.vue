@@ -145,9 +145,9 @@ function copyKey(row: GatewayKey) {
   })
 }
 async function remove(row: GatewayKey) {
-  try { await ElMessageBox.confirm(`撤销「${row.name}」？使用此密钥的客户端将无法继续调用。`, '撤销密钥', { type:'warning' }) }
+  try { await ElMessageBox.confirm(`删除「${row.name}」？使用此密钥的客户端将无法继续调用。`, '删除密钥', { type:'warning' }) }
   catch { return }
-  void perform(async () => { await api.deleteKey(row.id); ElMessage.success('密钥已撤销'); await load() })
+  void perform(async () => { await api.deleteKey(row.id); ElMessage.success('密钥已删除'); await load() })
 }
 async function resetUsage(row: GatewayKey, total: boolean) {
   try {
@@ -241,7 +241,7 @@ onMounted(async () => {
           <el-button link type="primary" @click="edit(row)">编辑</el-button>
           <el-button link :disabled="busy || !row.enabled || status(row) === '已过期'" @click="copyKey(row)">复制</el-button>
           <el-button link type="primary" :disabled="busy || status(row) !== '已启用'" @click="perform(() => prepareImport(row.id))">导入 CC Switch</el-button>
-          <el-button link type="danger" @click="remove(row)">撤销</el-button>
+          <el-button link type="danger" @click="remove(row)">删除</el-button>
         </template></el-table-column>
       </el-table>
       <el-pagination v-model:current-page="page" v-model:page-size="pageSize" class="management-count table-pagination"

@@ -593,14 +593,29 @@ func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyInfo, er
 }
 
 func (s *Store) RevokeAPIKey(ctx context.Context, userID, keyID int64) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE api_keys SET revoked=TRUE,revoked_by=CASE WHEN NOT revoked THEN $2 ELSE revoked_by END,revoked_at=CASE WHEN NOT revoked THEN now() ELSE revoked_at END WHERE id=$1 AND user_id=$2`, keyID, userID)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM api_keys WHERE id=$1 AND user_id=$2)`, keyID, userID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `UPDATE request_logs SET api_key_id=NULL WHERE api_key_id=$1`, keyID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM api_keys WHERE id=$1 AND user_id=$2`, keyID, userID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (s *Store) LookupAPIKey(ctx context.Context, rawKey string) (keyID, userID, groupID int64, err error) {

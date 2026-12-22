@@ -31,16 +31,30 @@ func (s *Server) handleAdminRevokeKey(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "Invalid key ID")
 		return
 	}
-	tag, err := s.store.pool.Exec(r.Context(), `UPDATE api_keys SET revoked=TRUE,revoked_by=CASE WHEN NOT revoked THEN $2 ELSE revoked_by END,revoked_at=CASE WHEN NOT revoked THEN now() ELSE revoked_at END WHERE id=$1`, id, currentUser(r).ID)
+	tx, err := s.store.pool.Begin(r.Context())
 	if err != nil {
-		writeAPIError(w, 500, "server_error", "internal_error", "Unable to revoke key")
+		writeAPIError(w, 500, "server_error", "internal_error", "Unable to delete key")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if _, err := tx.Exec(r.Context(), `UPDATE request_logs SET api_key_id=NULL WHERE api_key_id=$1`, id); err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "Unable to delete key")
+		return
+	}
+	tag, err := tx.Exec(r.Context(), `DELETE FROM api_keys WHERE id=$1`, id)
+	if err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "Unable to delete key")
 		return
 	}
 	if tag.RowsAffected() == 0 {
 		writeAPIError(w, 404, "invalid_request_error", "not_found", "Key not found")
 		return
 	}
-	writeJSON(w, 200, map[string]int64{"revoked": id})
+	if err := tx.Commit(r.Context()); err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "Unable to delete key")
+		return
+	}
+	writeJSON(w, 200, map[string]int64{"deleted": id, "revoked": id})
 }
 
 // Updating a migrated user's grants and revoking removed keys share the user row

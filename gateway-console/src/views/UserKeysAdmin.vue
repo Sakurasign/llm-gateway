@@ -20,9 +20,9 @@ async function load() {
 }
 
 async function revoke(key: ManagedUserKey) {
-  try { await ElMessageBox.confirm(`撤销「${key.name}」后，使用此密钥的请求将被拒绝。`, '撤销密钥', { type: 'warning' }) }
+  try { await ElMessageBox.confirm(`删除「${key.name}」后，该密钥将永久移除，使用此密钥的请求将被拒绝。`, '删除密钥', { type: 'warning' }) }
   catch { return }
-  try { await api.revokeManagedUserKey(key.id); await load() }
+  try { await api.revokeManagedUserKey(key.id); ElMessage.success('密钥已删除'); await load() }
   catch (e) { ElMessage.error((e as Error).message) }
 }
 
@@ -41,7 +41,7 @@ onMounted(load)
         <el-table-column prop="prefix" label="前缀" min-width="125" />
         <el-table-column prop="group_name" label="分组" min-width="125" />
         <el-table-column label="状态" width="94"><template #default="{ row }"><el-tag :type="row.revoked || row.expired ? 'info' : 'success'">{{ row.revoked ? '已撤销' : row.expired ? '已过期' : '有效' }}</el-tag></template></el-table-column>
-        <el-table-column label="操作" width="86"><template #default="{ row }"><el-button type="danger" link :disabled="row.revoked" @click="revoke(row)">撤销</el-button></template></el-table-column>
+        <el-table-column label="操作" width="86"><template #default="{ row }"><el-button type="danger" link @click="revoke(row)">删除</el-button></template></el-table-column>
       </el-table>
     </section>
   </section>

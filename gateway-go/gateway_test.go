@@ -715,8 +715,8 @@ func TestEndToEndLoopbackPG(t *testing.T) {
 	resp = doJSON("GET", "/admin/api/v1/keys", loginRes.Token, nil)
 	meta, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || resp.StatusCode != 200 || !strings.Contains(string(meta), `"revoked_by":"`+adminName+`"`) || strings.Contains(string(meta), keyRes.APIKey) {
-		t.Fatalf("revocation audit missing or raw key exposed (%v)", err)
+	if err != nil || resp.StatusCode != 200 || strings.Contains(string(meta), keyRes.APIKey) || strings.Contains(string(meta), `"id":`+itoa(keyRes.ID)) {
+		t.Fatalf("deleted key still listed or raw key exposed (%v)", err)
 	}
 
 	t.Run("subscription inventory and portal MFA", func(t *testing.T) {

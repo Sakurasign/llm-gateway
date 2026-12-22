@@ -142,11 +142,11 @@ function copyConnectionKey() {
 }
 
 async function revokeKey(key: PortalKey) {
-  try { await ElMessageBox.confirm(`撤销「${key.name}」后，使用此密钥的客户端将无法调用。`, '撤销密钥', { type: 'warning' }) }
+  try { await ElMessageBox.confirm(`删除「${key.name}」后，该密钥将永久失效且无法恢复，使用此密钥的客户端将无法调用。`, '删除密钥', { type: 'warning' }) }
   catch { return }
   try {
     await portal.revokeKey(key.id)
-    ElMessage.success('密钥已撤销')
+    ElMessage.success('密钥已删除')
     await load()
   } catch (e) { handleError(e) }
 }
@@ -214,7 +214,7 @@ watch(page, () => { if (view.value === 'portal-usage') void load() })
           <el-table-column label="操作" min-width="195"><template #default="{ row }">
             <el-button link type="primary" :disabled="!enabled(row)" @click="useKey(row)">查看接入</el-button>
             <el-button link :disabled="!enabled(row)" @click="useKey(row, true)">复制</el-button>
-            <el-button link type="danger" :disabled="!row.managed" @click="revokeKey(row)">撤销</el-button>
+            <el-button link type="danger" @click="revokeKey(row)">删除</el-button>
           </template></el-table-column>
         </el-table>
       </section>

@@ -272,9 +272,7 @@ func TestAccountModelsFetchSyncUsageAndScheduledTestsEndToEnd(t *testing.T) {
 	}
 	for i := range keysListAfter {
 		if keysListAfter[i].ID == createdKey.ID {
-			if keysListAfter[i].Managed || keysListAfter[i].Status != 0 {
-				t.Fatalf("expected revoked key Managed=false Status=0, got %+v", keysListAfter[i])
-			}
+			t.Fatalf("expected deleted key to be removed from ListAPIKeys, still found %+v", keysListAfter[i])
 		}
 	}
 
