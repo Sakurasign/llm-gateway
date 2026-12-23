@@ -1462,6 +1462,7 @@ type authPageState struct {
 	URL                 string `json:"url"`
 	Title               string `json:"title"`
 	ReadyState          string `json:"readyState"`
+	EmailHydrated       bool   `json:"emailHydrated"`
 	HasHumanChallenge   bool   `json:"hasHumanChallenge"`
 	HasEmail            bool   `json:"hasEmail"`
 	HasPassword         bool   `json:"hasPassword"`
@@ -1710,10 +1711,17 @@ const jsInspectAuthPage = `(() => {
     }
   }
 
+  const isReactSSRApp = Boolean(
+    window.__remixContext || window.__reactRouterContext || window.__NEXT_DATA__ ||
+    document.querySelector('script[src*="oaistatic"], script[src*="openai"], [data-reactroot]')
+  );
+  const emailHydrated = !emailEl || !isReactSSRApp || Object.keys(emailEl).some(k => k.startsWith('__reactProps$') || k.startsWith('__reactFiber$'));
+
   return {
     url,
     title,
     readyState: String(document.readyState || ''),
+    emailHydrated,
     hasHumanChallenge,
     hasEmail: Boolean(emailEl),
     hasPassword: Boolean(passwordEl),
@@ -1796,7 +1804,7 @@ func cdpFillInput(ctx context.Context, sess *cdpSession, selectors []string, val
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
-	case <-time.After(110 * time.Millisecond):
+	case <-time.After(80 * time.Millisecond):
 	}
 	return true, nil
 }
@@ -2587,20 +2595,24 @@ func (m *codexAutomationManager) driveLoginLoop(
 		}
 
 		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 5 && !st.HasPassword && st.ErrorText == "" &&
-			((!emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 1500*time.Millisecond) ||
-				(emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 2800*time.Millisecond)))) {
-			// On cold SSR load of auth.openai.com/log-in, wait briefly (up to 600ms) for
-			// document.readyState === 'complete' so React hydration binds input/submit handlers
-			// before our first fill+click.
-			if !emailFilled && st.ReadyState != "" && st.ReadyState != "complete" {
+			((!emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 850*time.Millisecond) ||
+				(emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 2600*time.Millisecond)))) {
+			// On cold SSR load of auth.openai.com/log-in, wait for React hydration
+			// (emailEl gains __reactProps$/__reactFiber$) and readyState === 'complete'
+			// before our first fill+click so Attempt 1 never fires into an unhydrated SSR form.
+			if !emailFilled && (!st.EmailHydrated || (st.ReadyState != "" && st.ReadyState != "complete")) {
 				if emailFirstSeenAt.IsZero() {
 					emailFirstSeenAt = time.Now()
 				}
-				if time.Since(emailFirstSeenAt) < 600*time.Millisecond {
+				maxHydrateWait := 600 * time.Millisecond
+				if !st.EmailHydrated {
+					maxHydrateWait = 4000 * time.Millisecond
+				}
+				if time.Since(emailFirstSeenAt) < maxHydrateWait {
 					select {
 					case <-ctx.Done():
 						return "", ctx.Err()
-					case <-time.After(100 * time.Millisecond):
+					case <-time.After(60 * time.Millisecond):
 						continue
 					}
 				}
@@ -3030,7 +3042,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			return "", ctx.Err()
 		case cb := <-loopCbCh:
 			return cb, nil
-		case <-time.After(180 * time.Millisecond):
+		case <-time.After(110 * time.Millisecond):
 		}
 	}
 }
