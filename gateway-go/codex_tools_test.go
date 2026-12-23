@@ -1901,15 +1901,8 @@ func TestCodexRotate2FASecurityRecommendationsScrollBelowFold(t *testing.T) {
 	if code, err := totp.GenerateCode(snap.Results[0].NewTOTPSecret, time.Now()); err != nil || len(code) != 6 || !totp.Validate(code, newSecret) {
 		t.Fatalf("returned 2FA secret failed live TOTP validation: code=%q err=%v", code, err)
 	}
-	hasRecheckLog := false
-	for _, entry := range snap.Logs {
-		if strings.Contains(entry.Message, "独立复查通过") {
-			hasRecheckLog = true
-			break
-		}
-	}
-	if !hasRecheckLog {
-		t.Fatalf("expected independent final recheck confirmation log, got logs=%+v", snap.Logs)
+	if len(snap.Logs) == 0 || snap.Logs[len(snap.Logs)-1].Message != "已确认 2FA 开启，请用户手动关闭页面" {
+		t.Fatalf("expected final log to be manual-close confirmation, got logs=%+v", snap.Logs)
 	}
 	mu.Lock()
 	gotScrolled, gotSMS, gotActive, gotLoads := scrolledBeforeToggle, smsToggled, activeSecret, securityPageLoads
