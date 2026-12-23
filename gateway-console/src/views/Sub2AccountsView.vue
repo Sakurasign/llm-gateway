@@ -698,11 +698,65 @@ async function handleRefreshUsage(row: Sub2AccountItem) {
   }
 }
 
-function usageBarColor(pct?: number | null) {
-  const v = pct ?? 0
-  if (v >= 85) return '#ef4444'
-  if (v >= 60) return '#f59e0b'
-  return '#10b981'
+function remainingPercent(usedPct?: number | null) {
+  if (usedPct == null) return 100
+  return Math.max(0, Math.min(100, Math.round(100 - usedPct)))
+}
+
+function usageBarColor(usedPct?: number | null) {
+  const rem = remainingPercent(usedPct)
+  if (rem <= 20) return '#ef4444'
+  if (rem <= 50) return '#f59e0b'
+  return '#22c55e'
+}
+
+function usagePctClass(usedPct?: number | null) {
+  const rem = remainingPercent(usedPct)
+  if (rem <= 20) return 'uw-pct-danger'
+  if (rem <= 50) return 'uw-pct-warn'
+  return 'uw-pct-ok'
+}
+
+function formatCompactCount(n: number) {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  return String(n)
+}
+
+function formatCompactUsd(micro: number) {
+  const usd = micro / 1_000_000
+  if (usd > 0 && usd < 0.01) return `$${usd.toFixed(4)}`
+  return `$${usd.toFixed(2)}`
+}
+
+function estimatedSevenDayTotalUsd(usedPct?: number | null, costMicro?: number) {
+  if (!usedPct || usedPct <= 0 || !costMicro || costMicro <= 0) return null
+  const est = (costMicro / 1_000_000) / (usedPct / 100)
+  return Number.isFinite(est) && est > 0 ? `$${est.toFixed(2)}` : null
+}
+
+function formatResetShort(iso?: string | null) {
+  if (!iso) return ''
+  const secs = Math.floor((new Date(iso).getTime() - Date.now()) / 1000)
+  if (secs <= 0) return '现在'
+  const mins = Math.floor(secs / 60)
+  const hours = Math.floor(mins / 60)
+  if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`
+  if (hours > 0) return `${hours}h ${mins % 60}m`
+  return `${Math.max(1, mins)}m`
+}
+
+function formatSubExpiry(iso?: string | null, unix?: number | null) {
+  let ms = 0
+  if (unix && unix > 0) ms = unix * 1000
+  else if (iso) ms = new Date(iso).getTime()
+  if (!ms || Number.isNaN(ms)) return null
+  const d = new Date(ms)
+  const dateStr = d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+  const days = Math.ceil((ms - Date.now()) / 86_400_000)
+  if (days <= 0) return { label: `订阅已到期 ${dateStr}`, tone: 'danger' as const }
+  if (days <= 7) return { label: `订阅到期 ${dateStr}（剩${days}天）`, tone: 'warn' as const }
+  return { label: `订阅到期 ${dateStr}（剩${days}天）`, tone: 'normal' as const }
 }
 
 function maskPrivateText(text?: string) {
@@ -1183,47 +1237,102 @@ onUnmounted(() => {
           </template>
         </el-table-column>
 
-        <el-table-column v-if="isColVisible('usage_window')" label="用量窗口 (5h/7d)" min-width="165">
+        <el-table-column v-if="isColVisible('usage_window')" label="用量窗口 (5h/7d)" min-width="235">
           <template #default="{ row }">
             <div v-if="row.platform === 'openai'" class="usage-win-cell">
               <div v-if="row.usage_window && (row.usage_window.five_hour_used_percent != null || row.usage_window.seven_day_used_percent != null)" class="usage-bars">
-                <div v-if="row.usage_window.five_hour_used_percent != null" class="uw-row">
-                  <span class="uw-lbl">5h</span>
-                  <div class="uw-track">
-                    <div
-                      class="uw-fill"
-                      :style="{
-                        width: Math.min(100, Math.round(row.usage_window.five_hour_used_percent)) + '%',
-                        background: usageBarColor(row.usage_window.five_hour_used_percent)
-                      }"
-                    />
+                <!-- 5h window (Sub2API style: stats pills above progress bar + green->amber->red remaining bar + inline reset) -->
+                <div v-if="row.usage_window.five_hour_used_percent != null" class="uw-block">
+                  <div
+                    v-if="row.usage_window.five_hour_stats && (row.usage_window.five_hour_stats.requests > 0 || row.usage_window.five_hour_stats.tokens > 0 || row.usage_window.five_hour_stats.cost_micro > 0)"
+                    class="uw-stats-row"
+                  >
+                    <span class="uw-pill">{{ formatCompactCount(row.usage_window.five_hour_stats.requests) }} req</span>
+                    <span class="uw-pill">{{ formatCompactCount(row.usage_window.five_hour_stats.tokens) }}</span>
+                    <span class="uw-pill uw-pill-cost">{{ formatCompactUsd(row.usage_window.five_hour_stats.cost_micro) }}</span>
                   </div>
-                  <span class="uw-pct mono">{{ Math.round(row.usage_window.five_hour_used_percent) }}%</span>
-                </div>
-                <div v-if="row.usage_window.seven_day_used_percent != null" class="uw-row">
-                  <span class="uw-lbl">7d</span>
-                  <div class="uw-track">
-                    <div
-                      class="uw-fill"
-                      :style="{
-                        width: Math.min(100, Math.round(row.usage_window.seven_day_used_percent)) + '%',
-                        background: usageBarColor(row.usage_window.seven_day_used_percent)
-                      }"
-                    />
+                  <div class="uw-row">
+                    <span class="uw-badge uw-badge-5h">5h</span>
+                    <div class="uw-track">
+                      <div
+                        class="uw-fill"
+                        :style="{
+                          width: remainingPercent(row.usage_window.five_hour_used_percent) + '%',
+                          background: usageBarColor(row.usage_window.five_hour_used_percent)
+                        }"
+                      />
+                    </div>
+                    <span class="uw-pct mono" :class="usagePctClass(row.usage_window.five_hour_used_percent)">
+                      {{ remainingPercent(row.usage_window.five_hour_used_percent) }}%
+                    </span>
+                    <span v-if="row.usage_window.five_hour_reset_at" class="uw-reset-inline">
+                      {{ formatResetShort(row.usage_window.five_hour_reset_at) }}
+                    </span>
                   </div>
-                  <span class="uw-pct mono">{{ Math.round(row.usage_window.seven_day_used_percent) }}%</span>
                 </div>
-                <div v-if="row.usage_window.five_hour_reset_at" class="uw-reset">
-                  重置 {{ formatCountdown(row.usage_window.five_hour_reset_at) }}
+
+                <!-- 7d window -->
+                <div v-if="row.usage_window.seven_day_used_percent != null" class="uw-block">
+                  <div
+                    v-if="row.usage_window.seven_day_stats && (row.usage_window.seven_day_stats.requests > 0 || row.usage_window.seven_day_stats.tokens > 0 || row.usage_window.seven_day_stats.cost_micro > 0)"
+                    class="uw-stats-row"
+                  >
+                    <span class="uw-pill">{{ formatCompactCount(row.usage_window.seven_day_stats.requests) }} req</span>
+                    <span class="uw-pill">{{ formatCompactCount(row.usage_window.seven_day_stats.tokens) }}</span>
+                    <span class="uw-pill uw-pill-cost">{{ formatCompactUsd(row.usage_window.seven_day_stats.cost_micro) }}</span>
+                    <span
+                      v-if="estimatedSevenDayTotalUsd(row.usage_window.seven_day_used_percent, row.usage_window.seven_day_stats.cost_micro)"
+                      class="uw-pill uw-pill-est"
+                      title="按当前 7d 消耗占比估算的满额价值"
+                    >
+                      ≈ {{ estimatedSevenDayTotalUsd(row.usage_window.seven_day_used_percent, row.usage_window.seven_day_stats.cost_micro) }}
+                    </span>
+                  </div>
+                  <div class="uw-row">
+                    <span class="uw-badge uw-badge-7d">7d</span>
+                    <div class="uw-track">
+                      <div
+                        class="uw-fill"
+                        :style="{
+                          width: remainingPercent(row.usage_window.seven_day_used_percent) + '%',
+                          background: usageBarColor(row.usage_window.seven_day_used_percent)
+                        }"
+                      />
+                    </div>
+                    <span class="uw-pct mono" :class="usagePctClass(row.usage_window.seven_day_used_percent)">
+                      {{ remainingPercent(row.usage_window.seven_day_used_percent) }}%
+                    </span>
+                    <span v-if="row.usage_window.seven_day_reset_at" class="uw-reset-inline">
+                      {{ formatResetShort(row.usage_window.seven_day_reset_at) }}
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Subscription expiry line -->
+                <div
+                  v-if="formatSubExpiry(row.subscription_expires_at || row.usage_window.subscription_expires_at, row.subscription_expires_at_unix || row.usage_window.subscription_expires_at_unix)"
+                  class="uw-sub-exp"
+                  :class="formatSubExpiry(row.subscription_expires_at || row.usage_window.subscription_expires_at, row.subscription_expires_at_unix || row.usage_window.subscription_expires_at_unix)?.tone"
+                >
+                  {{ formatSubExpiry(row.subscription_expires_at || row.usage_window.subscription_expires_at, row.subscription_expires_at_unix || row.usage_window.subscription_expires_at_unix)?.label }}
                 </div>
               </div>
-              <span v-else class="dim" style="font-size: 12px">未探测</span>
+              <div v-else class="usage-bars">
+                <span class="dim" style="font-size: 12px">未探测</span>
+                <div
+                  v-if="formatSubExpiry(row.subscription_expires_at, row.subscription_expires_at_unix)"
+                  class="uw-sub-exp"
+                  :class="formatSubExpiry(row.subscription_expires_at, row.subscription_expires_at_unix)?.tone"
+                >
+                  {{ formatSubExpiry(row.subscription_expires_at, row.subscription_expires_at_unix)?.label }}
+                </div>
+              </div>
               <el-button
                 link
                 size="small"
                 :icon="Refresh"
                 :loading="refreshingUsageId === row.id"
-                title="刷新 5h/7d 额度窗口"
+                title="刷新 5h/7d 额度窗口与订阅到期时间"
                 @click="handleRefreshUsage(row)"
               />
             </div>
@@ -1316,10 +1425,17 @@ onUnmounted(() => {
           <template #default="{ row }"><span class="dim">{{ formatDateTime(row.created_at) }}</span></template>
         </el-table-column>
 
-        <el-table-column v-if="isColVisible('expires_at')" label="到期时间" prop="expires_at" sortable="custom" min-width="150">
+        <el-table-column v-if="isColVisible('expires_at')" label="到期时间" prop="expires_at" sortable="custom" min-width="170">
           <template #default="{ row }">
             <div class="expiry-cell">
-              <span class="dim">{{ formatDateTime(row.expires_at) }}</span>
+              <div
+                v-if="formatSubExpiry(row.subscription_expires_at, row.subscription_expires_at_unix)"
+                class="uw-sub-exp"
+                :class="formatSubExpiry(row.subscription_expires_at, row.subscription_expires_at_unix)?.tone"
+              >
+                {{ formatSubExpiry(row.subscription_expires_at, row.subscription_expires_at_unix)?.label }}
+              </div>
+              <span class="dim" title="OAuth 访问令牌到期时间">令牌 {{ formatDateTime(row.expires_at) }}</span>
               <el-tag v-if="isExpired(row)" size="small" type="warning" effect="light">已过期</el-tag>
             </div>
           </template>
@@ -1858,13 +1974,26 @@ onUnmounted(() => {
 .models-unset-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--accent); background: var(--accent-soft); padding: 2px 8px; border-radius: 6px; border: 1px dashed color-mix(in srgb, var(--accent) 40%, transparent); }
 .models-unset-chip:hover { filter: brightness(0.96); }
 .usage-win-cell { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.usage-bars { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 96px; }
+.usage-bars { display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 165px; }
+.uw-block { display: flex; flex-direction: column; gap: 2px; }
+.uw-stats-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.uw-pill { display: inline-block; padding: 0 5px; border-radius: 4px; background: var(--panel-2); color: var(--text-dim); font-size: 9.5px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.uw-pill-cost { color: #059669; font-weight: 600; }
+.uw-pill-est { color: #4f46e5; }
 .uw-row { display: flex; align-items: center; gap: 5px; }
-.uw-lbl { font-size: 10.5px; font-weight: 600; color: var(--text-dim); width: 16px; }
-.uw-track { flex: 1; height: 6px; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
-.uw-fill { height: 100%; border-radius: 999px; transition: width 0.25s ease; }
-.uw-pct { font-size: 10.5px; color: var(--text-secondary); width: 30px; text-align: right; }
-.uw-reset { font-size: 10.5px; color: var(--text-dim); }
+.uw-badge { width: 26px; flex-shrink: 0; text-align: center; border-radius: 4px; font-size: 10px; font-weight: 700; line-height: 16px; }
+.uw-badge-5h { background: rgba(99, 102, 241, 0.14); color: #4f46e5; }
+.uw-badge-7d { background: rgba(16, 185, 129, 0.14); color: #059669; }
+.uw-track { flex: 1; min-width: 44px; height: 6px; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
+.uw-fill { height: 100%; border-radius: 999px; transition: width 0.25s ease, background-color 0.25s ease; }
+.uw-pct { font-size: 10.5px; font-weight: 600; width: 34px; text-align: right; flex-shrink: 0; }
+.uw-pct-ok { color: #16a34a; }
+.uw-pct-warn { color: #d97706; }
+.uw-pct-danger { color: #dc2626; }
+.uw-reset-inline { font-size: 10px; color: var(--text-dim); flex-shrink: 0; min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; }
+.uw-sub-exp { font-size: 10.5px; color: var(--text-dim); line-height: 1.3; }
+.uw-sub-exp.warn { color: #d97706; font-weight: 600; }
+.uw-sub-exp.danger { color: #dc2626; font-weight: 600; }
 .edit-models-box { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); flex-wrap: wrap; }
 .edit-models-tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; flex: 1; }
 </style>

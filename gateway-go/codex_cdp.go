@@ -430,7 +430,7 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 		pending:       make(map[int64]chan cdpResponse),
 		callbackMatch: opts.CallbackMatch,
 	}
-	go sess.readLoop()
+	go sess.readLoop(ws)
 
 	if err := sess.Call(ctx, "Page.enable", nil, nil); err != nil {
 		sess.Close()
@@ -438,6 +438,9 @@ func launchCDPSession(ctx context.Context, opts cdpLaunchOptions) (*cdpSession, 
 	}
 	_ = sess.Call(ctx, "Network.enable", nil, nil)
 	_ = sess.Call(ctx, "Runtime.enable", nil, nil)
+	if !isHeadless {
+		_ = sess.Call(ctx, "Page.bringToFront", nil, nil)
+	}
 	if isHeadless {
 		_ = sess.Call(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
 			"width":             1280,
@@ -489,9 +492,12 @@ func waitForCDPPageTarget(ctx context.Context, port int) (string, error) {
 	return "", errors.New("等待本地浏览器 DevTools 端口超时")
 }
 
-func (s *cdpSession) readLoop() {
+func (s *cdpSession) readLoop(ws *cdpWS) {
+	if ws == nil {
+		return
+	}
 	for {
-		msg, err := s.ws.readMessage()
+		msg, err := ws.readMessage()
 		if err != nil {
 			s.mu.Lock()
 			s.closed = true

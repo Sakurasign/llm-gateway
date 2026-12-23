@@ -239,10 +239,17 @@ export interface CodexDesktopAccount {
   desktopReady: boolean
 }
 
+export interface CodexQuotaWindowStats {
+  requests: number
+  tokens: number
+  costMicro: number
+}
+
 export interface CodexQuotaWindow {
   durationSeconds: number
   usedPercent: number | null
   resetsAt: number | null
+  windowStats?: CodexQuotaWindowStats | null
 }
 
 export interface AccountUsageRow {

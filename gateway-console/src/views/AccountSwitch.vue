@@ -29,6 +29,42 @@ const plan = (row: CodexDesktopAccount) => quotas.value[row.id]?.data?.planType 
 const remaining = (used: number | null) => used == null ? null : Math.round((100 - Math.max(0, Math.min(100, used))) * 100) / 100
 const credits = (id: number) => quotas.value[id]?.data?.resetCredits
 
+function remainingTone(used: number | null): 'ok' | 'warn' | 'danger' {
+  const rem = remaining(used)
+  if (rem == null || rem > 50) return 'ok'
+  if (rem > 20) return 'warn'
+  return 'danger'
+}
+
+function formatCompact(n: number) {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  return String(n)
+}
+
+function formatCostShort(costMicro: number) {
+  const usd = costMicro / 1_000_000
+  if (usd > 0 && usd < 0.01) return usd.toFixed(4)
+  return usd.toFixed(2)
+}
+
+function estimatedWindowCost(usedPercent: number | null, costMicro?: number) {
+  if (!usedPercent || usedPercent <= 0 || !costMicro || costMicro <= 0) return null
+  const total = (costMicro / 1_000_000) / (usedPercent / 100)
+  return Number.isFinite(total) && total > 0 ? total.toFixed(2) : null
+}
+
+function subscriptionExpiryInfo(expiresAt?: number | null) {
+  if (!expiresAt || expiresAt <= 0) return null
+  const d = new Date(expiresAt * 1000)
+  if (Number.isNaN(d.getTime())) return null
+  const dateText = d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+  const diffDays = Math.ceil((expiresAt * 1000 - Date.now()) / 86_400_000)
+  if (diffDays <= 0) return { text: `订阅已到期 · ${dateText}`, tone: 'danger' as const }
+  if (diffDays <= 7) return { text: `订阅到期 ${dateText}（剩 ${diffDays} 天）`, tone: 'warn' as const }
+  return { text: `订阅到期 ${dateText}（剩 ${diffDays} 天）`, tone: 'normal' as const }
+}
+
 function windowLabel(seconds: number) {
   const minutes = Math.round(seconds / 60)
   if (minutes === 10080) return '每周额度'
@@ -185,14 +221,40 @@ onMounted(load)
       <div class="desktop-grid">
         <article v-for="row in displayed" :key="row.id" class="panel desktop-card" :class="{ 'last-applied': row.active }" :aria-label="row.name">
           <header class="desktop-card-head">
-            <div class="identity"><h2>{{ row.name }}</h2></div>
+            <div class="identity">
+              <h2>{{ row.name }}</h2>
+              <div
+                v-if="subscriptionExpiryInfo(quotas[row.id]?.data?.subscriptionExpiresAt)"
+                class="sub-expiry"
+                :class="subscriptionExpiryInfo(quotas[row.id]?.data?.subscriptionExpiresAt)?.tone"
+              >
+                {{ subscriptionExpiryInfo(quotas[row.id]?.data?.subscriptionExpiresAt)?.text }}
+              </div>
+            </div>
             <span v-if="row.active" class="pill applied">本机已应用</span>
             <span v-if="plan(row)" class="pill plan">{{ plan(row) }}</span>
           </header>
           <div class="quota" aria-label="订阅额度">
             <div v-for="window in quotas[row.id]?.data?.windows" :key="window.durationSeconds" class="quota-window">
-              <div class="quota-label">{{ windowLabel(window.durationSeconds) }}</div>
-              <div class="quota-meter" :class="{ low: (remaining(window.usedPercent) ?? 100) <= 20 }">
+              <div class="quota-head-row">
+                <div class="quota-label">{{ windowLabel(window.durationSeconds) }}</div>
+                <div
+                  v-if="window.windowStats && (window.windowStats.requests > 0 || window.windowStats.tokens > 0 || window.windowStats.costMicro > 0)"
+                  class="quota-stats-pills"
+                >
+                  <span class="qs-pill">{{ formatCompact(window.windowStats.requests) }} req</span>
+                  <span class="qs-pill">{{ formatCompact(window.windowStats.tokens) }}</span>
+                  <span class="qs-pill cost">${{ formatCostShort(window.windowStats.costMicro) }}</span>
+                  <span
+                    v-if="window.durationSeconds > 86400 && estimatedWindowCost(window.usedPercent, window.windowStats.costMicro)"
+                    class="qs-pill est"
+                    title="按当前周额度消耗比例推算的满额折算价值"
+                  >
+                    ≈ ${{ estimatedWindowCost(window.usedPercent, window.windowStats.costMicro) }}
+                  </span>
+                </div>
+              </div>
+              <div class="quota-meter" :class="remainingTone(window.usedPercent)">
                 <div v-if="remaining(window.usedPercent) != null" class="quota-track" role="progressbar"
                   :aria-label="windowLabel(window.durationSeconds)" :aria-valuenow="remaining(window.usedPercent) ?? undefined">
                   <span :style="{ width: `${remaining(window.usedPercent)}%` }" />
@@ -264,16 +326,26 @@ onMounted(load)
 .desktop-card-head { display: flex; align-items: flex-start; gap: 6px; }
 .identity { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .identity h2 { margin: 0; font-size: 14px; font-weight: 700; }
+.sub-expiry { margin-top: 3px; font-size: 11px; color: var(--text-dim, #64748b); }
+.sub-expiry.warn { color: #d97706; font-weight: 600; }
+.sub-expiry.danger { color: #ef4444; font-weight: 600; }
 .pill { display: inline-block; flex-shrink: 0; padding: 1px 7px; border-radius: 12px; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .plan { color: var(--el-color-primary); background: var(--el-color-primary-light-9); text-transform: uppercase; }
 .applied { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, var(--panel)); }
 .quota { flex: 1; padding: 10px 12px; background: var(--panel-2); border-radius: 8px; font-size: 12px; }
 .quota-window + .quota-window { margin-top: 9px; }
+.quota-head-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-bottom: 3px; }
 .quota-label { font-weight: 650; }
-.quota-meter { display: flex; align-items: center; gap: 8px; color: var(--ok); font-weight: 700; font-variant-numeric: tabular-nums; }
-.quota-meter.low { color: var(--warn); }
-.quota-track { flex: 1; height: 4px; overflow: hidden; background: var(--border); border-radius: 8px; }
-.quota-track span { display: block; height: 100%; border-radius: inherit; background: currentColor; }
+.quota-stats-pills { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.qs-pill { padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--border) 55%, var(--panel)); color: var(--text-dim, #64748b); font-size: 10px; font-variant-numeric: tabular-nums; line-height: 1.4; }
+.qs-pill.cost { color: #059669; font-weight: 600; }
+.qs-pill.est { color: #4f46e5; }
+.quota-meter { display: flex; align-items: center; gap: 8px; color: #22c55e; font-weight: 700; font-variant-numeric: tabular-nums; }
+.quota-meter.ok { color: #22c55e; }
+.quota-meter.warn { color: #f59e0b; }
+.quota-meter.danger { color: #ef4444; }
+.quota-track { flex: 1; height: 5px; overflow: hidden; background: var(--border); border-radius: 8px; }
+.quota-track span { display: block; height: 100%; border-radius: inherit; background: currentColor; transition: width 0.25s ease, background-color 0.25s ease; }
 .quota-reset, .quota-empty, .quota-warning { font-size: 11px; }
 .quota-warning { color: var(--warn); }
 .quota-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 8px; }

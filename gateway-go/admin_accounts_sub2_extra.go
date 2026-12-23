@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -52,13 +53,17 @@ CREATE INDEX IF NOT EXISTS idx_account_scheduled_test_results_plan ON account_sc
 `
 
 type sub2AccountUsageWindow struct {
-	FiveHourUsedPercent *float64 `json:"five_hour_used_percent,omitempty"`
-	FiveHourResetAt     *string  `json:"five_hour_reset_at,omitempty"`
-	SevenDayUsedPercent *float64 `json:"seven_day_used_percent,omitempty"`
-	SevenDayResetAt     *string  `json:"seven_day_reset_at,omitempty"`
-	UpdatedAt           *string  `json:"updated_at,omitempty"`
-	CreditsBalance      string   `json:"credits_balance,omitempty"`
-	CreditsUnlimited    bool     `json:"credits_unlimited,omitempty"`
+	FiveHourUsedPercent       *float64               `json:"five_hour_used_percent,omitempty"`
+	FiveHourResetAt           *string                `json:"five_hour_reset_at,omitempty"`
+	FiveHourStats             *sub2AccountTodayStats `json:"five_hour_stats,omitempty"`
+	SevenDayUsedPercent       *float64               `json:"seven_day_used_percent,omitempty"`
+	SevenDayResetAt           *string                `json:"seven_day_reset_at,omitempty"`
+	SevenDayStats             *sub2AccountTodayStats `json:"seven_day_stats,omitempty"`
+	UpdatedAt                 *string                `json:"updated_at,omitempty"`
+	CreditsBalance            string                 `json:"credits_balance,omitempty"`
+	CreditsUnlimited          bool                   `json:"credits_unlimited,omitempty"`
+	SubscriptionExpiresAt     *string                `json:"subscription_expires_at,omitempty"`
+	SubscriptionExpiresAtUnix *int64                 `json:"subscription_expires_at_unix,omitempty"`
 }
 
 type sub2ScheduledTestPlan struct {
@@ -122,8 +127,9 @@ func (s *Server) persistCodexUsageSnapshot(
 	planType string,
 	creditsBalance *string,
 	creditsUnlimited *bool,
+	subscriptionExpiresAt *time.Time,
 ) {
-	if accountID <= 0 {
+	if accountID <= 0 || s == nil || s.store == nil || s.store.pool == nil {
 		return
 	}
 	sets := []string{"codex_usage_updated_at = now()", "updated_at = now()"}
@@ -154,6 +160,9 @@ func (s *Server) persistCodexUsageSnapshot(
 	}
 	if creditsUnlimited != nil {
 		sets = append(sets, "codex_credits_unlimited = "+addArg(*creditsUnlimited))
+	}
+	if subscriptionExpiresAt != nil {
+		sets = append(sets, "codex_subscription_expires_at = "+addArg(subscriptionExpiresAt.UTC()))
 	}
 	_, _ = s.store.pool.Exec(ctx, `UPDATE subscription_accounts SET `+strings.Join(sets, ", ")+` WHERE id=$1`, args...)
 }
@@ -199,7 +208,7 @@ func (s *Server) captureCodexRateLimitHeaders(accountID int64, headers http.Head
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		s.persistCodexUsageSnapshot(ctx, accountID, p5, r5, p7, r7, "", nil, nil)
+		s.persistCodexUsageSnapshot(ctx, accountID, p5, r5, p7, r7, "", nil, nil, nil)
 	}()
 }
 
@@ -284,7 +293,43 @@ func (s *Server) refreshCodexAccountUsage(ctx context.Context, accountID int64) 
 		}
 	}
 
-	s.persistCodexUsageSnapshot(ctx, accountID, p5, r5, p7, r7, payload.PlanType, balPtr, unlim)
+	var subExpiresAt *time.Time
+	resolvedPlan := strings.TrimSpace(payload.PlanType)
+	claims := parseCodexJWTClaims(cred.AccessToken)
+	idClaims := parseCodexJWTClaims(cred.IDToken)
+	accID := firstNonEmpty(cred.AccountID, claims.AccountID, idClaims.AccountID)
+	if accID != "" {
+		if subReq, subErr := codexBackendRequest(ctx, http.MethodGet, "/subscriptions?account_id="+url.QueryEscape(accID), nil, cred.AccessToken, accID, clientVer); subErr == nil {
+			if subResp, doErr := client.Do(subReq); doErr == nil {
+				subBody, _ := io.ReadAll(io.LimitReader(subResp.Body, 256*1024))
+				_ = subResp.Body.Close()
+				if subResp.StatusCode >= 200 && subResp.StatusCode < 300 {
+					var subMap map[string]any
+					if json.Unmarshal(subBody, &subMap) == nil && subMap != nil {
+						if p := firstStringFromMap(subMap, "plan_type"); p != "" {
+							resolvedPlan = p
+						}
+						if until := firstEpochFromMap(subMap, "active_until"); until != nil && *until > 0 {
+							t := time.Unix(*until, 0).UTC()
+							subExpiresAt = &t
+						}
+					}
+				}
+			}
+		}
+	}
+	if subExpiresAt == nil {
+		jwtSubExp := claims.SubscriptionExpiresAt
+		if jwtSubExp <= 0 {
+			jwtSubExp = idClaims.SubscriptionExpiresAt
+		}
+		if jwtSubExp > 0 {
+			t := time.Unix(jwtSubExp, 0).UTC()
+			subExpiresAt = &t
+		}
+	}
+
+	s.persistCodexUsageSnapshot(ctx, accountID, p5, r5, p7, r7, resolvedPlan, balPtr, unlim, subExpiresAt)
 
 	nowStr := now.Format(time.RFC3339)
 	win := &sub2AccountUsageWindow{
@@ -305,6 +350,12 @@ func (s *Server) refreshCodexAccountUsage(ctx context.Context, accountID int64) 
 	}
 	if unlim != nil {
 		win.CreditsUnlimited = *unlim
+	}
+	if subExpiresAt != nil {
+		sExp := subExpiresAt.Format(time.RFC3339)
+		uExp := subExpiresAt.Unix()
+		win.SubscriptionExpiresAt = &sExp
+		win.SubscriptionExpiresAtUnix = &uExp
 	}
 	return win, nil
 }

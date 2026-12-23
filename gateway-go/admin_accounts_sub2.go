@@ -42,6 +42,7 @@ ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS codex_7d_reset_at TIM
 ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS codex_usage_updated_at TIMESTAMPTZ;
 ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS codex_credits_balance TEXT NOT NULL DEFAULT '';
 ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS codex_credits_unlimited BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE subscription_accounts ADD COLUMN IF NOT EXISTS codex_subscription_expires_at TIMESTAMPTZ;
 
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 ALTER TABLE groups ADD COLUMN IF NOT EXISTS rate_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1.0;
@@ -111,9 +112,11 @@ type sub2AccountItem struct {
 	Notes              string                  `json:"notes"`
 	ErrorMessage       string                  `json:"error_message"`
 	RateLimitResetAt   *string                 `json:"rate_limit_reset_at"`
-	ExpiresAt          string                  `json:"expires_at"`
-	ExpiresAtUnix      int64                   `json:"expires_at_unix"`
-	LastUsedAt         *string                 `json:"last_used_at"`
+	ExpiresAt                 string                   `json:"expires_at"`
+	ExpiresAtUnix             int64                    `json:"expires_at_unix"`
+	SubscriptionExpiresAt     *string                  `json:"subscription_expires_at,omitempty"`
+	SubscriptionExpiresAtUnix *int64                   `json:"subscription_expires_at_unix,omitempty"`
+	LastUsedAt                *string                  `json:"last_used_at"`
 	CreatedAt          string                   `json:"created_at"`
 	Refreshable        bool                     `json:"refreshable"`
 	TodayStats         sub2AccountTodayStats    `json:"today_stats"`
@@ -184,6 +187,7 @@ SELECT
   a.codex_usage_updated_at,
   a.codex_credits_balance,
   a.codex_credits_unlimited,
+  a.codex_subscription_expires_at,
   (SELECT count(*) FROM account_scheduled_tests st WHERE st.account_id = a.id) AS scheduled_test_count
 FROM subscription_accounts a
 LEFT JOIN outbound_proxies p ON p.id = a.proxy_id
@@ -216,6 +220,7 @@ LIMIT $%d OFFSET $%d`, whereSQL, orderSQL, limitPos, offsetPos)
 			cUsageUpdated       *time.Time
 			cCreditsBal         string
 			cCreditsUnlim       bool
+			cSubExpiresAt       *time.Time
 		)
 		if err := rows.Scan(
 			&item.ID,
@@ -251,6 +256,7 @@ LIMIT $%d OFFSET $%d`, whereSQL, orderSQL, limitPos, offsetPos)
 			&cUsageUpdated,
 			&cCreditsBal,
 			&cCreditsUnlim,
+			&cSubExpiresAt,
 			&item.ScheduledTestCount,
 		); err != nil {
 			return nil, 0, err
@@ -285,8 +291,8 @@ LIMIT $%d OFFSET $%d`, whereSQL, orderSQL, limitPos, offsetPos)
 			}
 			item.UsageWindow = win
 		}
-		// Backfill email / plan_type lazily from encrypted credential if not yet stored in columns.
-		if (item.Email == "" || item.PlanType == "") && len(cipher) > 0 {
+		// Backfill email / plan_type / subscription expiry lazily from encrypted credential if not yet stored in columns.
+		if (item.Email == "" || item.PlanType == "" || (item.Provider == codexProtocol && cSubExpiresAt == nil)) && len(cipher) > 0 {
 			if cred, decErr := s.store.openSubscriptionCredential(item.Provider, item.Identity, credFormat, nonce, cipher); decErr == nil {
 				if item.Provider == codexProtocol {
 					claims := parseCodexJWTClaims(cred.AccessToken)
@@ -300,9 +306,29 @@ LIMIT $%d OFFSET $%d`, whereSQL, orderSQL, limitPos, offsetPos)
 					if item.Name == item.Identity && item.Email != "" {
 						item.Name = item.Email
 					}
+					if cSubExpiresAt == nil {
+						subExp := claims.SubscriptionExpiresAt
+						if subExp <= 0 {
+							subExp = idClaims.SubscriptionExpiresAt
+						}
+						if subExp > 0 {
+							t := time.Unix(subExp, 0).UTC()
+							cSubExpiresAt = &t
+						}
+					}
 				} else if item.Provider == workBuddyProtocol && item.PlanType == "" {
 					item.PlanType = firstNonEmpty(cred.Realm, strings.Split(item.Identity, ":")[0])
 				}
+			}
+		}
+		if cSubExpiresAt != nil {
+			sVal := cSubExpiresAt.UTC().Format(time.RFC3339)
+			uVal := cSubExpiresAt.UTC().Unix()
+			item.SubscriptionExpiresAt = &sVal
+			item.SubscriptionExpiresAtUnix = &uVal
+			if item.UsageWindow != nil {
+				item.UsageWindow.SubscriptionExpiresAt = &sVal
+				item.UsageWindow.SubscriptionExpiresAtUnix = &uVal
 			}
 		}
 		item.Platform = providerToSub2Platform(item.Provider)
@@ -393,6 +419,71 @@ GROUP BY subscription_account_id`, ids)
 						Requests:  reqs,
 						Tokens:    tokens,
 						CostMicro: costMicro,
+					}
+				}
+			}
+		}
+	}
+
+	// Load 5h and 7d window billing stats (requests, tokens, cost_micro) aligned to each account's quota windows.
+	wRows, err := s.store.pool.Query(ctx, `
+SELECT a.id,
+       COALESCE(SUM(CASE WHEN l.created_at >= COALESCE(
+           CASE WHEN a.codex_5h_reset_at > now() THEN a.codex_5h_reset_at - interval '5 hours' ELSE NULL END,
+           now() - interval '5 hours'
+       ) THEN 1 ELSE 0 END), 0) AS reqs_5h,
+       COALESCE(SUM(CASE WHEN l.created_at >= COALESCE(
+           CASE WHEN a.codex_5h_reset_at > now() THEN a.codex_5h_reset_at - interval '5 hours' ELSE NULL END,
+           now() - interval '5 hours'
+       ) THEN l.input_tokens + l.output_tokens ELSE 0 END), 0) AS tokens_5h,
+       COALESCE(SUM(CASE WHEN l.created_at >= COALESCE(
+           CASE WHEN a.codex_5h_reset_at > now() THEN a.codex_5h_reset_at - interval '5 hours' ELSE NULL END,
+           now() - interval '5 hours'
+       ) THEN l.cost_micro ELSE 0 END), 0) AS cost_5h,
+       COALESCE(SUM(CASE WHEN l.created_at >= COALESCE(
+           CASE WHEN a.codex_7d_reset_at > now() THEN a.codex_7d_reset_at - interval '7 days' ELSE NULL END,
+           now() - interval '7 days'
+       ) THEN 1 ELSE 0 END), 0) AS reqs_7d,
+       COALESCE(SUM(CASE WHEN l.created_at >= COALESCE(
+           CASE WHEN a.codex_7d_reset_at > now() THEN a.codex_7d_reset_at - interval '7 days' ELSE NULL END,
+           now() - interval '7 days'
+       ) THEN l.input_tokens + l.output_tokens ELSE 0 END), 0) AS tokens_7d,
+       COALESCE(SUM(CASE WHEN l.created_at >= COALESCE(
+           CASE WHEN a.codex_7d_reset_at > now() THEN a.codex_7d_reset_at - interval '7 days' ELSE NULL END,
+           now() - interval '7 days'
+       ) THEN l.cost_micro ELSE 0 END), 0) AS cost_7d
+FROM subscription_accounts a
+JOIN request_logs l ON l.subscription_account_id = a.id
+WHERE a.id = ANY($1)
+  AND l.created_at >= now() - interval '8 days'
+GROUP BY a.id`, ids)
+	if err == nil {
+		defer wRows.Close()
+		for wRows.Next() {
+			var accID, r5, t5, c5, r7, t7, c7 int64
+			if wRows.Scan(&accID, &r5, &t5, &c5, &r7, &t7, &c7) == nil {
+				if idx, ok := idxByID[accID]; ok {
+					if items[idx].UsageWindow == nil && (r5 > 0 || r7 > 0) {
+						items[idx].UsageWindow = &sub2AccountUsageWindow{
+							SubscriptionExpiresAt:     items[idx].SubscriptionExpiresAt,
+							SubscriptionExpiresAtUnix: items[idx].SubscriptionExpiresAtUnix,
+						}
+					}
+					if items[idx].UsageWindow != nil {
+						if r5 > 0 || t5 > 0 || c5 > 0 {
+							items[idx].UsageWindow.FiveHourStats = &sub2AccountTodayStats{
+								Requests:  r5,
+								Tokens:    t5,
+								CostMicro: c5,
+							}
+						}
+						if r7 > 0 || t7 > 0 || c7 > 0 {
+							items[idx].UsageWindow.SevenDayStats = &sub2AccountTodayStats{
+								Requests:  r7,
+								Tokens:    t7,
+								CostMicro: c7,
+							}
+						}
 					}
 				}
 			}

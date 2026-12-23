@@ -870,13 +870,16 @@ func startLocalCallbackListener(port int) (*localCallbackListener, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth/callback", func(w http.ResponseWriter, r *http.Request) {
 		full := fmt.Sprintf("http://localhost:%d%s", actualPort, r.URL.RequestURI())
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Connection", "close")
+		_, _ = io.WriteString(w, `<!doctype html><html><body style="font-family:sans-serif;padding:24px"><h2>Sakura Gateway: 授权回调已捕获</h2><p>可以关闭此页面，系统正在自动完成配置生成。</p></body></html>`)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
 		select {
 		case cbCh <- full:
 		default:
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Connection", "close")
-		_, _ = io.WriteString(w, `<!doctype html><html><body style="font-family:sans-serif;padding:24px"><h2>Sakura Gateway: 授权回调已捕获</h2><p>可以关闭此页面，系统正在自动完成配置生成。</p></body></html>`)
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
@@ -1187,14 +1190,41 @@ func (m *codexAutomationManager) performOAuthInSession(
 		return fmt.Errorf("OAuth 回调参数校验失败: %w", err)
 	}
 
-	// Close the local callback listener immediately and — when the session won't be reused —
-	// close the OAuth browser window right now before network token exchange / DB / upload.
-	if listener != nil {
-		listener.Close()
-	}
+	// Wait until the browser tab actually navigates to and renders the callback/error page
+	// before closing the window (so visible windows don't vanish before the final page appears).
 	if !reuseExistingLogin && !(req.KeepSession && len(job.Results) == 1) {
+		waitCtx, waitCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		for waitCtx.Err() == nil {
+			var navState struct {
+				URL        string `json:"url"`
+				ReadyState string `json:"readyState"`
+			}
+			if evalErr := sess.EvalJSON(waitCtx, `({ url: String(window.location.href || ''), readyState: String(document.readyState || '') })`, &navState); evalErr == nil {
+				low := strings.ToLower(navState.URL)
+				landed := strings.Contains(low, "/auth/callback") || strings.HasPrefix(low, "chrome-error://") || strings.HasPrefix(low, "edge-error://")
+				if landed && navState.ReadyState != "loading" {
+					break
+				}
+			}
+			select {
+			case <-waitCtx.Done():
+			case <-time.After(60 * time.Millisecond):
+			}
+		}
+		waitCancel()
+		if !sess.headless {
+			select {
+			case <-ctx.Done():
+			case <-time.After(280 * time.Millisecond):
+			}
+		}
+		if listener != nil {
+			listener.Close()
+		}
 		job.clearActiveSession(sess)
 		sess.Close()
+	} else if listener != nil {
+		listener.Close()
 	}
 
 	job.setAccountProgress(idx, 80)
@@ -1736,17 +1766,28 @@ func cdpFillInput(ctx context.Context, sess *cdpSession, selectors []string, val
 	if err := sess.InsertText(ctx, value); err != nil {
 		return false, err
 	}
-	_ = sess.EvalJSON(ctx, `(() => {
+	syncAfterInsertJS := fmt.Sprintf(`(() => {
+		const want = %s;
 		const el = document.activeElement;
-		if (el) {
-			el.dispatchEvent(new Event('input', { bubbles: true }));
-			el.dispatchEvent(new Event('change', { bubbles: true }));
+		if (!el) return;
+		if (el.value !== want) {
+			const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+			if (setter) setter.call(el, want);
+			else el.value = want;
 		}
-	})()`, nil)
+		try {
+			if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+				el._valueTracker.setValue('');
+			}
+		} catch (_) {}
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+		el.dispatchEvent(new Event('change', { bubbles: true }));
+	})()`, string(valJSON))
+	_ = sess.EvalJSON(ctx, syncAfterInsertJS, nil)
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
-	case <-time.After(60 * time.Millisecond):
+	case <-time.After(110 * time.Millisecond):
 	}
 	return true, nil
 }
@@ -2141,6 +2182,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 	codePrompted := false
 	lastErr := ""
 	lastPageKey := ""
+	var observedCBFirstAt time.Time
 	usedEmailCodes := make(map[string]bool)
 
 	var mailCfg codexMailConfig
@@ -2277,7 +2319,17 @@ func (m *codexAutomationManager) driveLoginLoop(
 				}
 			}
 			if cb := sess.ObservedCallbackURL(); cb != "" {
-				return cb, nil
+				// When local callback listener is active, give the browser a brief moment to
+				// hit the local HTTP handler and render the callback page before falling back
+				// to the raw Network.requestWillBeSent URL.
+				if listener == nil {
+					return cb, nil
+				}
+				if observedCBFirstAt.IsZero() {
+					observedCBFirstAt = time.Now()
+				} else if time.Since(observedCBFirstAt) >= 800*time.Millisecond {
+					return cb, nil
+				}
 			}
 		}
 

@@ -503,14 +503,24 @@ export interface Sub2DiscoveredModel {
   source?: string
 }
 
+export interface Sub2WindowBillingStats {
+  requests: number
+  tokens: number
+  cost_micro: number
+}
+
 export interface Sub2AccountUsageWindow {
   five_hour_used_percent?: number | null
   five_hour_reset_at?: string | null
+  five_hour_stats?: Sub2WindowBillingStats | null
   seven_day_used_percent?: number | null
   seven_day_reset_at?: string | null
+  seven_day_stats?: Sub2WindowBillingStats | null
   updated_at?: string | null
   credits_balance?: string
   credits_unlimited?: boolean
+  subscription_expires_at?: string | null
+  subscription_expires_at_unix?: number | null
 }
 
 export interface Sub2ScheduledTestPlan {
@@ -567,6 +577,8 @@ export interface Sub2AccountItem {
   rate_limit_reset_at: string | null
   expires_at: string
   expires_at_unix: number
+  subscription_expires_at?: string | null
+  subscription_expires_at_unix?: number | null
   last_used_at: string | null
   created_at: string
   refreshable: boolean

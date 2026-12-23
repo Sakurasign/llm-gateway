@@ -444,16 +444,27 @@ func (s *Server) handleCodexAccountStatus(w http.ResponseWriter, r *http.Request
 	}
 
 	claims := parseCodexJWTClaims(cred.AccessToken)
-	accID := firstNonEmpty(cred.AccountID, claims.AccountID)
+	idClaims := parseCodexJWTClaims(cred.IDToken)
+	accID := firstNonEmpty(cred.AccountID, claims.AccountID, idClaims.AccountID)
 	var planVal any
-	if claims.PlanType != "" {
-		planVal = claims.PlanType
+	if p := firstNonEmpty(claims.PlanType, idClaims.PlanType); p != "" {
+		planVal = p
 	}
 	nowUnix := time.Now().Unix()
+	var subExpiresUnix int64
+	if claims.SubscriptionExpiresAt > 0 {
+		subExpiresUnix = claims.SubscriptionExpiresAt
+	} else if idClaims.SubscriptionExpiresAt > 0 {
+		subExpiresUnix = idClaims.SubscriptionExpiresAt
+	}
+	var initialSubExpires any
+	if subExpiresUnix > 0 {
+		initialSubExpires = subExpiresUnix
+	}
 	statusResp := map[string]any{
 		"planType":              planVal,
 		"subscriptionStartedAt": nil,
-		"subscriptionExpiresAt": nil,
+		"subscriptionExpiresAt": initialSubExpires,
 		"windows":               []map[string]any{},
 		"resetCredits":          nil,
 		"subscriptionError":     nil,
@@ -494,6 +505,7 @@ func (s *Server) handleCodexAccountStatus(w http.ResponseWriter, r *http.Request
 						}
 						if until := firstEpochFromMap(subMap, "active_until"); until != nil {
 							statusResp["subscriptionExpiresAt"] = *until
+							subExpiresUnix = *until
 						}
 					}
 				}
@@ -586,11 +598,60 @@ func (s *Server) handleCodexAccountStatus(w http.ResponseWriter, r *http.Request
 					sorted = append(sorted, winItem{dur: dur, data: data})
 				}
 				sort.Slice(sorted, func(i, j int) bool { return sorted[i].dur < sorted[j].dur })
+				var p5, p7 *float64
+				var r5, r7 *time.Time
 				wins := make([]map[string]any, 0, len(sorted))
 				for _, item := range sorted {
+					var resetUnix int64
+					if rv, ok := item.data["resetsAt"].(int64); ok && rv > 0 {
+						resetUnix = rv
+					}
+					var winStart time.Time
+					if resetUnix > nowUnix {
+						winStart = time.Unix(resetUnix-item.dur, 0).UTC()
+					} else {
+						winStart = time.Unix(nowUnix-item.dur, 0).UTC()
+					}
+					if s.store != nil && s.store.pool != nil {
+						var reqs, toks, costMicro int64
+						if qErr := s.store.pool.QueryRow(r.Context(), `
+SELECT count(*),
+       COALESCE(SUM(input_tokens + output_tokens), 0),
+       COALESCE(SUM(cost_micro), 0)
+FROM request_logs
+WHERE subscription_account_id = $1 AND created_at >= $2`, id, winStart).Scan(&reqs, &toks, &costMicro); qErr == nil && (reqs > 0 || toks > 0 || costMicro > 0) {
+							item.data["windowStats"] = map[string]int64{
+								"requests":  reqs,
+								"tokens":    toks,
+								"costMicro": costMicro,
+							}
+						}
+					}
+					if uv, ok := item.data["usedPercent"].(float64); ok {
+						uCopy := uv
+						var rCopy *time.Time
+						if resetUnix > 0 {
+							t := time.Unix(resetUnix, 0).UTC()
+							rCopy = &t
+						}
+						if item.dur <= 86400 {
+							p5 = &uCopy
+							r5 = rCopy
+						} else {
+							p7 = &uCopy
+							r7 = rCopy
+						}
+					}
 					wins = append(wins, item.data)
 				}
 				statusResp["windows"] = wins
+				var subExpTime *time.Time
+				if subExpiresUnix > 0 {
+					t := time.Unix(subExpiresUnix, 0).UTC()
+					subExpTime = &t
+				}
+				planStr, _ := statusResp["planType"].(string)
+				s.persistCodexUsageSnapshot(r.Context(), id, p5, r5, p7, r7, planStr, nil, nil, subExpTime)
 			}
 		}
 	}

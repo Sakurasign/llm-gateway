@@ -22,13 +22,14 @@ import (
 )
 
 type codexJWTClaims struct {
-	AccountID      string
-	UserID         string
-	OrganizationID string
-	PlanType       string
-	Email          string
-	AuthProvider   string
-	ExpiresAt      int64
+	AccountID             string
+	UserID                string
+	OrganizationID        string
+	PlanType              string
+	Email                 string
+	AuthProvider          string
+	ExpiresAt             int64
+	SubscriptionExpiresAt int64
 }
 
 func parseCodexJWTClaims(token string) codexJWTClaims {
@@ -71,6 +72,9 @@ func parseCodexJWTClaims(token string) codexJWTClaims {
 	out.AuthProvider = mapString(payload, "auth_provider")
 	if exp := mapUnixTime(payload["exp"]); exp > 0 {
 		out.ExpiresAt = exp
+	}
+	if subExp := mapUnixTime(auth["chatgpt_subscription_active_until"]); subExp > 0 {
+		out.SubscriptionExpiresAt = subExp
 	}
 	return out
 }
