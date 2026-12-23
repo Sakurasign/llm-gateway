@@ -1444,6 +1444,7 @@ type authPageState struct {
 	HasSwitchToCode     bool   `json:"hasSwitchToCode"`
 	HasConsent          bool   `json:"hasConsent"`
 	HasLoginButton      bool   `json:"hasLoginButton"`
+	IsFormSubmitting    bool   `json:"isFormSubmitting"`
 	IsChatGPTReady      bool   `json:"isChatgptReady"`
 	ErrorText           string `json:"errorText"`
 }
@@ -1489,10 +1490,16 @@ const jsInspectAuthPage = `(() => {
   const title = String(document.title || '');
   const lowerTitle = title.toLowerCase();
 
-  const emailEl = qEdit('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input[autocomplete="email"], input#email-input, input[placeholder*="电子邮箱"], input[placeholder*="邮箱"], input[placeholder*="email" i], input[aria-label*="电子邮箱"], input[aria-label*="email" i]');
-  const passwordEl = qEdit('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
-  const phoneEl = qEdit('input[type="tel"], input[name="phone"], input[name="phoneNumber"], input[name="phone_number"], input[autocomplete="tel"], input[autocomplete="tel-national"], input[id*="phone" i], input[aria-label*="phone" i], input[aria-label*="手机" i], input[placeholder*="phone" i], input[placeholder*="手机" i]');
-  const codeEl = qEdit('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i], input[data-testid*="otp" i]');
+  const anyEmailEl = qVis('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input[autocomplete="email"], input#email-input, input[placeholder*="电子邮箱"], input[placeholder*="邮箱"], input[placeholder*="email" i], input[aria-label*="电子邮箱"], input[aria-label*="email" i]');
+  const anyPasswordEl = qVis('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
+  const anyPhoneEl = qVis('input[type="tel"], input[name="phone"], input[name="phoneNumber"], input[name="phone_number"], input[autocomplete="tel"], input[autocomplete="tel-national"], input[id*="phone" i], input[aria-label*="phone" i], input[aria-label*="手机" i], input[placeholder*="phone" i], input[placeholder*="手机" i]');
+  const anyCodeEl = qVis('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i], input[data-testid*="otp" i]');
+
+  const emailEl = (anyEmailEl && !anyEmailEl.disabled && !anyEmailEl.readOnly) ? anyEmailEl : null;
+  const passwordEl = (anyPasswordEl && !anyPasswordEl.disabled && !anyPasswordEl.readOnly) ? anyPasswordEl : null;
+  const phoneEl = (anyPhoneEl && !anyPhoneEl.disabled && !anyPhoneEl.readOnly) ? anyPhoneEl : null;
+  const codeEl = (anyCodeEl && !anyCodeEl.disabled && !anyCodeEl.readOnly) ? anyCodeEl : null;
+  const hasAnyAuthForm = Boolean(anyEmailEl || anyPasswordEl || anyPhoneEl || anyCodeEl);
 
   const visibleChallengeEl = qVisChallenge('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-running, #cf-turnstile');
   const hasHumanChallenge = Boolean(
@@ -1567,8 +1574,8 @@ const jsInspectAuthPage = `(() => {
       raw.includes('验证码登录') || raw.includes('一次性验证码') || raw.includes('使用验证码继续') || raw.includes('一次性代码') || raw.includes('邮箱验证码');
   });
 
-  const hasPhoneTrigger = !emailEl && !passwordEl && !codeEl && !phoneEl && (
-    lowerUrl.includes('phone') ||
+  const hasPhoneTrigger = !hasAnyAuthForm && (
+    lowerPath.includes('phone') ||
     lower.includes('verify your phone') ||
     lower.includes('add a phone number') ||
     lower.includes('phone number verification') ||
@@ -1583,7 +1590,16 @@ const jsInspectAuthPage = `(() => {
 
   const isAuthErrorPage = lowerTitle.includes('authentication error') || lower.includes('authentication error') || lower.includes('copy diagnostics');
 
-  const hasLoginButton = !emailEl && !passwordEl && !codeEl && !phoneEl && buttons.some(b => {
+  // Detect when a primary form submit button is actively showing a loading spinner (greyed out with no label or aria-busy).
+  const isFormSubmitting = hasAnyAuthForm && Array.from(document.querySelectorAll('form button[type="submit"], button[type="submit"]')).some(b => {
+    if (!isVisible(b)) return false;
+    const busy = String(b.getAttribute('aria-busy') || '').toLowerCase() === 'true' ||
+      String(b.getAttribute('data-loading') || '').toLowerCase() === 'true';
+    const emptySpinner = btnText(b) === '' && (b.disabled || String(b.getAttribute('aria-disabled') || '').toLowerCase() === 'true' || Boolean(b.querySelector('svg, [role="progressbar"], [class*="spin" i], [class*="load" i]')));
+    return busy || emptySpinner;
+  });
+
+  const hasLoginButton = !hasAnyAuthForm && buttons.some(b => {
     const tid = String(b.getAttribute('data-testid') || '').toLowerCase();
     if (tid === 'login-button' || tid === 'auth-login-button') return true;
     const raw = btnText(b);
@@ -1593,18 +1609,28 @@ const jsInspectAuthPage = `(() => {
       raw === '登录' || raw === '立即登录' || raw === '继续登录' || raw === '登录或注册' || raw === '使用 ChatGPT 登录';
   });
 
-  const hasConsent = !isAuthErrorPage && !hasLoginButton && !emailEl && !passwordEl && !codeEl && !phoneEl && !hasPhoneTrigger && (
-    lowerUrl.includes('consent') ||
-    lowerUrl.includes('authorize') ||
-    lowerUrl.includes('workspace') ||
+  const isLoginStepPage =
+    lowerPath.includes('/log-in') ||
+    lowerPath.includes('/login') ||
+    lowerPath.includes('/email-verification') ||
+    bodyText.includes('欢迎回来') ||
+    bodyText.includes('输入密码') ||
+    bodyText.includes('检查你的收件箱');
+  const socialBtnRe = /\b(google|apple|microsoft|facebook|github|phone)\b|谷歌|苹果|微软|手机/i;
+  const hasConsent = !isAuthErrorPage && !isLoginStepPage && !hasLoginButton && !hasAnyAuthForm && !hasPhoneTrigger && (
+    lowerPath.includes('consent') ||
+    lowerPath.includes('authorize') ||
+    lowerPath.includes('workspace') ||
     lower.includes('codex') ||
     lower.includes('authorize') ||
     lower.includes('select a workspace') ||
     bodyText.includes('授权') ||
     bodyText.includes('选择工作区')
   ) && buttons.some(b => {
-    const t = btnText(b).toLowerCase();
-    return t === 'continue' || t === 'allow' || t === 'authorize' || t.includes('continue') || t.includes('codex') || btnText(b).includes('继续') || btnText(b).includes('允许') || btnText(b).includes('授权');
+    const raw = btnText(b);
+    const t = raw.toLowerCase();
+    if (!raw || socialBtnRe.test(raw)) return false;
+    return t === 'continue' || t === 'allow' || t === 'authorize' || t.includes('continue') || t.includes('codex') || raw.includes('继续') || raw.includes('允许') || raw.includes('授权');
   });
 
   const hasComposerOrNav = Boolean(
@@ -1614,7 +1640,7 @@ const jsInspectAuthPage = `(() => {
     bodyText.includes('新聊天') || bodyText.includes('询问 ChatGPT') || bodyText.includes('升级订阅') ||
     lower.includes('new chat') || lower.includes('upgrade plan') || lower.includes('ask anything')
   );
-  const isChatgptReady = !emailEl && !passwordEl && !codeEl && !phoneEl && !hasHumanChallenge && (
+  const isChatgptReady = !hasAnyAuthForm && !hasHumanChallenge && (
     (lowerUrl.includes('chatgpt.com') || lowerUrl.includes('/mock/chatgpt')) &&
     !lowerUrl.includes('/auth/login') &&
     !lowerUrl.includes('auth.openai.com') &&
@@ -1662,6 +1688,7 @@ const jsInspectAuthPage = `(() => {
     hasSwitchToCode,
     hasConsent,
     hasLoginButton,
+    isFormSubmitting,
     isChatgptReady,
     errorText
   };
@@ -2372,6 +2399,23 @@ func (m *codexAutomationManager) driveLoginLoop(
 			job.setAccountState(idx, "running", "手机号验证已完成，继续授权", "", "running", "")
 		}
 
+		// If OpenAI's login/password form submit button is currently spinning/loading (grey spinner),
+		// wait calmly without touching inputs, re-clicking, or triggering unrelated buttons.
+		if st.IsFormSubmitting {
+			var spinCbCh <-chan string
+			if !stopOnChatGPTReady && listener != nil {
+				spinCbCh = listener.callback
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case cb := <-spinCbCh:
+				return cb, nil
+			case <-time.After(250 * time.Millisecond):
+				continue
+			}
+		}
+
 		if st.HasLoginButton && loginButtonClicks < 4 && (loginButtonClicks == 0 || time.Since(lastLoginButtonClickAt) >= 1200*time.Millisecond) {
 			clicked, _ := cdpClickButton(ctx, sess, []string{"登录", "立即登录", "继续登录", "登录或注册", "使用 ChatGPT 登录", "log in", "sign in", "log in or sign up", "sign in with chatgpt", "log in to chatgpt", "continue with email"}, []string{`[data-testid="login-button"]`, `[data-testid="auth-login-button"]`})
 			if clicked {
@@ -2388,7 +2432,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 1500*time.Millisecond)) {
+		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 3500*time.Millisecond)) {
 			job.setAccountProgress(idx, 35)
 			job.setAccountState(idx, "running", "输入 GPT 邮箱", "", "running", "")
 			emailSelectors := []string{
@@ -2451,7 +2495,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 1500*time.Millisecond)) {
+		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 3500*time.Millisecond)) {
 			job.setAccountProgress(idx, 50)
 			job.setAccountState(idx, "running", "输入 GPT 密码", "", "running", "")
 			pwSelectors := []string{
