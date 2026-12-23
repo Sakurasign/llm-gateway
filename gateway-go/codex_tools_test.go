@@ -2131,12 +2131,16 @@ func TestCodexOAuthLoginLandingButtonAndHiddenTurnstileNoStall(t *testing.T) {
 	)
 
 	var (
-		mu             sync.Mutex
-		oauthState     string
-		oauthRedirect  string
-		oauthChallenge string
-		loginClicked   = false
+		mu              sync.Mutex
+		oauthState      string
+		oauthRedirect   string
+		oauthChallenge  string
+		loginClicked    = false
+		pwFocusCount    = 0
+		emailFocusCount = 0
+		closedBeforeTok = false
 	)
+	var jobRef *codexJob
 
 	idJWT := makeSyntheticJWT(map[string]any{
 		"email": expectedEmail,
@@ -2185,6 +2189,17 @@ func TestCodexOAuthLoginLandingButtonAndHiddenTurnstileNoStall(t *testing.T) {
 			<script>setTimeout(() => { document.getElementById('email-submit').disabled = false; }, 220);</script>
 		</body></html>`)
 	})
+	mux.HandleFunc("/oauth/event", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		switch r.URL.Query().Get("name") {
+		case "pw_focus":
+			pwFocusCount++
+		case "email_focus":
+			emailFocusCount++
+		}
+		mu.Unlock()
+		w.WriteHeader(200)
+	})
 	mux.HandleFunc("/oauth/password", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			mu.Lock()
@@ -2195,14 +2210,34 @@ func TestCodexOAuthLoginLandingButtonAndHiddenTurnstileNoStall(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = fmt.Fprint(w, `<!doctype html><html><body>
+		// Simulates OpenAI's real "输入密码" screen: readonly email + editable password + grey loading spinner button
+		// that stays disabled/empty for 700ms before turning into clickable "继续".
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><body>
+			<h1>输入密码</h1>
 			<form method="POST">
-				<input name="password" type="password" />
-				<button type="submit">继续</button>
+				<input name="email" type="email" value="%s" readonly onfocus="fetch('/oauth/event?name=email_focus')" />
+				<input name="password" type="password" onfocus="fetch('/oauth/event?name=pw_focus')" />
+				<button id="pw-submit" type="submit" disabled aria-busy="true"></button>
 			</form>
-		</body></html>`)
+			<script>
+				setTimeout(() => {
+					const b = document.getElementById('pw-submit');
+					b.disabled = false;
+					b.removeAttribute('aria-busy');
+					b.textContent = '继续';
+				}, 700);
+			</script>
+		</body></html>`, expectedEmail)
 	})
 	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		jr := jobRef
+		mu.Unlock()
+		if jr != nil && !jr.snapshot(false).HasActiveSession {
+			mu.Lock()
+			closedBeforeTok = true
+			mu.Unlock()
+		}
 		_ = r.ParseForm()
 		verifier := r.FormValue("code_verifier")
 		sum := sha256.Sum256([]byte(verifier))
@@ -2247,16 +2282,28 @@ func TestCodexOAuthLoginLandingButtonAndHiddenTurnstileNoStall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startJob failed: %v", err)
 	}
+	mu.Lock()
+	jobRef = job
+	mu.Unlock()
 	snap := waitForTestCodexJob(t, job, 20*time.Second)
 	elapsed := time.Since(started)
 	if snap.Status != "completed" || snap.ExtractedCount != 1 {
 		t.Fatalf("fast OAuth login failed (elapsed=%v): status=%s extracted=%d logs=%+v", elapsed, snap.Status, snap.ExtractedCount, snap.Logs)
 	}
 	mu.Lock()
-	clicked := loginClicked
+	clicked, pwF, emF, earlyClosed := loginClicked, pwFocusCount, emailFocusCount, closedBeforeTok
 	mu.Unlock()
 	if !clicked {
 		t.Fatal("expected OAuth flow to click login entry button immediately")
 	}
-	t.Logf("OAuth landing button + hidden Turnstile + 220ms disabled submit completed in %v", elapsed)
+	if emF != 0 {
+		t.Fatalf("must never focus readonly email input on password screen, got emailFocusCount=%d", emF)
+	}
+	if pwF != 1 {
+		t.Fatalf("expected password input focused/filled exactly once while spinner loads, got pwFocusCount=%d", pwF)
+	}
+	if !earlyClosed {
+		t.Fatal("expected OAuth browser window to close immediately upon callback BEFORE /oauth/token exchange")
+	}
+	t.Logf("OAuth landing button + spinner password (1 fill) + early close completed in %v", elapsed)
 }

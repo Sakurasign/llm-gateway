@@ -875,6 +875,7 @@ func startLocalCallbackListener(port int) (*localCallbackListener, error) {
 		default:
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Connection", "close")
 		_, _ = io.WriteString(w, `<!doctype html><html><body style="font-family:sans-serif;padding:24px"><h2>Sakura Gateway: 授权回调已捕获</h2><p>可以关闭此页面，系统正在自动完成配置生成。</p></body></html>`)
 	})
 	srv := &http.Server{Handler: mux}
@@ -886,9 +887,8 @@ func (l *localCallbackListener) Close() {
 	if l == nil || l.server == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = l.server.Shutdown(ctx)
+	// Close immediately without waiting 2s for browser keep-alive sockets to drain.
+	_ = l.server.Close()
 }
 
 func (m *codexAutomationManager) runExtractSingle(
@@ -1187,6 +1187,16 @@ func (m *codexAutomationManager) performOAuthInSession(
 		return fmt.Errorf("OAuth 回调参数校验失败: %w", err)
 	}
 
+	// Close the local callback listener immediately and — when the session won't be reused —
+	// close the OAuth browser window right now before network token exchange / DB / upload.
+	if listener != nil {
+		listener.Close()
+	}
+	if !reuseExistingLogin && !(req.KeepSession && len(job.Results) == 1) {
+		job.clearActiveSession(sess)
+		sess.Close()
+	}
+
 	job.setAccountProgress(idx, 80)
 	job.setAccountState(idx, "running", "换取 OAuth Token", "", "running", "")
 	job.addLog(acc.Email, "已获取授权码，正在换取 access_token 与 refresh_token")
@@ -1469,6 +1479,7 @@ const jsInspectAuthPage = `(() => {
     return true;
   };
   const qVis = sel => Array.from(document.querySelectorAll(sel)).find(isVisible) || null;
+  const qEdit = sel => Array.from(document.querySelectorAll(sel)).find(el => isVisible(el) && !el.disabled && !el.readOnly) || null;
   const qVisChallenge = sel => Array.from(document.querySelectorAll(sel)).find(isVisibleChallenge) || null;
   const bodyText = (document.body ? document.body.innerText : '') || '';
   const lower = bodyText.toLowerCase();
@@ -1478,10 +1489,10 @@ const jsInspectAuthPage = `(() => {
   const title = String(document.title || '');
   const lowerTitle = title.toLowerCase();
 
-  const emailEl = qVis('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input[autocomplete="email"], input#email-input, input[placeholder*="电子邮箱"], input[placeholder*="邮箱"], input[placeholder*="email" i], input[aria-label*="电子邮箱"], input[aria-label*="email" i]');
-  const passwordEl = qVis('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
-  const phoneEl = qVis('input[type="tel"], input[name="phone"], input[name="phoneNumber"], input[name="phone_number"], input[autocomplete="tel"], input[autocomplete="tel-national"], input[id*="phone" i], input[aria-label*="phone" i], input[aria-label*="手机" i], input[placeholder*="phone" i], input[placeholder*="手机" i]');
-  const codeEl = qVis('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i], input[data-testid*="otp" i]');
+  const emailEl = qEdit('input[name="email"], input[type="email"], input[name="username"], input[autocomplete="username"], input[autocomplete="email"], input#email-input, input[placeholder*="电子邮箱"], input[placeholder*="邮箱"], input[placeholder*="email" i], input[aria-label*="电子邮箱"], input[aria-label*="email" i]');
+  const passwordEl = qEdit('input[type="password"], input[name="password"], input[autocomplete="current-password"]');
+  const phoneEl = qEdit('input[type="tel"], input[name="phone"], input[name="phoneNumber"], input[name="phone_number"], input[autocomplete="tel"], input[autocomplete="tel-national"], input[id*="phone" i], input[aria-label*="phone" i], input[aria-label*="手机" i], input[placeholder*="phone" i], input[placeholder*="手机" i]');
+  const codeEl = qEdit('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i], input[data-testid*="otp" i]');
 
   const visibleChallengeEl = qVisChallenge('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-running, #cf-turnstile');
   const hasHumanChallenge = Boolean(
@@ -1658,32 +1669,40 @@ const jsInspectAuthPage = `(() => {
 
 func cdpFillInput(ctx context.Context, sess *cdpSession, selectors []string, value string) (bool, error) {
 	selJSON, _ := json.Marshal(selectors)
+	valJSON, _ := json.Marshal(value)
 	focusJS := fmt.Sprintf(`(() => {
-		const isVisible = el => {
-			if (!el) return false;
+		const isVisibleEditable = el => {
+			if (!el || el.disabled || el.readOnly) return false;
 			const st = window.getComputedStyle(el);
 			if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
 			const r = el.getBoundingClientRect();
 			return r.width > 0 && r.height > 0;
 		};
 		const selectors = %s;
+		const want = %s;
 		for (const sel of selectors) {
-			const el = Array.from(document.querySelectorAll(sel)).find(isVisible);
+			const el = Array.from(document.querySelectorAll(sel)).find(isVisibleEditable);
 			if (el) {
+				if (el.value === want) {
+					return 'same';
+				}
 				el.focus();
 				if (typeof el.select === 'function') el.select();
 				const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
 				if (setter) setter.call(el, '');
 				else el.value = '';
 				el.dispatchEvent(new Event('input', { bubbles: true }));
-				return true;
+				return 'ready';
 			}
 		}
-		return false;
-	})()`, string(selJSON))
-	var focused bool
-	if err := sess.EvalJSON(ctx, focusJS, &focused); err != nil || !focused {
+		return 'missing';
+	})()`, string(selJSON), string(valJSON))
+	var state string
+	if err := sess.EvalJSON(ctx, focusJS, &state); err != nil || state == "missing" || state == "" {
 		return false, err
+	}
+	if state == "same" {
+		return true, nil
 	}
 	if err := sess.InsertText(ctx, value); err != nil {
 		return false, err
@@ -1708,7 +1727,10 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 	cssJSON, _ := json.Marshal(cssSelectors)
 	js := fmt.Sprintf(`(() => {
 		const isVisible = el => {
-			if (!el || el.disabled || String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+			if (!el || el.disabled ||
+				String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true' ||
+				String(el.getAttribute('aria-busy') || '').toLowerCase() === 'true' ||
+				String(el.getAttribute('data-loading') || '').toLowerCase() === 'true') return false;
 			const st = window.getComputedStyle(el);
 			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || parseFloat(st.opacity || '1') < 0.25) return false;
 			const r = el.getBoundingClientRect();
@@ -1741,9 +1763,10 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 			if (chosen) break;
 		}
 		// Pass 2: explicit CSS selectors (e.g. button[type="submit"] inside active form).
+		// Skip empty spinner-only submit buttons (loading state with no label text yet).
 		if (!chosen) {
 			for (const sel of selectors) {
-				const matched = sortByForm(Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !isExcluded(el)));
+				const matched = sortByForm(Array.from(document.querySelectorAll(sel)).filter(el => isVisible(el) && !isExcluded(el) && textOf(el) !== ''));
 				if (matched.length > 0) {
 					chosen = matched[0];
 					break;
@@ -1991,9 +2014,11 @@ func (m *codexAutomationManager) driveLoginLoop(
 	redirectURI string,
 	stopOnChatGPTReady bool,
 ) (string, error) {
+	emailFilled := false
 	emailSubmitted := false
 	emailSubmitAttempts := 0
 	var lastEmailSubmitAt time.Time
+	passwordFilled := false
 	passwordSubmitted := false
 	passwordSubmitAttempts := 0
 	var lastPasswordSubmitAt time.Time
@@ -2370,28 +2395,25 @@ func (m *codexAutomationManager) driveLoginLoop(
 				`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input[autocomplete="email"]`, `input#email-input`,
 				`input[placeholder*="电子邮箱"]`, `input[placeholder*="邮箱"]`, `input[placeholder*="email" i]`, `input[aria-label*="电子邮箱"]`, `input[aria-label*="email" i]`,
 			}
-			if !emailSubmitted {
-				ok, err := cdpFillInput(ctx, sess, emailSelectors, acc.Email)
-				if err != nil || !ok {
-					goto loopSleep
-				}
-				job.addLog(acc.Email, "已填写邮箱，提交继续")
-			} else {
-				// Re-fill if hydration cleared the input before retrying click.
-				_, _ = cdpFillInput(ctx, sess, emailSelectors, acc.Email)
+			// Idempotent fill: if input already equals acc.Email, cdpFillInput does nothing (no flicker/re-select).
+			ok, err := cdpFillInput(ctx, sess, emailSelectors, acc.Email)
+			if err != nil || !ok {
+				goto loopSleep
+			}
+			if !emailFilled {
+				emailFilled = true
+				job.addLog(acc.Email, "已填写邮箱，等待提交继续")
+			} else if emailSubmitted {
 				job.addLog(acc.Email, fmt.Sprintf("邮箱页仍未跳转，重试点击「继续」（第 %d 次）", emailSubmitAttempts+1))
 			}
 			if !st.HasPassword {
 				clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "next", "下一步"}, []string{`button[type="submit"]`, `input[type="submit"]`})
 				if !clicked {
-					// Button may still be disabled briefly during form validation/hydration; wait briefly instead of 1.5s lockout.
-					if emailSubmitAttempts >= 1 {
-						_ = sess.DispatchKeyInput(ctx, "Enter", "")
-					}
+					// Submit button is loading/disabled (spinner); wait quietly without re-selecting or re-typing.
 					select {
 					case <-ctx.Done():
 						return "", ctx.Err()
-					case <-time.After(250 * time.Millisecond):
+					case <-time.After(280 * time.Millisecond):
 						continue
 					}
 				}
@@ -2435,25 +2457,24 @@ func (m *codexAutomationManager) driveLoginLoop(
 			pwSelectors := []string{
 				`input[type="password"]`, `input[name="password"]`, `input[autocomplete="current-password"]`,
 			}
-			if !passwordSubmitted {
-				ok, err := cdpFillInput(ctx, sess, pwSelectors, acc.Password)
-				if err != nil || !ok {
-					goto loopSleep
-				}
-				job.addLog(acc.Email, "已填写密码，提交登录")
-			} else {
-				_, _ = cdpFillInput(ctx, sess, pwSelectors, acc.Password)
+			// Idempotent fill: once filled, do not clear/re-select/re-type while submit spinner is loading.
+			ok, err := cdpFillInput(ctx, sess, pwSelectors, acc.Password)
+			if err != nil || !ok {
+				goto loopSleep
+			}
+			if !passwordFilled {
+				passwordFilled = true
+				job.addLog(acc.Email, "已填写密码，等待提交登录")
+			} else if passwordSubmitted {
 				job.addLog(acc.Email, "密码页仍未跳转，重试提交登录")
 			}
 			clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "log in", "sign in", "登录"}, []string{`button[type="submit"]`, `input[type="submit"]`})
 			if !clicked {
-				if passwordSubmitAttempts >= 1 {
-					_ = sess.DispatchKeyInput(ctx, "Enter", "")
-				}
+				// Submit button is still in loading spinner state; wait calmly until it becomes clickable.
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
-				case <-time.After(250 * time.Millisecond):
+				case <-time.After(280 * time.Millisecond):
 					continue
 				}
 			}
@@ -2480,6 +2501,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			if clicked {
 				switchPasswordAttempts++
 				lastSwitchPasswordAt = time.Now()
+				passwordFilled = false
 				passwordSubmitted = false
 				passwordSubmitAttempts = 0
 				emailCodeFirstSeenAt = time.Time{}
@@ -2735,19 +2757,31 @@ func (m *codexAutomationManager) driveLoginLoop(
 			job.setAccountState(idx, "running", "确认 Codex OAuth 授权", "", "running", "")
 			job.addLog(acc.Email, "正在确认 OAuth 授权页面")
 			_, _ = cdpClickButton(ctx, sess, []string{"allow", "authorize", "continue", "codex", "允许", "授权", "继续"}, []string{`button[type="submit"]`})
+			var cbCh <-chan string
+			if listener != nil {
+				cbCh = listener.callback
+			}
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
+			case cb := <-cbCh:
+				return cb, nil
 			case <-time.After(300 * time.Millisecond):
 				continue
 			}
 		}
 
 	loopSleep:
+		var loopCbCh <-chan string
+		if !stopOnChatGPTReady && listener != nil {
+			loopCbCh = listener.callback
+		}
 		select {
 		case <-ctx.Done():
 			job.setAwaitingInput(false)
 			return "", ctx.Err()
+		case cb := <-loopCbCh:
+			return cb, nil
 		case <-time.After(180 * time.Millisecond):
 		}
 	}

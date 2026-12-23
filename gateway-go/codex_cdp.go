@@ -811,23 +811,43 @@ func (s *cdpSession) Close() {
 	if s == nil {
 		return
 	}
-	if s.ws != nil {
-		_ = s.ws.Close()
+	s.mu.Lock()
+	ws := s.ws
+	s.ws = nil
+	preserve := s.PreservesWindow()
+	var cmd *exec.Cmd
+	var profileDir string
+	if !preserve {
+		cmd = s.cmd
+		s.cmd = nil
+		profileDir = s.profileDir
+		s.profileDir = ""
 	}
-	if s.PreservesWindow() {
+	s.mu.Unlock()
+
+	if ws != nil {
+		_ = ws.Close()
+	}
+	if preserve {
 		// Detach CDP only: keep the visible logged-in Chromium window and its profile alive.
 		return
 	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		_, _ = s.cmd.Process.Wait()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
 	}
-	if s.profileDir != "" {
-		for i := 0; i < 5; i++ {
-			if os.RemoveAll(s.profileDir) == nil {
-				break
-			}
-			time.Sleep(150 * time.Millisecond)
+	if profileDir != "" {
+		if os.RemoveAll(profileDir) != nil && cmd != nil {
+			// On Windows, child Chromium processes can release profile locks slightly after Kill;
+			// retry cleanup asynchronously so closing the authorization window returns immediately.
+			go func(dir string) {
+				for i := 0; i < 8; i++ {
+					time.Sleep(150 * time.Millisecond)
+					if os.RemoveAll(dir) == nil {
+						return
+					}
+				}
+			}(profileDir)
 		}
 	}
 }
