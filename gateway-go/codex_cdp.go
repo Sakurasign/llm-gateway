@@ -777,6 +777,19 @@ func (s *cdpSession) DispatchKeyInput(ctx context.Context, key, text string) err
 	}, nil); err != nil {
 		return err
 	}
+	if key == "Enter" {
+		if err := s.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type":                  "char",
+			"text":                  "\r",
+			"unmodifiedText":        "\r",
+			"key":                   spec.key,
+			"code":                  spec.code,
+			"windowsVirtualKeyCode": spec.vk,
+			"nativeVirtualKeyCode":  spec.vk,
+		}, nil); err != nil {
+			return err
+		}
+	}
 	return s.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
 		"type":                  "keyUp",
 		"key":                   spec.key,

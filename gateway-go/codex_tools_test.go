@@ -2307,3 +2307,161 @@ func TestCodexOAuthLoginLandingButtonAndHiddenTurnstileNoStall(t *testing.T) {
 	}
 	t.Logf("OAuth landing button + spinner password (1 fill) + early close completed in %v", elapsed)
 }
+
+func TestCodexLoginDelayedHydrationFastRetryNo3sStall(t *testing.T) {
+	if _, err := findChromiumBrowser(); err != nil {
+		t.Skipf("no Chromium/Edge available for delayed-hydration login test: %v", err)
+	}
+
+	const (
+		expectedEmail    = "hydration-fast@example.com"
+		expectedPassword = "Hydration#2026"
+	)
+
+	var (
+		mu             sync.Mutex
+		oauthState     string
+		oauthRedirect  string
+		oauthChallenge string
+		emailPageAt    time.Time
+		passwordPageAt time.Time
+	)
+
+	idJWT := makeSyntheticJWT(map[string]any{
+		"email": expectedEmail,
+		"sub":   "user-hydration-fast",
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-hydration-fast",
+			"chatgpt_user_id":    "user-hydration-fast",
+			"chatgpt_plan_type":  "plus",
+		},
+	})
+	accessJWT := makeSyntheticJWT(map[string]any{
+		"sub": "user-hydration-fast",
+		"exp": time.Now().Add(8 * time.Hour).Unix(),
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		oauthState = r.URL.Query().Get("state")
+		oauthRedirect = r.URL.Query().Get("redirect_uri")
+		oauthChallenge = r.URL.Query().Get("code_challenge")
+		mu.Unlock()
+		http.Redirect(w, r, "/log-in", http.StatusFound)
+	})
+	mux.HandleFunc("/log-in", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if emailPageAt.IsZero() {
+			emailPageAt = time.Now()
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// Simulates OpenAI's SSR /log-in page where React hydration finishes 350ms after load:
+		// clicks before hydration do nothing AND React only captures email once an input event fires after hydration.
+		_, _ = fmt.Fprint(w, `<!doctype html><html><head><title>欢迎回来 - OpenAI</title></head><body>
+			<h1>欢迎回来</h1>
+			<form id="login-form">
+				<input id="email" name="email" type="email" />
+				<button id="continue-btn" type="submit">继续</button>
+			</form>
+			<script>
+				const form = document.getElementById('login-form');
+				const input = document.getElementById('email');
+				let hydrated = false;
+				let reactEmail = '';
+				form.addEventListener('submit', (e) => {
+					e.preventDefault();
+					if (!hydrated || !reactEmail) return;
+					window.location.href = '/log-in/password';
+				});
+				setTimeout(() => {
+					hydrated = true;
+					input.addEventListener('input', () => { reactEmail = input.value; });
+				}, 350);
+			</script>
+		</body></html>`)
+	})
+	mux.HandleFunc("/log-in/password", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			redir := oauthRedirect
+			st := oauthState
+			mu.Unlock()
+			http.Redirect(w, r, redir+"?code=hydration-code-123&state="+url.QueryEscape(st), http.StatusFound)
+			return
+		}
+		mu.Lock()
+		if passwordPageAt.IsZero() {
+			passwordPageAt = time.Now()
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><head><title>输入密码 - OpenAI</title></head><body>
+			<h1>输入密码</h1>
+			<form method="POST">
+				<input name="password" type="password" />
+				<button type="submit">继续</button>
+			</form>
+		</body></html>`)
+	})
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		verifier := r.FormValue("code_verifier")
+		sum := sha256.Sum256([]byte(verifier))
+		gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+		mu.Lock()
+		wantChallenge := oauthChallenge
+		mu.Unlock()
+		if gotChallenge != wantChallenge {
+			http.Error(w, "pkce mismatch", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  accessJWT,
+			"refresh_token": "rt-hydration-fast",
+			"id_token":      idJWT,
+			"expires_in":    43200,
+		})
+	})
+
+	mockSrv := httptest.NewServer(mux)
+	defer mockSrv.Close()
+
+	srv := NewServer(nil, mockSrv.Client())
+	srv.codexJobs.setEndpoints(codexAutomationEndpoints{
+		AuthorizeURL:       mockSrv.URL + "/oauth/authorize",
+		TokenURL:           mockSrv.URL + "/oauth/token",
+		ChatGPTLoginURL:    mockSrv.URL + "/oauth/authorize",
+		ChatGPTSecurityURL: mockSrv.URL + "/settings/security",
+		CallbackPort:       0,
+	})
+
+	job, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:           codexModeExtract,
+		Headless:       true,
+		TimeoutSeconds: 30,
+	}, []GPTAccountInput{{
+		Email:    expectedEmail,
+		Password: expectedPassword,
+	}})
+	if err != nil {
+		t.Fatalf("startJob failed: %v", err)
+	}
+	snap := waitForTestCodexJob(t, job, 20*time.Second)
+	if snap.Status != "completed" || snap.ExtractedCount != 1 {
+		t.Fatalf("delayed-hydration login failed: status=%s extracted=%d logs=%+v", snap.Status, snap.ExtractedCount, snap.Logs)
+	}
+	mu.Lock()
+	emAt, pwAt := emailPageAt, passwordPageAt
+	mu.Unlock()
+	if emAt.IsZero() || pwAt.IsZero() {
+		t.Fatalf("expected both /log-in and /log-in/password to be visited, emAt=%v pwAt=%v", emAt, pwAt)
+	}
+	emailTransition := pwAt.Sub(emAt)
+	if emailTransition > 2500*time.Millisecond {
+		t.Fatalf("expected fast /log-in recovery under 2.5s (no 3.5s stall), got %v logs=%+v", emailTransition, snap.Logs)
+	}
+	t.Logf("delayed-hydration /log-in -> /log-in/password transition completed in %v", emailTransition)
+}

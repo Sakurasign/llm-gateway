@@ -1431,6 +1431,7 @@ func exchangeCodexTokenWithProxy(
 type authPageState struct {
 	URL                 string `json:"url"`
 	Title               string `json:"title"`
+	ReadyState          string `json:"readyState"`
 	HasHumanChallenge   bool   `json:"hasHumanChallenge"`
 	HasEmail            bool   `json:"hasEmail"`
 	HasPassword         bool   `json:"hasPassword"`
@@ -1675,6 +1676,7 @@ const jsInspectAuthPage = `(() => {
   return {
     url,
     title,
+    readyState: String(document.readyState || ''),
     hasHumanChallenge,
     hasEmail: Boolean(emailEl),
     hasPassword: Boolean(passwordEl),
@@ -1749,6 +1751,57 @@ func cdpFillInput(ctx context.Context, sess *cdpSession, selectors []string, val
 	return true, nil
 }
 
+// cdpSyncInputValue ensures React/SPA controlled inputs have received the current DOM value
+// without clearing or re-selecting visible text (no flicker). If React hydration wiped the
+// DOM value back to empty, it transparently falls back to cdpFillInput.
+func cdpSyncInputValue(ctx context.Context, sess *cdpSession, selectors []string, value string) (bool, error) {
+	selJSON, _ := json.Marshal(selectors)
+	valJSON, _ := json.Marshal(value)
+	syncJS := fmt.Sprintf(`(() => {
+		const isVisibleEditable = el => {
+			if (!el || el.disabled || el.readOnly) return false;
+			const st = window.getComputedStyle(el);
+			if (!st || st.display === 'none' || st.visibility === 'hidden') return false;
+			const r = el.getBoundingClientRect();
+			return r.width > 0 && r.height > 0;
+		};
+		const selectors = %s;
+		const want = %s;
+		for (const sel of selectors) {
+			const el = Array.from(document.querySelectorAll(sel)).find(isVisibleEditable);
+			if (el) {
+				if (el.value !== want) return 'mismatch';
+				try {
+					if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+						el._valueTracker.setValue('');
+					}
+				} catch (_) {}
+				el.dispatchEvent(new Event('input', { bubbles: true }));
+				el.dispatchEvent(new Event('change', { bubbles: true }));
+				return 'synced';
+			}
+		}
+		return 'missing';
+	})()`, string(selJSON), string(valJSON))
+	var state string
+	if err := sess.EvalJSON(ctx, syncJS, &state); err != nil {
+		return false, err
+	}
+	switch state {
+	case "synced":
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(40 * time.Millisecond):
+		}
+		return true, nil
+	case "mismatch":
+		return cdpFillInput(ctx, sess, selectors, value)
+	default:
+		return false, nil
+	}
+}
+
 func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string, cssSelectors []string) (bool, error) {
 	textsJSON, _ := json.Marshal(textMatches)
 	cssJSON, _ := json.Marshal(cssSelectors)
@@ -1819,7 +1872,9 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 		const cy = r.top + r.height / 2;
 		const inVp = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 &&
 			cx <= (window.innerWidth || 1280) && cy <= (window.innerHeight || 900);
-		if (!inVp) {
+		const hit = inVp ? document.elementFromPoint(cx, cy) : null;
+		const hitSelf = Boolean(hit && (hit === chosen || chosen.contains(hit) || hit.contains(chosen)));
+		if (!inVp || !hitSelf) {
 			if (typeof chosen.focus === 'function') chosen.focus();
 			chosen.click();
 			return { ok: true, usedJS: true, x: 0, y: 0 };
@@ -2065,10 +2120,13 @@ func (m *codexAutomationManager) driveLoginLoop(
 	emailFilled := false
 	emailSubmitted := false
 	emailSubmitAttempts := 0
+	emailSubmitSawSpinner := false
+	var emailFirstSeenAt time.Time
 	var lastEmailSubmitAt time.Time
 	passwordFilled := false
 	passwordSubmitted := false
 	passwordSubmitAttempts := 0
+	passwordSubmitSawSpinner := false
 	var lastPasswordSubmitAt time.Time
 	loginButtonClicks := 0
 	var lastLoginButtonClickAt time.Time
@@ -2423,6 +2481,15 @@ func (m *codexAutomationManager) driveLoginLoop(
 		// If OpenAI's login/password form submit button is currently spinning/loading (grey spinner),
 		// wait calmly without touching inputs, re-clicking, or triggering unrelated buttons.
 		if st.IsFormSubmitting {
+			now := time.Now()
+			if emailSubmitted && !st.HasPassword {
+				emailSubmitSawSpinner = true
+				lastEmailSubmitAt = now
+			}
+			if passwordSubmitted && st.HasPassword {
+				passwordSubmitSawSpinner = true
+				lastPasswordSubmitAt = now
+			}
 			var spinCbCh <-chan string
 			if !stopOnChatGPTReady && listener != nil {
 				spinCbCh = listener.callback
@@ -2432,7 +2499,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 				return "", ctx.Err()
 			case cb := <-spinCbCh:
 				return cb, nil
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(200 * time.Millisecond):
 				continue
 			}
 		}
@@ -2453,15 +2520,40 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 3500*time.Millisecond)) {
+		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 6 && !st.HasPassword && st.ErrorText == "" &&
+			((!emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 700*time.Millisecond) ||
+				(emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 2500*time.Millisecond)))) {
+			// On cold SSR load of auth.openai.com/log-in, wait briefly (up to 600ms) for
+			// document.readyState === 'complete' so React hydration binds input/submit handlers
+			// before our first fill+click.
+			if !emailFilled && st.ReadyState != "" && st.ReadyState != "complete" {
+				if emailFirstSeenAt.IsZero() {
+					emailFirstSeenAt = time.Now()
+				}
+				if time.Since(emailFirstSeenAt) < 600*time.Millisecond {
+					select {
+					case <-ctx.Done():
+						return "", ctx.Err()
+					case <-time.After(100 * time.Millisecond):
+						continue
+					}
+				}
+			}
 			job.setAccountProgress(idx, 35)
 			job.setAccountState(idx, "running", "输入 GPT 邮箱", "", "running", "")
 			emailSelectors := []string{
 				`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input[autocomplete="email"]`, `input#email-input`,
 				`input[placeholder*="电子邮箱"]`, `input[placeholder*="邮箱"]`, `input[placeholder*="email" i]`, `input[aria-label*="电子邮箱"]`, `input[aria-label*="email" i]`,
 			}
-			// Idempotent fill: if input already equals acc.Email, cdpFillInput does nothing (no flicker/re-select).
-			ok, err := cdpFillInput(ctx, sess, emailSelectors, acc.Email)
+			var ok bool
+			var err error
+			if emailSubmitted {
+				// On retry (previous click had no spinner/navigation), re-sync React's controlled
+				// value tracker without clearing or selecting visible text, or refill if hydration reset it.
+				ok, err = cdpSyncInputValue(ctx, sess, emailSelectors, acc.Email)
+			} else {
+				ok, err = cdpFillInput(ctx, sess, emailSelectors, acc.Email)
+			}
 			if err != nil || !ok {
 				goto loopSleep
 			}
@@ -2478,20 +2570,20 @@ func (m *codexAutomationManager) driveLoginLoop(
 					select {
 					case <-ctx.Done():
 						return "", ctx.Err()
-					case <-time.After(280 * time.Millisecond):
+					case <-time.After(220 * time.Millisecond):
 						continue
 					}
 				}
 				emailSubmitted = true
 				emailSubmitAttempts++
 				lastEmailSubmitAt = time.Now()
-				if emailSubmitAttempts >= 2 {
+				if emailSubmitAttempts >= 3 && !emailSubmitSawSpinner {
 					_ = sess.DispatchKeyInput(ctx, "Enter", "")
 				}
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
-				case <-time.After(320 * time.Millisecond):
+				case <-time.After(220 * time.Millisecond):
 					continue
 				}
 			} else {
@@ -2516,14 +2608,21 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 3500*time.Millisecond)) {
+		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 4 && st.ErrorText == "" &&
+			((!passwordSubmitSawSpinner && time.Since(lastPasswordSubmitAt) >= 750*time.Millisecond) ||
+				(passwordSubmitSawSpinner && time.Since(lastPasswordSubmitAt) >= 2500*time.Millisecond)))) {
 			job.setAccountProgress(idx, 50)
 			job.setAccountState(idx, "running", "输入 GPT 密码", "", "running", "")
 			pwSelectors := []string{
 				`input[type="password"]`, `input[name="password"]`, `input[autocomplete="current-password"]`,
 			}
-			// Idempotent fill: once filled, do not clear/re-select/re-type while submit spinner is loading.
-			ok, err := cdpFillInput(ctx, sess, pwSelectors, acc.Password)
+			var ok bool
+			var err error
+			if passwordSubmitted {
+				ok, err = cdpSyncInputValue(ctx, sess, pwSelectors, acc.Password)
+			} else {
+				ok, err = cdpFillInput(ctx, sess, pwSelectors, acc.Password)
+			}
 			if err != nil || !ok {
 				goto loopSleep
 			}
@@ -2539,20 +2638,20 @@ func (m *codexAutomationManager) driveLoginLoop(
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
-				case <-time.After(280 * time.Millisecond):
+				case <-time.After(220 * time.Millisecond):
 					continue
 				}
 			}
 			passwordSubmitted = true
 			passwordSubmitAttempts++
 			lastPasswordSubmitAt = time.Now()
-			if passwordSubmitAttempts >= 2 {
+			if passwordSubmitAttempts >= 3 && !passwordSubmitSawSpinner {
 				_ = sess.DispatchKeyInput(ctx, "Enter", "")
 			}
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(320 * time.Millisecond):
+			case <-time.After(220 * time.Millisecond):
 				continue
 			}
 		}
@@ -2569,6 +2668,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 				passwordFilled = false
 				passwordSubmitted = false
 				passwordSubmitAttempts = 0
+				passwordSubmitSawSpinner = false
 				emailCodeFirstSeenAt = time.Time{}
 				job.setAccountState(idx, "running", "切换为密码登录", "", "running", "")
 				job.addLog(acc.Email, fmt.Sprintf("检测到邮箱验证码登录页，已自动点击「使用密码继续」切换密码登录（第 %d 次）", switchPasswordAttempts))
