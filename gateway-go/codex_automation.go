@@ -1442,11 +1442,34 @@ const jsInspectAuthPage = `(() => {
   const isVisible = el => {
     if (!el) return false;
     const style = window.getComputedStyle(el);
-    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.05) return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
+  const isVisibleChallenge = el => {
+    if (!isVisible(el)) return false;
+    const rect = el.getBoundingClientRect();
+    // Ignore tiny 1x1 / hidden / offscreen background telemetry Turnstile iframes so login does not stall 5-6s.
+    if (rect.width < 40 || rect.height < 24) return false;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 900;
+    if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) return false;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const pst = window.getComputedStyle(cur);
+      if (pst && (pst.display === 'none' || pst.visibility === 'hidden' || parseFloat(pst.opacity || '1') < 0.05)) {
+        return false;
+      }
+      if (pst && (pst.overflow === 'hidden' || pst.overflowY === 'hidden' || pst.overflow === 'clip')) {
+        const pr = cur.getBoundingClientRect();
+        if (pr.width < 40 || pr.height < 24) return false;
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  };
   const qVis = sel => Array.from(document.querySelectorAll(sel)).find(isVisible) || null;
+  const qVisChallenge = sel => Array.from(document.querySelectorAll(sel)).find(isVisibleChallenge) || null;
   const bodyText = (document.body ? document.body.innerText : '') || '';
   const lower = bodyText.toLowerCase();
   const url = String(window.location.href || '');
@@ -1460,7 +1483,7 @@ const jsInspectAuthPage = `(() => {
   const phoneEl = qVis('input[type="tel"], input[name="phone"], input[name="phoneNumber"], input[name="phone_number"], input[autocomplete="tel"], input[autocomplete="tel-national"], input[id*="phone" i], input[aria-label*="phone" i], input[aria-label*="手机" i], input[placeholder*="phone" i], input[placeholder*="手机" i]');
   const codeEl = qVis('input[name="code"], input[autocomplete="one-time-code"], input[inputmode="numeric"], input[id*="code" i], input[id*="otp" i], input[aria-label*="code" i], input[aria-label*="验证" i], input[data-testid*="code" i], input[data-testid*="otp" i]');
 
-  const visibleChallengeEl = qVis('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-running, #cf-turnstile');
+  const visibleChallengeEl = qVisChallenge('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-running, #cf-turnstile');
   const hasHumanChallenge = Boolean(
     visibleChallengeEl ||
     lowerTitle.includes('just a moment') ||
@@ -1549,7 +1572,17 @@ const jsInspectAuthPage = `(() => {
 
   const isAuthErrorPage = lowerTitle.includes('authentication error') || lower.includes('authentication error') || lower.includes('copy diagnostics');
 
-  const hasConsent = !isAuthErrorPage && !emailEl && !passwordEl && !codeEl && !phoneEl && !hasPhoneTrigger && (
+  const hasLoginButton = !emailEl && !passwordEl && !codeEl && !phoneEl && buttons.some(b => {
+    const tid = String(b.getAttribute('data-testid') || '').toLowerCase();
+    if (tid === 'login-button' || tid === 'auth-login-button') return true;
+    const raw = btnText(b);
+    const t = raw.toLowerCase();
+    return t === 'log in' || t === 'sign in' || t === 'log in or sign up' ||
+      t === 'sign in with chatgpt' || t === 'log in to chatgpt' || t === 'continue with email' ||
+      raw === '登录' || raw === '立即登录' || raw === '继续登录' || raw === '登录或注册' || raw === '使用 ChatGPT 登录';
+  });
+
+  const hasConsent = !isAuthErrorPage && !hasLoginButton && !emailEl && !passwordEl && !codeEl && !phoneEl && !hasPhoneTrigger && (
     lowerUrl.includes('consent') ||
     lowerUrl.includes('authorize') ||
     lowerUrl.includes('workspace') ||
@@ -1561,12 +1594,6 @@ const jsInspectAuthPage = `(() => {
   ) && buttons.some(b => {
     const t = btnText(b).toLowerCase();
     return t === 'continue' || t === 'allow' || t === 'authorize' || t.includes('continue') || t.includes('codex') || btnText(b).includes('继续') || btnText(b).includes('允许') || btnText(b).includes('授权');
-  });
-
-  const hasLoginButton = !emailEl && !passwordEl && !codeEl && !phoneEl && buttons.some(b => {
-    const raw = btnText(b);
-    const t = raw.toLowerCase();
-    return t === 'log in' || t === 'sign in' || t === 'log in or sign up' || raw === '登录' || raw === '登录或注册';
   });
 
   const hasComposerOrNav = Boolean(
@@ -1970,6 +1997,8 @@ func (m *codexAutomationManager) driveLoginLoop(
 	passwordSubmitted := false
 	passwordSubmitAttempts := 0
 	var lastPasswordSubmitAt time.Time
+	loginButtonClicks := 0
+	var lastLoginButtonClickAt time.Time
 	switchPasswordAttempts := 0
 	var lastSwitchPasswordAt time.Time
 	var emailCodeFirstSeenAt time.Time
@@ -2318,38 +2347,58 @@ func (m *codexAutomationManager) driveLoginLoop(
 			job.setAccountState(idx, "running", "手机号验证已完成，继续授权", "", "running", "")
 		}
 
-		if stopOnChatGPTReady && st.HasLoginButton {
-			job.setAccountState(idx, "running", "点击登录 ChatGPT", "", "running", "")
-			_, _ = cdpClickButton(ctx, sess, []string{"log in", "sign in", "登录"}, []string{`[data-testid="login-button"]`})
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(300 * time.Millisecond):
-				continue
+		if st.HasLoginButton && loginButtonClicks < 4 && (loginButtonClicks == 0 || time.Since(lastLoginButtonClickAt) >= 1200*time.Millisecond) {
+			clicked, _ := cdpClickButton(ctx, sess, []string{"登录", "立即登录", "继续登录", "登录或注册", "使用 ChatGPT 登录", "log in", "sign in", "log in or sign up", "sign in with chatgpt", "log in to chatgpt", "continue with email"}, []string{`[data-testid="login-button"]`, `[data-testid="auth-login-button"]`})
+			if clicked {
+				loginButtonClicks++
+				lastLoginButtonClickAt = time.Now()
+				job.setAccountState(idx, "running", "点击登录按钮", "", "running", "")
+				job.addLog(acc.Email, fmt.Sprintf("检测到登录入口按钮，已自动点击进入登录页（第 %d 次）", loginButtonClicks))
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(300 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
-		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 2200*time.Millisecond)) {
+		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 3 && !st.HasPassword && st.ErrorText == "" && time.Since(lastEmailSubmitAt) >= 1500*time.Millisecond)) {
 			job.setAccountProgress(idx, 35)
 			job.setAccountState(idx, "running", "输入 GPT 邮箱", "", "running", "")
+			emailSelectors := []string{
+				`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input[autocomplete="email"]`, `input#email-input`,
+				`input[placeholder*="电子邮箱"]`, `input[placeholder*="邮箱"]`, `input[placeholder*="email" i]`, `input[aria-label*="电子邮箱"]`, `input[aria-label*="email" i]`,
+			}
 			if !emailSubmitted {
-				ok, err := cdpFillInput(ctx, sess, []string{
-					`input[name="email"]`, `input[type="email"]`, `input[name="username"]`, `input[autocomplete="username"]`, `input[autocomplete="email"]`, `input#email-input`,
-					`input[placeholder*="电子邮箱"]`, `input[placeholder*="邮箱"]`, `input[placeholder*="email" i]`, `input[aria-label*="电子邮箱"]`, `input[aria-label*="email" i]`,
-				}, acc.Email)
+				ok, err := cdpFillInput(ctx, sess, emailSelectors, acc.Email)
 				if err != nil || !ok {
 					goto loopSleep
 				}
 				job.addLog(acc.Email, "已填写邮箱，提交继续")
 			} else {
+				// Re-fill if hydration cleared the input before retrying click.
+				_, _ = cdpFillInput(ctx, sess, emailSelectors, acc.Email)
 				job.addLog(acc.Email, fmt.Sprintf("邮箱页仍未跳转，重试点击「继续」（第 %d 次）", emailSubmitAttempts+1))
 			}
-			emailSubmitted = true
-			emailSubmitAttempts++
-			lastEmailSubmitAt = time.Now()
 			if !st.HasPassword {
 				clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "next", "下一步"}, []string{`button[type="submit"]`, `input[type="submit"]`})
-				if !clicked || emailSubmitAttempts >= 2 {
+				if !clicked {
+					// Button may still be disabled briefly during form validation/hydration; wait briefly instead of 1.5s lockout.
+					if emailSubmitAttempts >= 1 {
+						_ = sess.DispatchKeyInput(ctx, "Enter", "")
+					}
+					select {
+					case <-ctx.Done():
+						return "", ctx.Err()
+					case <-time.After(250 * time.Millisecond):
+						continue
+					}
+				}
+				emailSubmitted = true
+				emailSubmitAttempts++
+				lastEmailSubmitAt = time.Now()
+				if emailSubmitAttempts >= 2 {
 					_ = sess.DispatchKeyInput(ctx, "Enter", "")
 				}
 				select {
@@ -2358,6 +2407,10 @@ func (m *codexAutomationManager) driveLoginLoop(
 				case <-time.After(320 * time.Millisecond):
 					continue
 				}
+			} else {
+				emailSubmitted = true
+				emailSubmitAttempts++
+				lastEmailSubmitAt = time.Now()
 			}
 		}
 
@@ -2376,25 +2429,38 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 2200*time.Millisecond)) {
+		if st.HasPassword && acc.Password != "" && (!passwordSubmitted || (passwordSubmitAttempts < 2 && st.ErrorText == "" && time.Since(lastPasswordSubmitAt) >= 1500*time.Millisecond)) {
 			job.setAccountProgress(idx, 50)
 			job.setAccountState(idx, "running", "输入 GPT 密码", "", "running", "")
+			pwSelectors := []string{
+				`input[type="password"]`, `input[name="password"]`, `input[autocomplete="current-password"]`,
+			}
 			if !passwordSubmitted {
-				ok, err := cdpFillInput(ctx, sess, []string{
-					`input[type="password"]`, `input[name="password"]`, `input[autocomplete="current-password"]`,
-				}, acc.Password)
+				ok, err := cdpFillInput(ctx, sess, pwSelectors, acc.Password)
 				if err != nil || !ok {
 					goto loopSleep
 				}
 				job.addLog(acc.Email, "已填写密码，提交登录")
 			} else {
+				_, _ = cdpFillInput(ctx, sess, pwSelectors, acc.Password)
 				job.addLog(acc.Email, "密码页仍未跳转，重试提交登录")
+			}
+			clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "log in", "sign in", "登录"}, []string{`button[type="submit"]`, `input[type="submit"]`})
+			if !clicked {
+				if passwordSubmitAttempts >= 1 {
+					_ = sess.DispatchKeyInput(ctx, "Enter", "")
+				}
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(250 * time.Millisecond):
+					continue
+				}
 			}
 			passwordSubmitted = true
 			passwordSubmitAttempts++
 			lastPasswordSubmitAt = time.Now()
-			clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "log in", "sign in", "登录"}, []string{`button[type="submit"]`, `input[type="submit"]`})
-			if !clicked || passwordSubmitAttempts >= 2 {
+			if passwordSubmitAttempts >= 2 {
 				_ = sess.DispatchKeyInput(ctx, "Enter", "")
 			}
 			select {

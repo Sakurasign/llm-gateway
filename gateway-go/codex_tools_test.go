@@ -2119,3 +2119,144 @@ func TestCodexLoginEmailVerificationWithMFAQueryParamSwitchesToPassword(t *testi
 		t.Fatalf("expected passwordPosts=1 mfaPosts=1 active=%q, got pass=%d mfa=%d active=%q", newSecret, gotPassPosts, gotMFAPosts, gotActive)
 	}
 }
+
+func TestCodexOAuthLoginLandingButtonAndHiddenTurnstileNoStall(t *testing.T) {
+	if _, err := findChromiumBrowser(); err != nil {
+		t.Skipf("no browser binary installed for CDP E2E test: %v", err)
+	}
+
+	const (
+		expectedEmail    = "fast-oauth-login@example.invalid"
+		expectedPassword = "FastLogin#2026"
+	)
+
+	var (
+		mu             sync.Mutex
+		oauthState     string
+		oauthRedirect  string
+		oauthChallenge string
+		loginClicked   = false
+	)
+
+	idJWT := makeSyntheticJWT(map[string]any{
+		"email": expectedEmail,
+		"sub":   "user-fast-login",
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-fast-login",
+			"chatgpt_user_id":    "user-fast-login",
+			"chatgpt_plan_type":  "plus",
+		},
+	})
+	accessJWT := makeSyntheticJWT(map[string]any{
+		"sub": "user-fast-login",
+		"exp": time.Now().Add(8 * time.Hour).Unix(),
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		oauthState = r.URL.Query().Get("state")
+		oauthRedirect = r.URL.Query().Get("redirect_uri")
+		oauthChallenge = r.URL.Query().Get("code_challenge")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// Simulates a landing screen with a "登录" button + tiny 1x1 background Cloudflare iframe (must NOT stall as human challenge!).
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body>
+			<iframe src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/invisible" style="width:1px;height:1px;border:0"></iframe>
+			<h1>欢迎使用 OpenAI Codex</h1>
+			<button data-testid="login-button" type="button" onclick="window.location='/oauth/email'">登录</button>
+		</body></html>`)
+	})
+	mux.HandleFunc("/oauth/email", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.Redirect(w, r, "/oauth/password", http.StatusFound)
+			return
+		}
+		mu.Lock()
+		loginClicked = true
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// Submit button starts disabled for 220ms (simulates hydration/validation) to verify we don't stall 2.2s!
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body>
+			<form method="POST">
+				<input name="email" type="email" />
+				<button id="email-submit" type="submit" disabled>继续</button>
+			</form>
+			<script>setTimeout(() => { document.getElementById('email-submit').disabled = false; }, 220);</script>
+		</body></html>`)
+	})
+	mux.HandleFunc("/oauth/password", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			redir := oauthRedirect
+			st := oauthState
+			mu.Unlock()
+			http.Redirect(w, r, redir+"?code=fast-code-123&state="+url.QueryEscape(st), http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body>
+			<form method="POST">
+				<input name="password" type="password" />
+				<button type="submit">继续</button>
+			</form>
+		</body></html>`)
+	})
+	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		verifier := r.FormValue("code_verifier")
+		sum := sha256.Sum256([]byte(verifier))
+		gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+		mu.Lock()
+		wantChallenge := oauthChallenge
+		mu.Unlock()
+		if gotChallenge != wantChallenge {
+			http.Error(w, "pkce mismatch", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  accessJWT,
+			"refresh_token": "rt-fast-login-123",
+			"id_token":      idJWT,
+			"expires_in":    43200,
+		})
+	})
+
+	mockSrv := httptest.NewServer(mux)
+	defer mockSrv.Close()
+
+	srv := NewServer(nil, mockSrv.Client())
+	srv.codexJobs.setEndpoints(codexAutomationEndpoints{
+		AuthorizeURL:       mockSrv.URL + "/oauth/authorize",
+		TokenURL:           mockSrv.URL + "/oauth/token",
+		ChatGPTLoginURL:    mockSrv.URL + "/oauth/authorize",
+		ChatGPTSecurityURL: mockSrv.URL + "/settings/security",
+		CallbackPort:       0,
+	})
+
+	started := time.Now()
+	job, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:           codexModeExtract,
+		Headless:       true,
+		TimeoutSeconds: 30,
+	}, []GPTAccountInput{{
+		Email:    expectedEmail,
+		Password: expectedPassword,
+	}})
+	if err != nil {
+		t.Fatalf("startJob failed: %v", err)
+	}
+	snap := waitForTestCodexJob(t, job, 20*time.Second)
+	elapsed := time.Since(started)
+	if snap.Status != "completed" || snap.ExtractedCount != 1 {
+		t.Fatalf("fast OAuth login failed (elapsed=%v): status=%s extracted=%d logs=%+v", elapsed, snap.Status, snap.ExtractedCount, snap.Logs)
+	}
+	mu.Lock()
+	clicked := loginClicked
+	mu.Unlock()
+	if !clicked {
+		t.Fatal("expected OAuth flow to click login entry button immediately")
+	}
+	t.Logf("OAuth landing button + hidden Turnstile + 220ms disabled submit completed in %v", elapsed)
+}
