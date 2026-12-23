@@ -146,6 +146,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/v1/codex-desktop/accounts", s.requireAdmin(s.handleListCodexDesktopAccounts))
 	mux.HandleFunc("POST /admin/api/v1/codex-desktop/switch", s.requireAdmin(s.handleSwitchCodexDesktop))
 	mux.HandleFunc("GET /admin/api/v1/accounts/{id}/codex-status", s.requireAdmin(s.handleCodexAccountStatus))
+	mux.HandleFunc("POST /admin/api/v1/accounts/{id}/codex-status/reset", s.requireAdmin(s.handleResetCodexQuota))
 	mux.HandleFunc("POST /admin/api/v1/accounts/codex/login", s.requireAdmin(s.handleStartCodexDesktopOAuth))
 	mux.HandleFunc("POST /admin/api/v1/accounts/codex/confirm", s.requireAdmin(s.handleConfirmCodexDesktopOAuth))
 	mux.HandleFunc("GET /admin/api/v1/proxies", s.requireAdmin(s.handleListSub2Proxies))

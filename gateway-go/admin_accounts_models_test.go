@@ -309,3 +309,59 @@ func TestAccountModelsFetchSyncUsageAndScheduledTestsEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCodexVersionSyncAndResetCreditsParsing(t *testing.T) {
+	// 1. Dynamic npm version sync updates client_version & User-Agent
+	origNpm := codexNpmLatestURL
+	codexVersionMu.Lock()
+	origCached, origAt := codexVersionCached, codexVersionCheckedAt
+	codexVersionCached = ""
+	codexVersionCheckedAt = time.Time{}
+	codexVersionMu.Unlock()
+	t.Cleanup(func() {
+		codexNpmLatestURL = origNpm
+		codexVersionMu.Lock()
+		codexVersionCached, codexVersionCheckedAt = origCached, origAt
+		codexVersionMu.Unlock()
+	})
+
+	npmStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"0.181.2"}`))
+	}))
+	defer npmStub.Close()
+	codexNpmLatestURL = npmStub.URL
+
+	gotVer := resolveCodexModelsClientVersion(context.Background())
+	if gotVer != "0.181.2" {
+		t.Fatalf("expected synced version 0.181.2, got %q", gotVer)
+	}
+	if !strings.Contains(codexModelsUserAgentForVersion(gotVer), "codex_cli_rs/0.181.2") {
+		t.Fatalf("unexpected UA: %s", codexModelsUserAgentForVersion(gotVer))
+	}
+
+	// 2. Reset credits parsing: active vouchers + expired/non-codex filtering + unsupported plan + 404/empty
+	now := int64(1800000000)
+	raw := []byte(`{
+		"available_count": 2,
+		"is_supported_by_plan": true,
+		"credits": [
+			{"id":"cr-1","title":"每周重置券","description":"重置额度","reset_type":"codex_rate_limits","status":"available","expires_at":1800099999},
+			{"id":"cr-exp","title":"过期券","reset_type":"codex_rate_limits","status":"available","expires_at":1799999999},
+			{"id":"cr-other","title":"非Codex","reset_type":"image_gen","status":"available","expires_at":1800099999},
+			{"id":"cr-used","title":"已用","reset_type":"codex_rate_limits","status":"redeemed","expires_at":1800099999}
+		]
+	}`)
+	parsed := parseCodexResetCreditsPayload(raw, -1, "", now)
+	if parsed.AvailableCount == nil || *parsed.AvailableCount != 2 || len(parsed.Options) != 1 || parsed.Options[0].ID != "cr-1" {
+		t.Fatalf("unexpected parsed reset credits: %+v", parsed)
+	}
+	unsupported := parseCodexResetCreditsPayload([]byte(`{"is_supported_by_plan":false}`), 3, "", now)
+	if unsupported.AvailableCount == nil || *unsupported.AvailableCount != 0 || len(unsupported.Options) != 0 {
+		t.Fatalf("expected unsupported plan to report 0 credits, got %+v", unsupported)
+	}
+	empty404 := parseCodexResetCreditsPayload(nil, -1, "", now)
+	if empty404.AvailableCount == nil || *empty404.AvailableCount != 0 || empty404.Error != nil {
+		t.Fatalf("expected clean empty/404 response to report 0 credits instead of unknown, got %+v", empty404)
+	}
+}

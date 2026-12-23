@@ -8,21 +8,88 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
 
 var codexUpstreamModelsURL = "https://chatgpt.com/backend-api/codex/models"
+var codexNpmLatestURL = "https://registry.npmjs.org/@openai/codex/latest"
 
 const (
-	codexModelsClientVersion = "0.146.0"
-	codexModelsOriginator    = "codex_cli_rs"
-	codexModelsUserAgent     = "codex_cli_rs/0.146.0 (Windows 10.0; x86_64) WindowsTerminal"
+	codexModelsClientVersionDefault = "0.180.0"
+	codexModelsOriginator           = "codex_cli_rs"
 )
+
+var (
+	codexVersionMu        sync.RWMutex
+	codexVersionCached    string
+	codexVersionCheckedAt time.Time
+	codexVersionRe        = regexp.MustCompile(`^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z.]+)?$`)
+)
+
+func resolveCodexModelsClientVersion(ctx context.Context) string {
+	codexVersionMu.RLock()
+	if codexVersionCached != "" && time.Since(codexVersionCheckedAt) < 6*time.Hour {
+		v := codexVersionCached
+		codexVersionMu.RUnlock()
+		return v
+	}
+	fallback := codexVersionCached
+	codexVersionMu.RUnlock()
+	if fallback == "" {
+		fallback = codexModelsClientVersionDefault
+	}
+
+	if strings.TrimSpace(codexNpmLatestURL) == "" {
+		return fallback
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, codexNpmLatestURL, nil)
+	if err != nil {
+		return fallback
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := (&http.Client{Timeout: 2500 * time.Millisecond}).Do(req)
+	if err != nil {
+		codexVersionMu.Lock()
+		codexVersionCheckedAt = time.Now().Add(-5 * time.Hour) // retry in ~1h if offline
+		codexVersionMu.Unlock()
+		return fallback
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	var payload struct {
+		Version string `json:"version"`
+	}
+	if resp.StatusCode == 200 && json.Unmarshal(body, &payload) == nil {
+		v := strings.TrimSpace(payload.Version)
+		if v != "" && len(v) <= 64 && codexVersionRe.MatchString(v) {
+			codexVersionMu.Lock()
+			codexVersionCached = v
+			codexVersionCheckedAt = time.Now()
+			codexVersionMu.Unlock()
+			return v
+		}
+	}
+	codexVersionMu.Lock()
+	codexVersionCheckedAt = time.Now().Add(-5 * time.Hour)
+	codexVersionMu.Unlock()
+	return fallback
+}
+
+func codexModelsUserAgentForVersion(ver string) string {
+	if strings.TrimSpace(ver) == "" {
+		ver = codexModelsClientVersionDefault
+	}
+	return fmt.Sprintf("%s/%s (Windows 10.0; x86_64) WindowsTerminal", codexModelsOriginator, ver)
+}
 
 type accountDiscoveredModel struct {
 	ID          string `json:"id"`
@@ -220,13 +287,14 @@ func (s *Server) fetchLiveCodexModels(ctx context.Context, cred subscriptionCred
 		return nil, fmt.Errorf("初始化代理客户端失败: %w", err)
 	}
 	defer cleanup()
+	clientVer := resolveCodexModelsClientVersion(ctx)
 	u, err := url.Parse(codexUpstreamModelsURL)
 	if err != nil {
 		return nil, err
 	}
 	q := u.Query()
 	if q.Get("client_version") == "" {
-		q.Set("client_version", codexModelsClientVersion)
+		q.Set("client_version", clientVer)
 	}
 	u.RawQuery = q.Encode()
 
@@ -240,8 +308,8 @@ func (s *Server) fetchLiveCodexModels(ctx context.Context, cred subscriptionCred
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Originator", codexModelsOriginator)
-	req.Header.Set("User-Agent", codexModelsUserAgent)
-	req.Header.Set("Version", codexModelsClientVersion)
+	req.Header.Set("User-Agent", codexModelsUserAgentForVersion(clientVer))
+	req.Header.Set("Version", clientVer)
 
 	resp, err := client.Do(req)
 	if err != nil {

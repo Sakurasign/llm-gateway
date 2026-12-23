@@ -1,21 +1,28 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 )
+
+var codexBackendAPIBase = "https://chatgpt.com/backend-api"
 
 func resolveCodexHomeDir() string {
 	if custom := strings.TrimSpace(os.Getenv("SAKURA_CODEX_HOME")); custom != "" {
@@ -180,6 +187,241 @@ FROM subscription_accounts WHERE id=$1 AND provider=$2 AND enabled`, req.Account
 	writeJSON(w, 200, map[string]int64{"accountId": req.AccountID})
 }
 
+type codexResetCreditOption struct {
+	ID          string  `json:"id"`
+	Label       string  `json:"label"`
+	Description *string `json:"description"`
+	ExpiresAt   int64   `json:"expiresAt"`
+}
+
+type codexResetCreditsView struct {
+	AvailableCount *int                     `json:"availableCount"`
+	Options        []codexResetCreditOption `json:"options"`
+	Error          *string                  `json:"error"`
+}
+
+func newRandomUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func parseFlexibleEpochSeconds(v any) int64 {
+	switch t := v.(type) {
+	case float64:
+		sec := int64(t)
+		if sec > 100_000_000_000 {
+			sec /= 1000
+		}
+		if sec > 0 && sec < 253_402_300_800 {
+			return sec
+		}
+	case int64:
+		sec := t
+		if sec > 100_000_000_000 {
+			sec /= 1000
+		}
+		if sec > 0 && sec < 253_402_300_800 {
+			return sec
+		}
+	case json.Number:
+		if f, err := t.Float64(); err == nil {
+			return parseFlexibleEpochSeconds(f)
+		}
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return 0
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return parseFlexibleEpochSeconds(f)
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05Z", "2006-01-02 15:04:05", "2006-01-02"} {
+			if parsed, err := time.Parse(layout, s); err == nil {
+				return parsed.Unix()
+			}
+		}
+	}
+	return 0
+}
+
+func firstEpochFromMap(m map[string]any, keys ...string) *int64 {
+	for _, k := range keys {
+		if raw, ok := m[k]; ok && raw != nil {
+			if sec := parseFlexibleEpochSeconds(raw); sec > 0 {
+				v := sec
+				return &v
+			}
+		}
+	}
+	return nil
+}
+
+func firstIntFromMap(m map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		raw, ok := m[k]
+		if !ok || raw == nil {
+			continue
+		}
+		switch t := raw.(type) {
+		case float64:
+			return int(t), true
+		case int64:
+			return int(t), true
+		case int:
+			return t, true
+		case json.Number:
+			if i, err := t.Int64(); err == nil {
+				return int(i), true
+			}
+		case string:
+			if i, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func firstStringFromMap(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if raw, ok := m[k]; ok && raw != nil {
+			if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func codexBackendRequest(ctx context.Context, method, path string, body io.Reader, accessToken, accountID, clientVer string) (*http.Request, error) {
+	base := strings.TrimRight(codexBackendAPIBase, "/")
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	if strings.TrimSpace(accountID) != "" {
+		req.Header.Set("ChatGPT-Account-Id", strings.TrimSpace(accountID))
+	}
+	req.Header.Set("Origin", "https://chatgpt.com")
+	req.Header.Set("Referer", "https://chatgpt.com/")
+	req.Header.Set("Originator", codexModelsOriginator)
+	req.Header.Set("User-Agent", codexModelsUserAgentForVersion(clientVer))
+	req.Header.Set("Version", clientVer)
+	req.Header.Set("Accept", "application/json")
+	return req, nil
+}
+
+func parseCodexResetCreditsPayload(raw []byte, summaryCount int, errMsg string, nowUnix int64) codexResetCreditsView {
+	out := codexResetCreditsView{
+		Options: make([]codexResetCreditOption, 0),
+	}
+	if strings.TrimSpace(errMsg) != "" {
+		e := strings.TrimSpace(errMsg)
+		out.Error = &e
+	}
+
+	count := -1
+	var items []any
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 {
+		var obj map[string]any
+		if json.Unmarshal(trimmed, &obj) == nil && obj != nil {
+			if supported, ok := obj["is_supported_by_plan"].(bool); ok && !supported {
+				zero := 0
+				out.AvailableCount = &zero
+				return out
+			}
+			if c, ok := firstIntFromMap(obj, "available_count", "availableCount"); ok {
+				count = c
+			}
+			for _, key := range []string{"credits", "rate_limit_reset_credits", "items", "data"} {
+				if arr, ok := obj[key].([]any); ok {
+					items = arr
+					break
+				}
+			}
+		} else {
+			var arr []any
+			if json.Unmarshal(trimmed, &arr) == nil {
+				items = arr
+			}
+		}
+	}
+
+	for _, entry := range items {
+		m, ok := entry.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		id := firstStringFromMap(m, "id", "credit_id", "creditId")
+		expPtr := firstEpochFromMap(m, "expires_at", "expiresAt")
+		resetType := firstStringFromMap(m, "reset_type", "resetType")
+		status := firstStringFromMap(m, "status")
+		if status == "" {
+			status = "available"
+		}
+		if (resetType != "" && !strings.EqualFold(resetType, "codex_rate_limits")) ||
+			id == "" || expPtr == nil || *expPtr <= nowUnix ||
+			!strings.EqualFold(status, "available") {
+			continue
+		}
+		label := firstStringFromMap(m, "title", "label")
+		if label == "" {
+			label = "额度重置券"
+		}
+		var descPtr *string
+		if desc := firstStringFromMap(m, "description"); desc != "" {
+			d := desc
+			descPtr = &d
+		}
+		out.Options = append(out.Options, codexResetCreditOption{
+			ID:          id,
+			Label:       label,
+			Description: descPtr,
+			ExpiresAt:   *expPtr,
+		})
+	}
+	if len(out.Options) > count {
+		count = len(out.Options)
+	}
+	if count < 0 && summaryCount >= 0 {
+		count = summaryCount
+	}
+	if count < 0 && out.Error == nil {
+		// Upstream responded cleanly (200/404) with no credits available -> 0 instead of "未知".
+		count = 0
+	}
+	if count >= 0 {
+		c := count
+		out.AvailableCount = &c
+	}
+	return out
+}
+
+func fetchCodexResetCredits(ctx context.Context, client *http.Client, accessToken, accountID, clientVer string, summaryCount int, nowUnix int64) codexResetCreditsView {
+	req, err := codexBackendRequest(ctx, http.MethodGet, "/wham/rate-limit-reset-credits", nil, accessToken, accountID, clientVer)
+	if err != nil {
+		return parseCodexResetCreditsPayload(nil, summaryCount, "无法构造重置券查询请求", nowUnix)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return parseCodexResetCreditsPayload(nil, summaryCount, "暂时无法查询重置券次数", nowUnix)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode == http.StatusNotFound {
+		return parseCodexResetCreditsPayload(nil, summaryCount, "", nowUnix)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return parseCodexResetCreditsPayload(nil, summaryCount, "查询重置券返回 HTTP "+strconv.Itoa(resp.StatusCode), nowUnix)
+	}
+	return parseCodexResetCreditsPayload(body, summaryCount, "", nowUnix)
+}
+
 func (s *Server) handleCodexAccountStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -187,110 +429,276 @@ func (s *Server) handleCodexAccountStatus(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, 400, "invalid_request_error", "bad_request", "无效的账号 ID")
 		return
 	}
-	var identity string
-	var nonce, cipher []byte
-	var format int
-	err = s.store.pool.QueryRow(r.Context(), `
-SELECT identity, credential_nonce, credential_ciphertext, credential_format
-FROM subscription_accounts WHERE id=$1 AND provider=$2`, id, codexProtocol).Scan(&identity, &nonce, &cipher, &format)
+	provider, _, cred, proxyID, err := s.resolveValidAccountCredential(r.Context(), id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeAPIError(w, 404, "invalid_request_error", "not_found", "账号不存在")
 		return
 	}
 	if err != nil {
-		writeAPIError(w, 500, "server_error", "internal_error", "读取账号失败")
+		writeAPIError(w, 500, "server_error", "internal_error", "读取账号凭据失败")
 		return
 	}
-	cred, err := s.store.openSubscriptionCredential(codexProtocol, identity, format, nonce, cipher)
-	if err != nil {
-		writeAPIError(w, 500, "server_error", "internal_error", "解密账号凭据失败")
+	if provider != codexProtocol {
+		writeAPIError(w, 400, "invalid_request_error", "unsupported_provider", "仅支持 OpenAI / Codex 账号查询额度")
 		return
 	}
+
 	claims := parseCodexJWTClaims(cred.AccessToken)
+	accID := firstNonEmpty(cred.AccountID, claims.AccountID)
 	var planVal any
 	if claims.PlanType != "" {
 		planVal = claims.PlanType
 	}
 	nowUnix := time.Now().Unix()
 	statusResp := map[string]any{
-		"planType":                planVal,
-		"subscriptionStartedAt":   nil,
-		"subscriptionExpiresAt":   nil,
-		"windows":                 []map[string]any{},
-		"resetCredits":            nil,
-		"subscriptionError":       nil,
-		"usageError":              nil,
-		"checkedAt":               nowUnix,
+		"planType":              planVal,
+		"subscriptionStartedAt": nil,
+		"subscriptionExpiresAt": nil,
+		"windows":               []map[string]any{},
+		"resetCredits":          nil,
+		"subscriptionError":     nil,
+		"usageError":            nil,
+		"checkedAt":             nowUnix,
 	}
 
-	if cred.AccessToken == "" {
+	if strings.TrimSpace(cred.AccessToken) == "" {
 		statusResp["usageError"] = "账号缺少有效访问令牌"
 		writeJSON(w, 200, statusResp)
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "https://chatgpt.com/backend-api/wham/usage", nil)
+
+	client, cleanup, err := s.httpClientForAccountProxy(r.Context(), proxyID, 12*time.Second)
 	if err != nil {
-		statusResp["usageError"] = "无法构造额度查询请求"
+		statusResp["usageError"] = "初始化代理客户端失败: " + err.Error()
 		writeJSON(w, 200, statusResp)
 		return
 	}
-	req.Header.Set("Authorization", "Bearer "+cred.AccessToken)
-	if accID := firstNonEmpty(cred.AccountID, claims.AccountID); accID != "" {
-		req.Header.Set("ChatGPT-Account-Id", accID)
+	defer cleanup()
+
+	clientVer := resolveCodexModelsClientVersion(r.Context())
+
+	// 1. Optional subscription period metadata (/subscriptions?account_id=...)
+	if accID != "" {
+		if subReq, reqErr := codexBackendRequest(r.Context(), http.MethodGet, "/subscriptions?account_id="+url.QueryEscape(accID), nil, cred.AccessToken, accID, clientVer); reqErr == nil {
+			if subResp, doErr := client.Do(subReq); doErr == nil {
+				subBody, _ := io.ReadAll(io.LimitReader(subResp.Body, 256*1024))
+				_ = subResp.Body.Close()
+				if subResp.StatusCode >= 200 && subResp.StatusCode < 300 {
+					var subMap map[string]any
+					if json.Unmarshal(subBody, &subMap) == nil && subMap != nil {
+						if p := firstStringFromMap(subMap, "plan_type"); p != "" {
+							statusResp["planType"] = p
+						}
+						if started := firstEpochFromMap(subMap, "active_since", "active_from", "subscription_started_at", "started_at", "start_date", "created_at"); started != nil {
+							statusResp["subscriptionStartedAt"] = *started
+						}
+						if until := firstEpochFromMap(subMap, "active_until"); until != nil {
+							statusResp["subscriptionExpiresAt"] = *until
+						}
+					}
+				}
+			}
+		}
 	}
-	req.Header.Set("originator", "codex_cli_rs")
-	req.Header.Set("Accept", "application/json")
-	client := &http.Client{Timeout: 8 * time.Second}
+
+	// 2. Query /wham/usage for 5h / weekly / 24h windows & reset credit summary count
+	summaryCount := -1
+	req, err := codexBackendRequest(r.Context(), http.MethodGet, "/wham/usage", nil, cred.AccessToken, accID, clientVer)
+	if err != nil {
+		statusResp["usageError"] = "无法构造额度查询请求"
+	} else if resp, doErr := client.Do(req); doErr != nil {
+		statusResp["usageError"] = "暂时无法连接上游查询额度"
+	} else {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		_ = resp.Body.Close()
+		if resp.StatusCode != 200 {
+			statusResp["usageError"] = "上游额度查询返回 HTTP " + strconv.Itoa(resp.StatusCode)
+		} else {
+			var wham struct {
+				PlanType  string `json:"plan_type"`
+				RateLimit struct {
+					PrimaryWindow *struct {
+						UsedPercent        *float64 `json:"used_percent"`
+						LimitWindowSeconds int64    `json:"limit_window_seconds"`
+						ResetAt            any      `json:"reset_at"`
+						ResetAfterSeconds  int64    `json:"reset_after_seconds"`
+					} `json:"primary_window"`
+					SecondaryWindow *struct {
+						UsedPercent        *float64 `json:"used_percent"`
+						LimitWindowSeconds int64    `json:"limit_window_seconds"`
+						ResetAt            any      `json:"reset_at"`
+						ResetAfterSeconds  int64    `json:"reset_after_seconds"`
+					} `json:"secondary_window"`
+				} `json:"rate_limit"`
+				ResetCredits *struct {
+					AvailableCount *int `json:"available_count"`
+				} `json:"rate_limit_reset_credits"`
+			}
+			if json.Unmarshal(body, &wham) == nil {
+				if wham.PlanType != "" && statusResp["planType"] == nil {
+					statusResp["planType"] = wham.PlanType
+				}
+				if wham.ResetCredits != nil && wham.ResetCredits.AvailableCount != nil {
+					summaryCount = *wham.ResetCredits.AvailableCount
+				}
+				type winItem struct {
+					dur  int64
+					data map[string]any
+				}
+				winMap := make(map[int64]map[string]any, 2)
+				addWin := func(dur int64, used *float64, resetAtRaw any, resetAfter int64) {
+					if dur <= 0 {
+						return
+					}
+					if _, exists := winMap[dur]; exists {
+						return
+					}
+					var usedVal any
+					if used != nil {
+						u := *used
+						if u < 0 {
+							u = 0
+						} else if u > 100 {
+							u = 100
+						}
+						usedVal = u
+					}
+					var resetVal any
+					if sec := parseFlexibleEpochSeconds(resetAtRaw); sec > 0 {
+						resetVal = sec
+					} else if resetAfter > 0 && resetAfter <= dur {
+						resetVal = nowUnix + resetAfter
+					}
+					winMap[dur] = map[string]any{
+						"durationSeconds": dur,
+						"usedPercent":     usedVal,
+						"resetsAt":        resetVal,
+					}
+				}
+				if w1 := wham.RateLimit.PrimaryWindow; w1 != nil {
+					addWin(w1.LimitWindowSeconds, w1.UsedPercent, w1.ResetAt, w1.ResetAfterSeconds)
+				}
+				if w2 := wham.RateLimit.SecondaryWindow; w2 != nil {
+					addWin(w2.LimitWindowSeconds, w2.UsedPercent, w2.ResetAt, w2.ResetAfterSeconds)
+				}
+				sorted := make([]winItem, 0, len(winMap))
+				for dur, data := range winMap {
+					sorted = append(sorted, winItem{dur: dur, data: data})
+				}
+				sort.Slice(sorted, func(i, j int) bool { return sorted[i].dur < sorted[j].dur })
+				wins := make([]map[string]any, 0, len(sorted))
+				for _, item := range sorted {
+					wins = append(wins, item.data)
+				}
+				statusResp["windows"] = wins
+			}
+		}
+	}
+
+	// 3. Query /wham/rate-limit-reset-credits for available count & redeemable reset vouchers
+	statusResp["resetCredits"] = fetchCodexResetCredits(r.Context(), client, cred.AccessToken, accID, clientVer, summaryCount, nowUnix)
+	writeJSON(w, 200, statusResp)
+}
+
+func (s *Server) handleResetCodexQuota(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "无效的账号 ID")
+		return
+	}
+	var reqBody struct {
+		CreditID string `json:"creditId"`
+	}
+	if err := decodeJSON(r, 16*1024, &reqBody); err != nil {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请求参数格式无效")
+		return
+	}
+	creditID := strings.TrimSpace(reqBody.CreditID)
+	if creditID == "" {
+		writeAPIError(w, 400, "invalid_request_error", "bad_request", "请选择要使用的重置券")
+		return
+	}
+
+	provider, _, cred, proxyID, err := s.resolveValidAccountCredential(r.Context(), id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeAPIError(w, 404, "invalid_request_error", "not_found", "账号不存在")
+		return
+	}
+	if err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "读取账号凭据失败")
+		return
+	}
+	if provider != codexProtocol {
+		writeAPIError(w, 400, "invalid_request_error", "unsupported_provider", "仅支持 OpenAI / Codex 账号重置额度")
+		return
+	}
+	claims := parseCodexJWTClaims(cred.AccessToken)
+	accID := firstNonEmpty(cred.AccountID, claims.AccountID)
+	if accID == "" {
+		writeAPIError(w, 400, "invalid_request_error", "missing_account_id", "授权中缺少 ChatGPT 账号标识")
+		return
+	}
+
+	client, cleanup, err := s.httpClientForAccountProxy(r.Context(), proxyID, 15*time.Second)
+	if err != nil {
+		writeAPIError(w, 502, "upstream_error", "proxy_error", "初始化代理客户端失败: "+err.Error())
+		return
+	}
+	defer cleanup()
+
+	clientVer := resolveCodexModelsClientVersion(r.Context())
+	nowUnix := time.Now().Unix()
+	credits := fetchCodexResetCredits(r.Context(), client, cred.AccessToken, accID, clientVer, -1, nowUnix)
+	if credits.Error != nil && *credits.Error != "" {
+		writeAPIError(w, 502, "upstream_error", "credits_fetch_failed", *credits.Error)
+		return
+	}
+	found := false
+	for _, opt := range credits.Options {
+		if opt.ID == creditID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeAPIError(w, 409, "invalid_request_error", "credit_unavailable", "该重置券不可用，请刷新后重新选择")
+		return
+	}
+
+	payload, _ := json.Marshal(map[string]string{
+		"credit_id":         creditID,
+		"redeem_request_id": newRandomUUIDv4(),
+	})
+	req, err := codexBackendRequest(r.Context(), http.MethodPost, "/wham/rate-limit-reset-credits/consume", bytes.NewReader(payload), cred.AccessToken, accID, clientVer)
+	if err != nil {
+		writeAPIError(w, 500, "server_error", "internal_error", "无法构造重置额度请求")
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		statusResp["usageError"] = "暂时无法连接上游查询额度"
-		writeJSON(w, 200, statusResp)
+		writeAPIError(w, 502, "upstream_error", "reset_failed", "连接上游重置额度失败: "+err.Error())
 		return
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	if resp.StatusCode != 200 {
-		statusResp["usageError"] = "上游额度查询返回 HTTP " + strconv.Itoa(resp.StatusCode)
-		writeJSON(w, 200, statusResp)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(respBody))
+		if len(msg) > 180 {
+			msg = msg[:180] + "..."
+		}
+		writeAPIError(w, 502, "upstream_error", "reset_failed", fmt.Sprintf("上游重置额度返回 HTTP %d: %s", resp.StatusCode, msg))
 		return
 	}
-	var wham struct {
-		PlanType  string `json:"plan_type"`
-		RateLimit struct {
-			PrimaryWindow *struct {
-				UsedPercent        float64 `json:"used_percent"`
-				LimitWindowSeconds int64   `json:"limit_window_seconds"`
-				ResetAt            int64   `json:"reset_at"`
-			} `json:"primary_window"`
-			SecondaryWindow *struct {
-				UsedPercent        float64 `json:"used_percent"`
-				LimitWindowSeconds int64   `json:"limit_window_seconds"`
-				ResetAt            int64   `json:"reset_at"`
-			} `json:"secondary_window"`
-		} `json:"rate_limit"`
+	var res struct {
+		WindowsReset *int `json:"windows_reset"`
 	}
-	if json.Unmarshal(body, &wham) == nil {
-		if wham.PlanType != "" {
-			statusResp["planType"] = wham.PlanType
-		}
-		wins := make([]map[string]any, 0, 2)
-		if w1 := wham.RateLimit.PrimaryWindow; w1 != nil && w1.LimitWindowSeconds > 0 {
-			wins = append(wins, map[string]any{
-				"durationSeconds": w1.LimitWindowSeconds,
-				"usedPercent":     w1.UsedPercent,
-				"resetsAt":        w1.ResetAt,
-			})
-		}
-		if w2 := wham.RateLimit.SecondaryWindow; w2 != nil && w2.LimitWindowSeconds > 0 {
-			wins = append(wins, map[string]any{
-				"durationSeconds": w2.LimitWindowSeconds,
-				"usedPercent":     w2.UsedPercent,
-				"resetsAt":        w2.ResetAt,
-			})
-		}
-		statusResp["windows"] = wins
+	if json.Unmarshal(respBody, &res) != nil || res.WindowsReset == nil || *res.WindowsReset < 0 {
+		writeAPIError(w, 502, "upstream_error", "reset_unconfirmed", "上游未确认重置结果，请核对剩余次数和额度")
+		return
 	}
-	writeJSON(w, 200, statusResp)
+	writeJSON(w, 200, map[string]int{"windowsReset": *res.WindowsReset})
 }
 
 func (s *Server) handleStartCodexDesktopOAuth(w http.ResponseWriter, r *http.Request) {

@@ -224,9 +224,11 @@ func (s *Server) refreshCodexAccountUsage(ctx context.Context, accountID int64) 
 	if strings.TrimSpace(cred.AccountID) != "" {
 		req.Header.Set("ChatGPT-Account-Id", strings.TrimSpace(cred.AccountID))
 	}
+	clientVer := resolveCodexModelsClientVersion(ctx)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Originator", "Codex Desktop")
-	req.Header.Set("User-Agent", codexModelsUserAgent)
+	req.Header.Set("Originator", codexModelsOriginator)
+	req.Header.Set("User-Agent", codexModelsUserAgentForVersion(clientVer))
+	req.Header.Set("Version", clientVer)
 
 	resp, err := client.Do(req)
 	if err != nil {

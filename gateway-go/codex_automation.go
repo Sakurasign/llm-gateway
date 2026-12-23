@@ -1812,15 +1812,36 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 				if (chosen) break;
 			}
 		}
-		if (!chosen) return false;
-		chosen.scrollIntoView({ block: 'center', inline: 'center' });
-		if (typeof chosen.focus === 'function') chosen.focus();
-		chosen.click();
-		return true;
+		if (!chosen) return { ok: false, x: 0, y: 0 };
+		chosen.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+		const r = chosen.getBoundingClientRect();
+		const cx = r.left + r.width / 2;
+		const cy = r.top + r.height / 2;
+		const inVp = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 &&
+			cx <= (window.innerWidth || 1280) && cy <= (window.innerHeight || 900);
+		if (!inVp) {
+			if (typeof chosen.focus === 'function') chosen.focus();
+			chosen.click();
+			return { ok: true, usedJS: true, x: 0, y: 0 };
+		}
+		return { ok: true, usedJS: false, x: cx, y: cy };
 	})()`, string(textsJSON), string(cssJSON))
-	var clicked bool
-	err := sess.EvalJSON(ctx, js, &clicked)
-	return clicked, err
+	var res struct {
+		OK     bool    `json:"ok"`
+		UsedJS bool    `json:"usedJS"`
+		X      float64 `json:"x"`
+		Y      float64 `json:"y"`
+	}
+	err := sess.EvalJSON(ctx, js, &res)
+	if err != nil || !res.OK {
+		return false, err
+	}
+	if !res.UsedJS {
+		if clickErr := sess.DispatchMouseClick(ctx, res.X, res.Y); clickErr != nil {
+			return false, clickErr
+		}
+	}
+	return true, nil
 }
 
 func sanitizeLogURL(raw string) string {
