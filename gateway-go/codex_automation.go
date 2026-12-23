@@ -3299,11 +3299,44 @@ func cdpToggleMFASwitch(ctx context.Context, sess *cdpSession, expectCurrentlyOn
 // push the 2FA switch below the fold, or incrementally scrolls the main settings pane when MFA
 // controls are not yet mounted in view.
 func cdpScrollSecurityPageToMFA(ctx context.Context, sess *cdpSession) (string, error) {
+	return cdpScrollSecurityPageToMFAWithSettle(ctx, sess, false)
+}
+
+func cdpScrollSecurityPageToMFAWithSettle(ctx context.Context, sess *cdpSession, settleAfterModalClose bool) (string, error) {
+	settleJS := "false"
+	if settleAfterModalClose {
+		settleJS = "true"
+	}
 	js := `(() => {` + jsMFAContextHelper + `
+		const settle = ` + settleJS + `;
+		const centerEl = el => {
+			if (!el || typeof el.scrollIntoView !== 'function') return;
+			el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+			if (settle) {
+				requestAnimationFrame(() => {
+					const cur = findMFASwitch() || el;
+					if (cur && typeof cur.scrollIntoView === 'function') {
+						cur.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+					}
+				});
+				setTimeout(() => {
+					const cur = findMFASwitch() || el;
+					if (cur && typeof cur.scrollIntoView === 'function') {
+						cur.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+					}
+				}, 250);
+				setTimeout(() => {
+					const cur = findMFASwitch() || el;
+					if (cur && typeof cur.scrollIntoView === 'function') {
+						cur.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+					}
+				}, 600);
+			}
+		};
 		// 1. If the MFA switch already exists in DOM, center it immediately.
 		const sw = findMFASwitch();
 		if (sw) {
-			sw.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+			centerEl(sw);
 			return 'scrolled_to_switch';
 		}
 
@@ -3316,7 +3349,7 @@ func cdpScrollSecurityPageToMFA(ctx context.Context, sess *cdpSession) (string, 
 			if (!t || t.length > 80) continue;
 			if (nonTotpMethodRe.test(t)) continue;
 			if (mfaSectionRe.test(t)) {
-				el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+				centerEl(el);
 				return 'scrolled_to_heading';
 			}
 		}
@@ -4206,6 +4239,7 @@ func (m *codexAutomationManager) driveMFARotation(
 				if st.IsSecurityPage && st.HasDisableButton && !st.HasEnableButton &&
 					!st.HasCodeInput && !st.HasEnrollModal && st.ErrorText == "" &&
 					(!st.HasMFASwitch || st.MFASwitchOn) {
+					_, _ = cdpScrollSecurityPageToMFAWithSettle(ctx, sess, true)
 					return newSecret, capturedRecovery, nil
 				}
 				if st.IsSecurityPage && st.HasEnableButton && !st.HasDisableButton {
@@ -4279,6 +4313,7 @@ func (m *codexAutomationManager) driveMFARotation(
 				continue
 			}
 			if st.IsSecurityPage && st.HasDisableButton && !st.HasEnableButton && (!st.HasMFASwitch || st.MFASwitchOn) {
+				_, _ = cdpScrollSecurityPageToMFAWithSettle(ctx, sess, true)
 				return newSecret, capturedRecovery, nil
 			}
 			// Legacy non-SPA fallback: if submitting code navigated away from the Security page, return directly.
