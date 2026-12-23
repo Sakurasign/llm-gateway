@@ -1621,13 +1621,20 @@ const jsInspectAuthPage = `(() => {
 
   const isAuthErrorPage = lowerTitle.includes('authentication error') || lower.includes('authentication error') || lower.includes('copy diagnostics');
 
-  // Detect when a primary form submit button is actively showing a loading spinner (greyed out with no label or aria-busy).
-  const isFormSubmitting = hasAnyAuthForm && Array.from(document.querySelectorAll('form button[type="submit"], button[type="submit"]')).some(b => {
+  // Detect when a primary form submit button is actively showing a loading spinner or disabled submitting state.
+  // Match both explicit button[type="submit"] AND implicit submit buttons inside <form> (HTML default type is "submit").
+  const submitButtons = Array.from(document.querySelectorAll('form button, button[type="submit"], input[type="submit"]')).filter(b => {
     if (!isVisible(b)) return false;
+    const t = String(b.type || b.getAttribute('type') || '').toLowerCase();
+    return t === 'submit';
+  });
+  const isFormSubmitting = hasAnyAuthForm && submitButtons.some(b => {
     const busy = String(b.getAttribute('aria-busy') || '').toLowerCase() === 'true' ||
-      String(b.getAttribute('data-loading') || '').toLowerCase() === 'true';
+      String(b.getAttribute('data-loading') || '').toLowerCase() === 'true' ||
+      String(b.getAttribute('data-state') || '').toLowerCase() === 'loading';
+    const hasSpinnerChild = Boolean(b.querySelector('svg[class*="spin" i], svg[class*="animate" i], [role="progressbar"], [class*="spinner" i], [class*="loading" i]'));
     const emptySpinner = btnText(b) === '' && (b.disabled || String(b.getAttribute('aria-disabled') || '').toLowerCase() === 'true' || Boolean(b.querySelector('svg, [role="progressbar"], [class*="spin" i], [class*="load" i]')));
-    return busy || emptySpinner;
+    return busy || hasSpinnerChild || emptySpinner;
   });
 
   const hasLoginButton = !hasAnyAuthForm && buttons.some(b => {
@@ -1746,11 +1753,13 @@ func cdpFillInput(ctx context.Context, sess *cdpSession, selectors []string, val
 					return 'same';
 				}
 				el.focus();
-				if (typeof el.select === 'function') el.select();
-				const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-				if (setter) setter.call(el, '');
-				else el.value = '';
-				el.dispatchEvent(new Event('input', { bubbles: true }));
+				if (el.value !== '') {
+					if (typeof el.select === 'function') el.select();
+					const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+					if (setter) setter.call(el, '');
+					else el.value = '';
+					el.dispatchEvent(new Event('input', { bubbles: true }));
+				}
 				return 'ready';
 			}
 		}
@@ -1907,12 +1916,17 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 			}
 		}
 		if (!chosen) return { ok: false, x: 0, y: 0 };
-		chosen.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-		const r = chosen.getBoundingClientRect();
+		const vw = window.innerWidth || 1280;
+		const vh = window.innerHeight || 900;
+		let r = chosen.getBoundingClientRect();
+		const alreadyInView = r.width > 0 && r.height > 0 && r.top >= 8 && r.left >= 0 && r.bottom <= vh - 8 && r.right <= vw;
+		if (!alreadyInView) {
+			chosen.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+			r = chosen.getBoundingClientRect();
+		}
 		const cx = r.left + r.width / 2;
 		const cy = r.top + r.height / 2;
-		const inVp = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 &&
-			cx <= (window.innerWidth || 1280) && cy <= (window.innerHeight || 900);
+		const inVp = r.width > 0 && r.height > 0 && cx >= 0 && cy >= 0 && cx <= vw && cy <= vh;
 		const hit = inVp ? document.elementFromPoint(cx, cy) : null;
 		const hitSelf = Boolean(hit && (hit === chosen || chosen.contains(hit) || hit.contains(chosen)));
 		if (!inVp || !hitSelf) {
@@ -2572,9 +2586,9 @@ func (m *codexAutomationManager) driveLoginLoop(
 			}
 		}
 
-		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 6 && !st.HasPassword && st.ErrorText == "" &&
-			((!emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 700*time.Millisecond) ||
-				(emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 2500*time.Millisecond)))) {
+		if st.HasEmail && (!emailSubmitted || (emailSubmitAttempts < 5 && !st.HasPassword && st.ErrorText == "" &&
+			((!emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 1500*time.Millisecond) ||
+				(emailSubmitSawSpinner && time.Since(lastEmailSubmitAt) >= 2800*time.Millisecond)))) {
 			// On cold SSR load of auth.openai.com/log-in, wait briefly (up to 600ms) for
 			// document.readyState === 'complete' so React hydration binds input/submit handlers
 			// before our first fill+click.
@@ -2609,12 +2623,6 @@ func (m *codexAutomationManager) driveLoginLoop(
 			if err != nil || !ok {
 				goto loopSleep
 			}
-			if !emailFilled {
-				emailFilled = true
-				job.addLog(acc.Email, "已填写邮箱，等待提交继续")
-			} else if emailSubmitted {
-				job.addLog(acc.Email, fmt.Sprintf("邮箱页仍未跳转，重试点击「继续」（第 %d 次）", emailSubmitAttempts+1))
-			}
 			if !st.HasPassword {
 				clicked, _ := cdpClickButton(ctx, sess, []string{"continue", "继续", "next", "下一步"}, []string{`button[type="submit"]`, `input[type="submit"]`})
 				if !clicked {
@@ -2626,19 +2634,42 @@ func (m *codexAutomationManager) driveLoginLoop(
 						continue
 					}
 				}
+				if !emailFilled {
+					emailFilled = true
+					job.addLog(acc.Email, "已填写邮箱并点击继续")
+				} else if emailSubmitted {
+					job.addLog(acc.Email, fmt.Sprintf("邮箱页仍未跳转，重试点击「继续」（第 %d 次）", emailSubmitAttempts+1))
+				}
 				emailSubmitted = true
 				emailSubmitAttempts++
 				lastEmailSubmitAt = time.Now()
-				if emailSubmitAttempts >= 3 && !emailSubmitSawSpinner {
-					_ = sess.DispatchKeyInput(ctx, "Enter", "")
-				}
+				// Verify after 140ms whether the click was absorbed by an un-focused window or hydration race
+				// (email input still focused & button still enabled/un-busy); if so, trigger Enter immediately
+				// so Attempt 1 submits cleanly without waiting for a retry cycle.
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
-				case <-time.After(220 * time.Millisecond):
-					continue
+				case <-time.After(140 * time.Millisecond):
 				}
+				var stillIdle bool
+				_ = sess.EvalJSON(ctx, `(() => {
+					const ae = document.activeElement;
+					if (!ae || ae.tagName !== 'INPUT') return false;
+					const form = ae.closest('form');
+					if (!form) return false;
+					const btn = Array.from(form.querySelectorAll('button, input[type="submit"]')).find(b => String(b.type || '').toLowerCase() === 'submit');
+					if (!btn || btn.disabled || String(btn.getAttribute('aria-busy') || '').toLowerCase() === 'true' || String(btn.getAttribute('data-loading') || '').toLowerCase() === 'true') return false;
+					return ((btn.innerText || btn.value || '').trim() !== '');
+				})()`, &stillIdle)
+				if stillIdle {
+					_ = sess.DispatchKeyInput(ctx, "Enter", "")
+				}
+				continue
 			} else {
+				if !emailFilled {
+					emailFilled = true
+					job.addLog(acc.Email, "已填写邮箱")
+				}
 				emailSubmitted = true
 				emailSubmitAttempts++
 				lastEmailSubmitAt = time.Now()
