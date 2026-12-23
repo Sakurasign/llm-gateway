@@ -483,7 +483,7 @@ func waitForCDPPageTarget(ctx context.Context, port int) (string, error) {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(80 * time.Millisecond):
 		}
 	}
 	return "", errors.New("等待本地浏览器 DevTools 端口超时")
@@ -787,8 +787,9 @@ func (s *cdpSession) DispatchKeyInput(ctx context.Context, key, text string) err
 }
 
 // SetPreserveWindow prevents Close() from killing a visible (non-headless) Chromium window
-// or deleting its profile directory. Armed right before removing an account's old 2FA and cleared
-// only after the new 2FA is independently verified, so disposable-email accounts are never stranded.
+// or deleting its profile directory. Armed during 2FA rotation so visible desktop windows
+// remain open both on failure (anti-lockout) and after verification (for manual inspection/closing),
+// while headless and Docker virtual-display sessions still clean up cleanly.
 func (s *cdpSession) SetPreserveWindow(preserve bool) {
 	if s == nil {
 		return

@@ -34,7 +34,7 @@ func defaultCodexAutomationEndpoints() codexAutomationEndpoints {
 		AuthorizeURL:       codexAuthorizeURL,
 		TokenURL:           codexTokenURL,
 		ChatGPTLoginURL:    "https://chatgpt.com/auth/login",
-		ChatGPTSecurityURL: "https://chatgpt.com/#settings/Security",
+		ChatGPTSecurityURL: "https://chatgpt.com/settings/security",
 		CallbackPort:       1455,
 	}
 }
@@ -2318,7 +2318,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(900 * time.Millisecond):
+			case <-time.After(300 * time.Millisecond):
 				continue
 			}
 		}
@@ -2349,7 +2349,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(180 * time.Millisecond):
 					continue
 				}
 			}
@@ -2365,7 +2365,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(200 * time.Millisecond):
 				continue
 			}
 		}
@@ -2394,7 +2394,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(500 * time.Millisecond):
+			case <-time.After(180 * time.Millisecond):
 				continue
 			}
 		}
@@ -2406,7 +2406,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(900 * time.Millisecond):
+			case <-time.After(250 * time.Millisecond):
 				continue
 			}
 		}
@@ -2550,7 +2550,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 					select {
 					case <-ctx.Done():
 						return "", ctx.Err()
-					case <-time.After(500 * time.Millisecond):
+					case <-time.After(180 * time.Millisecond):
 						continue
 					}
 				}
@@ -2640,7 +2640,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(450 * time.Millisecond):
+			case <-time.After(200 * time.Millisecond):
 				continue
 			}
 		}
@@ -2650,7 +2650,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 		case <-ctx.Done():
 			job.setAwaitingInput(false)
 			return "", ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
 }
@@ -2665,6 +2665,8 @@ type mfaPageState struct {
 	HasHumanChallenge   bool   `json:"hasHumanChallenge"`
 	HasMFASwitch        bool   `json:"hasMFASwitch"`
 	MFASwitchOn         bool   `json:"mfaSwitchOn"`
+	MFASwitchInView     bool   `json:"mfaSwitchInView"`
+	HasSecurityRecs     bool   `json:"hasSecurityRecs"`
 	HasSecurityTab      bool   `json:"hasSecurityTab"`
 	HasSettingsMenuItem bool   `json:"hasSettingsMenuItem"`
 	HasProfileButton    bool   `json:"hasProfileButton"`
@@ -2687,11 +2689,35 @@ type mfaPageState struct {
 const jsMFAContextHelper = `
   const isVisible = el => {
     if (!el) return false;
+    if (String(el.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return false;
     const st = window.getComputedStyle(el);
     if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+    if (st.clip === 'rect(0px, 0px, 0px, 0px)' || st.clipPath === 'inset(50%)') return false;
     const r = el.getBoundingClientRect();
+    if (r.width <= 1 && r.height <= 1) return false;
     return r.width > 0 && r.height > 0;
   };
+  const isInViewport = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    if (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw) return false;
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const st = window.getComputedStyle(cur);
+      if (st && (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'hidden' || st.overflowY === 'clip')) {
+        const cr = cur.getBoundingClientRect();
+        if (cr.height > 0 && (r.top < cr.top - 2 || r.bottom > cr.bottom + 2)) {
+          return false;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+  const isElementDisabled = el => !el || Boolean(el.disabled) || String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
   const txtOf = el => ((el.innerText || el.getAttribute('aria-label') || '')).trim();
   const mfaKeywordRe = /multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证|身份验证器|验证器应用/i;
   const mfaTestIdRe = /mfa|2fa|totp|two-?factor|multi-?factor|authenticator/i;
@@ -2815,9 +2841,9 @@ const jsMFAContextHelper = `
       trPositive = true;
     }
 
-    // Phase 1E: Immediate label-bearing container veto (allows up to 4 hops for switch wrappers).
+    // Phase 1E: Immediate label-bearing container veto (allows up to 6 hops for switch wrappers).
     let immediateRow = btn.parentElement;
-    for (let hop = 0; immediateRow && immediateRow !== document.body && immediateRow !== document.documentElement && hop < 4; hop++) {
+    for (let hop = 0; immediateRow && immediateRow !== document.body && immediateRow !== document.documentElement && hop < 6; hop++) {
       const tag = String(immediateRow.tagName || '').toUpperCase();
       const role = String(immediateRow.getAttribute('role') || '').toLowerCase();
       if (multiItemContainerTags.has(tag) || multiItemRoles.has(role)) {
@@ -2866,13 +2892,26 @@ const jsMFAContextHelper = `
     }
     return rText.length <= 240 && mfaKeywordRe.test(rText);
   };
+
+  const findMFASwitch = () => {
+    const roleSwitches = Array.from(document.querySelectorAll('[role="switch"]')).filter(isVisible);
+    const hitRole = roleSwitches.find(sw => isInMFAContext(sw, false));
+    if (hitRole) return hitRole;
+    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]')).filter(isVisible);
+    return checkboxes.find(sw => isInMFAContext(sw, false)) || null;
+  };
 `
 
 const jsInspectMFAPage = `(() => {
 ` + jsMFAContextHelper + `
   const bodyText = (document.body ? document.body.innerText : '') || '';
   const lower = bodyText.toLowerCase();
+  const lowerTitle = String(document.title || '').toLowerCase();
   const url = String(window.location.href || '');
+  const isAuthErrorPage =
+    lowerTitle.includes('authentication error') ||
+    lower.includes('authentication error') ||
+    lower.includes('copy diagnostics');
 
   const visibleChallengeEl = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="arkoselabs"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')).find(isVisible);
   const hasHumanChallenge = Boolean(
@@ -2891,10 +2930,10 @@ const jsInspectMFAPage = `(() => {
   );
 
   const buttons = Array.from(document.querySelectorAll('button, [role="button"], a')).filter(isVisible);
-  const switches = Array.from(document.querySelectorAll('[role="switch"], input[type="checkbox"]')).filter(isVisible);
-  const mfaSwitch = isSecuritySubView ? null : (switches.find(sw => isInMFAContext(sw, false)) || null);
+  const mfaSwitch = isSecuritySubView ? null : findMFASwitch();
   const hasMFASwitch = Boolean(mfaSwitch);
   const mfaSwitchOn = hasMFASwitch ? isSwitchOn(mfaSwitch) : false;
+  const hasSecurityRecs = /安全建议|添加通行密钥|启用短信验证作为备用方式|security\s+recommendations?|recommended\s+actions?|security\s+tips/i.test(bodyText);
 
   const securityHeadingRe = /^(security|安全|安全设置|账号安全与登录|账户安全与登录|安全与登录|security\s*&\s*login)$|multi-?factor|two-?factor|authenticator|2fa|mfa|两步验证|多因素|多重验证|账号安全|账户安全/i;
   const hasVisibleSecurityPanel = Array.from(document.querySelectorAll('[data-testid*="security" i], [data-testid*="mfa" i], [data-testid*="2fa" i]')).some(isVisible);
@@ -2916,7 +2955,7 @@ const jsInspectMFAPage = `(() => {
   const activeDialogLower = activeDialogText.toLowerCase();
   const activeDialogButtons = activeDialog ? Array.from(activeDialog.querySelectorAll('button, [role="button"], [role="tab"], a')).filter(isVisible) : [];
 
-  const hasTextDisableButton = buttons.some(b => {
+  const textDisableButton = buttons.find(b => {
     if (b.getAttribute('role') === 'switch') return false;
     if (!isInMFAContext(b, true)) return false;
     const raw = txtOf(b);
@@ -2927,9 +2966,10 @@ const jsInspectMFAPage = `(() => {
       t.includes('disable two-factor') || t.includes('disable multi-factor') || t.includes('remove authenticator') ||
       raw.includes('关闭两步验证') || raw.includes('删除两步验证') || raw.includes('移除验证器') || raw.includes('删除验证器') ||
       raw === '关闭' || raw === '停用' || raw === '删除' || raw === '移除' || raw === '解绑';
-  });
+  }) || null;
+  const hasTextDisableButton = Boolean(textDisableButton);
 
-  const hasTextEnableButton = buttons.some(b => {
+  const textEnableButton = buttons.find(b => {
     if (b.getAttribute('role') === 'switch') return false;
     if (!isInMFAContext(b, false)) return false;
     const raw = txtOf(b);
@@ -2940,7 +2980,11 @@ const jsInspectMFAPage = `(() => {
       t.includes('add authenticator') || t.includes('set up authenticator') ||
       raw.includes('开启两步验证') || raw.includes('添加验证器') || raw.includes('重新添加') || raw.includes('设置两步验证') ||
       raw === '开启' || raw === '启用' || raw === '添加' || raw === '设置';
-  });
+  }) || null;
+  const hasTextEnableButton = Boolean(textEnableButton);
+
+  const mfaPrimaryControl = mfaSwitch || textDisableButton || textEnableButton || null;
+  const mfaSwitchInView = Boolean(mfaPrimaryControl && isInViewport(mfaPrimaryControl));
 
   const hasDisableButton = !isSecuritySubView && ((hasMFASwitch && mfaSwitchOn) || hasTextDisableButton);
   const hasEnableButton = !isSecuritySubView && ((hasMFASwitch && !mfaSwitchOn) || hasTextEnableButton);
@@ -3177,6 +3221,8 @@ const jsInspectMFAPage = `(() => {
     hasHumanChallenge,
     hasMFASwitch,
     mfaSwitchOn,
+    mfaSwitchInView,
+    hasSecurityRecs,
     hasSecurityTab,
     hasSettingsMenuItem,
     hasProfileButton,
@@ -3204,10 +3250,9 @@ func cdpToggleMFASwitch(ctx context.Context, sess *cdpSession, expectCurrentlyOn
 	}
 	js := `(() => {` + jsMFAContextHelper + `
 		const expectOn = ` + wantOn + `;
-		const switches = Array.from(document.querySelectorAll('[role="switch"], input[type="checkbox"]')).filter(isVisible);
-		const target = switches.find(sw => isInMFAContext(sw, false) && isSwitchOn(sw) === expectOn);
-		if (!target) return false;
-		target.scrollIntoView({ block: 'center', inline: 'center' });
+		const target = findMFASwitch();
+		if (!target || isSwitchOn(target) !== expectOn || isElementDisabled(target)) return false;
+		target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
 		if (typeof target.focus === 'function') target.focus();
 		target.click();
 		return true;
@@ -3215,6 +3260,75 @@ func cdpToggleMFASwitch(ctx context.Context, sess *cdpSession, expectCurrentlyOn
 	var clicked bool
 	err := sess.EvalJSON(ctx, js, &clicked)
 	return clicked, err
+}
+
+// cdpScrollSecurityPageToMFA scrolls the ChatGPT Security settings page/container directly to the
+// Multi-factor authentication (MFA) / Authenticator app section when top banners like "安全建议"
+// push the 2FA switch below the fold, or incrementally scrolls the main settings pane when MFA
+// controls are not yet mounted in view.
+func cdpScrollSecurityPageToMFA(ctx context.Context, sess *cdpSession) (string, error) {
+	js := `(() => {` + jsMFAContextHelper + `
+		// 1. If the MFA switch already exists in DOM, center it immediately.
+		const sw = findMFASwitch();
+		if (sw) {
+			sw.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+			return 'scrolled_to_switch';
+		}
+
+		// 2. Otherwise look for the MFA / Authenticator section heading or row text and scroll it into view.
+		const mfaSectionRe = /^(多因素身份验证|两步验证|双重验证|身份验证器应用|multi-?factor authentication|two-?factor authentication|authenticator app)/i;
+		const headings = Array.from(document.querySelectorAll('h1, h2, h3, h4, [role="heading"], section, div, span, p')).filter(isVisible);
+		for (const el of headings) {
+			if (el.children && el.children.length > 3) continue;
+			const t = (el.innerText || '').trim();
+			if (!t || t.length > 80) continue;
+			if (nonTotpMethodRe.test(t)) continue;
+			if (mfaSectionRe.test(t)) {
+				el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+				return 'scrolled_to_heading';
+			}
+		}
+
+		// 3. Fallback: scroll the main right-hand settings container (or page scrollingElement) down by ~75% viewport.
+		const scrollTargets = [];
+		const seen = new Set();
+		const pushTarget = el => {
+			if (!el || seen.has(el)) return;
+			if (el.scrollHeight <= el.clientHeight + 24) return;
+			const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+			// Skip left navigation sidebar (narrow column on the left).
+			if (el !== document.scrollingElement && el !== document.documentElement && el !== document.body && r && r.right <= 320) {
+				return;
+			}
+			seen.add(el);
+			scrollTargets.push(el);
+		};
+		const candidates = Array.from(document.querySelectorAll('main, [role="main"], [role="dialog"], [data-testid*="security" i], [data-testid*="settings" i], div, section')).filter(el => {
+			if (!isVisible(el)) return false;
+			if (el.scrollHeight <= el.clientHeight + 24) return false;
+			const st = window.getComputedStyle(el);
+			return st && (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay');
+		});
+		candidates.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight));
+		for (const el of candidates) pushTarget(el);
+		pushTarget(document.scrollingElement || document.documentElement);
+
+		let moved = false;
+		for (const el of scrollTargets) {
+			const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+			if (el.scrollTop + 4 < maxTop) {
+				const step = Math.max(360, Math.floor((el.clientHeight || window.innerHeight || 600) * 0.75));
+				const nextTop = Math.min(maxTop, el.scrollTop + step);
+				el.scrollTop = nextTop;
+				moved = true;
+				break;
+			}
+		}
+		return moved ? 'scrolled_down' : 'at_bottom';
+	})()`
+	var result string
+	err := sess.EvalJSON(ctx, js, &result)
+	return result, err
 }
 
 // cdpClickMFAActionButton strictly clicks ONLY a button that passes isInMFAContext (Authenticator / 2FA row),
@@ -3247,8 +3361,8 @@ func cdpClickMFAActionButton(ctx context.Context, sess *cdpSession, enableMode b
 				raw.includes('关闭两步验证') || raw.includes('删除两步验证') || raw.includes('移除验证器') || raw.includes('删除验证器') ||
 				raw === '关闭' || raw === '停用' || raw === '删除' || raw === '移除' || raw === '解绑';
 		});
-		if (!target) return false;
-		target.scrollIntoView({ block: 'center', inline: 'center' });
+		if (!target || isElementDisabled(target)) return false;
+		target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
 		if (typeof target.focus === 'function') target.focus();
 		target.click();
 		return true;
@@ -3696,7 +3810,7 @@ func (m *codexAutomationManager) runExtractAndRotateSingle(
 		return fmt.Errorf("已提取配置并导入网关，但新窗口登录 ChatGPT 失败: %w", err)
 	}
 	job.setAccountState(idx, "running", "已登录 ChatGPT，正在进入安全设置换绑 2FA", "", "running", "")
-	job.addLog(acc.Email, "新窗口已登录 ChatGPT，正在进入安全设置（#settings/Security）更换 2FA")
+	job.addLog(acc.Email, "新窗口已登录 ChatGPT，正在直达安全设置（/settings/security）更换 2FA")
 	if err := mfaSess.Navigate(ctx, ep.ChatGPTSecurityURL); err != nil {
 		return fmt.Errorf("已提取配置并导入网关，但打开安全设置失败: %w", err)
 	}
@@ -3876,11 +3990,15 @@ func (m *codexAutomationManager) driveMFARotation(
 	oldSecret string,
 ) (retSecret string, retRecovery string, retErr error) {
 	disableClicked := false
+	disableAttempts := 0
+	lastDisableAttemptAt := time.Time{}
 	confirmDisableAttempts := 0
 	lastConfirmDisableAt := time.Time{}
 	oldDisabledConfirmed := false
 	enableAttempts := 0
 	lastEnableAttemptAt := time.Time{}
+	mfaScrollAttempts := 0
+	lastMFAScrollAt := time.Time{}
 	enrollIntroClicked := false
 	enrollNextClicked := false
 	revealAttempts := 0
@@ -3902,6 +4020,8 @@ func (m *codexAutomationManager) driveMFARotation(
 	popupDismissCount := 0
 	hashRetryCount := 0
 	loginSyncAttempts := 0
+	evalErrStreak := 0
+	lastEvalErrLogAt := time.Time{}
 	preserveLogged := false
 
 	armWindowPreserve := func() {
@@ -3912,13 +4032,18 @@ func (m *codexAutomationManager) driveMFARotation(
 		if !preserveLogged {
 			preserveLogged = true
 			if sess.PreservesWindow() {
-				job.addLog(acc.Email, "已开启防锁号保护：移除旧 2FA 后在新 2FA 确认生效前，即使中途出错或取消也绝不关闭已登录浏览器窗口")
+				job.addLog(acc.Email, "已开启防锁号与窗口保留保护：换绑全程及确认新 2FA 生效后均默认保留已登录浏览器窗口，供您手动核验后关闭")
 			}
 		}
 	}
+	// Always keep visible (non-headless) 2FA windows open by default so the user can inspect
+	// the refreshed Security page and close the window manually.
+	armWindowPreserve()
 	defer func() {
 		if retErr == nil {
-			sess.SetPreserveWindow(false)
+			if sess != nil && sess.PreservesWindow() {
+				job.addLog(acc.Email, "【2FA 换绑复查已通过】已刷新安全页确认「身份验证器应用」处于开启状态且新密钥生码校验通过；浏览器窗口已默认保留，确认无误后请手动关闭")
+			}
 			return
 		}
 		if sess != nil && sess.PreservesWindow() {
@@ -3955,6 +4080,11 @@ func (m *codexAutomationManager) driveMFARotation(
 			evalCancel()
 		}
 		if evalErr != nil {
+			evalErrStreak++
+			if evalErrStreak >= 4 && (lastEvalErrLogAt.IsZero() || time.Since(lastEvalErrLogAt) >= 5*time.Second) {
+				lastEvalErrLogAt = time.Now()
+				job.addLog(acc.Email, "安全设置页状态检测暂时异常，正在重试: "+sanitizeUpstreamMessage(evalErr.Error(), acc.Password, oldSecret, newSecret))
+			}
 			if verifyingFinalState && time.Now().After(recheckDeadline) {
 				return "", "", recheckTimeoutErr()
 			}
@@ -3973,6 +4103,7 @@ func (m *codexAutomationManager) driveMFARotation(
 				continue
 			}
 		}
+		evalErrStreak = 0
 
 		if st.URL != "" && st.URL != "about:blank" && !isTrustedAutomationURL(st.URL, ep) {
 			return "", "", errors.New("安全设置页跳转到非受信来源，已中止 2FA 换绑")
@@ -4039,8 +4170,45 @@ func (m *codexAutomationManager) driveMFARotation(
 				isTrustedAutomationURL(st.URL, ep) && matchesSecurityEndpoint(st.URL, ep.ChatGPTSecurityURL) &&
 				st.ReadyState == "complete"
 			if freshDoc {
-				if st.IsSecurityPage && st.HasDisableButton && !st.HasEnableButton && !st.HasCodeInput && st.ErrorText == "" {
-					return newSecret, capturedRecovery, nil
+				mfaConfirmedOn := st.IsSecurityPage && st.HasDisableButton && !st.HasEnableButton &&
+					!st.HasCodeInput && !st.HasEnrollModal && st.ErrorText == "" &&
+					(!st.HasMFASwitch || st.MFASwitchOn)
+				if mfaConfirmedOn {
+					// Scroll the freshly reloaded Security page straight to the ON MFA switch so both
+					// automated second-pass confirmation and the user's own eyes see it clearly.
+					_, _ = cdpScrollSecurityPageToMFA(ctx, sess)
+					select {
+					case <-ctx.Done():
+						return "", "", ctx.Err()
+					case <-time.After(120 * time.Millisecond):
+					}
+					var confirmSt mfaPageState
+					confirmCtx, confirmCancel := context.WithDeadline(ctx, recheckDeadline)
+					confirmErr := sess.EvalJSON(confirmCtx, jsInspectMFAPage, &confirmSt)
+					confirmCancel()
+					if confirmErr != nil {
+						continue
+					}
+					if confirmSt.ErrorText != "" {
+						return "", "", fmt.Errorf("复查安全设置时页面出现错误：%s", sanitizeUpstreamMessage(confirmSt.ErrorText, acc.Password, oldSecret, newSecret))
+					}
+					if !(confirmSt.IsSecurityPage && confirmSt.HasDisableButton && !confirmSt.HasEnableButton && (!confirmSt.HasMFASwitch || confirmSt.MFASwitchOn)) {
+						continue
+					}
+					// Final cryptographic self-check on the returned 2FA secret before declaring success.
+					normSecret, normErr := NormalizeTOTPSecret(newSecret)
+					if normErr != nil || normSecret == "" || !base32TokenRE.MatchString(normSecret) {
+						return "", "", errors.New("新 2FA 密钥格式校验未通过，未报告成功，请在保留的浏览器窗口中核查")
+					}
+					if oldSecret != "" && normSecret == oldSecret {
+						return "", "", errors.New("提取到的新 2FA 密钥与旧密钥相同，未报告成功，请在保留的浏览器窗口中核查")
+					}
+					liveCode, codeErr := totp.GenerateCode(normSecret, time.Now())
+					if codeErr != nil || len(liveCode) != 6 || !totp.Validate(liveCode, normSecret) {
+						return "", "", errors.New("新 2FA 密钥实时生成 6 位动态验证码自检失败，未报告成功，请在保留的浏览器窗口中核查")
+					}
+					job.addLog(acc.Email, "独立复查通过：已全新加载安全页确认「身份验证器应用」开关为开启状态，且后端返回的 2FA 密钥通过实时 6 位 TOTP 校验")
+					return normSecret, capturedRecovery, nil
 				}
 				if st.IsSecurityPage && st.HasEnableButton && !st.HasDisableButton {
 					if oldDisabledConfirmed {
@@ -4048,28 +4216,33 @@ func (m *codexAutomationManager) driveMFARotation(
 					}
 					return "", "", errors.New("复查安全设置显示新 2FA 未生效，未报告成功")
 				}
+				if st.IsSecurityPage && !st.HasDisableButton && !st.HasEnableButton && !st.HasCodeInput && !st.HasEnrollModal &&
+					(lastMFAScrollAt.IsZero() || time.Since(lastMFAScrollAt) >= 250*time.Millisecond) {
+					lastMFAScrollAt = time.Now()
+					_, _ = cdpScrollSecurityPageToMFA(ctx, sess)
+				}
 			}
 			// If ChatGPT reloaded onto the main workspace or another Settings tab during final recheck,
 			// immediately dismiss popups and click Avatar -> Settings -> Security so the fresh Security page loads.
 			if st.StaleMarker == "" && st.URL != "" && st.URL != "about:blank" && isTrustedAutomationURL(st.URL, ep) && st.ReadyState == "complete" && !st.IsSecurityPage {
-				if popupDismissCount < 16 && (lastPopupDismissAt.IsZero() || time.Since(lastPopupDismissAt) > 200*time.Millisecond) {
+				if popupDismissCount < 16 && (lastPopupDismissAt.IsZero() || time.Since(lastPopupDismissAt) > 150*time.Millisecond) {
 					if dismissedLabel, dErr := cdpDismissChatGPTPopups(ctx, sess); dErr == nil && dismissedLabel != "" {
 						popupDismissCount++
 						lastPopupDismissAt = time.Now()
 					}
 				}
-				if st.HasSecurityTab && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 800*time.Millisecond) {
+				if st.HasSecurityTab && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 600*time.Millisecond) {
 					lastSecurityTabClickAt = time.Now()
 					_, _ = cdpClickMenuOrTab(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"})
-				} else if st.HasSettingsMenuItem && (lastSettingsMenuClickAt.IsZero() || time.Since(lastSettingsMenuClickAt) > 800*time.Millisecond) {
+				} else if st.HasSettingsMenuItem && (lastSettingsMenuClickAt.IsZero() || time.Since(lastSettingsMenuClickAt) > 600*time.Millisecond) {
 					lastSettingsMenuClickAt = time.Now()
 					_, _ = cdpClickMenuOrTab(ctx, sess, []string{"设置", "settings"})
-				} else if st.HasProfileButton && (lastProfileClickAt.IsZero() || time.Since(lastProfileClickAt) > 1000*time.Millisecond) {
+				} else if st.HasProfileButton && (lastProfileClickAt.IsZero() || time.Since(lastProfileClickAt) > 800*time.Millisecond) {
 					lastProfileClickAt = time.Now()
 					_, _ = cdpClickSidebarProfileButton(ctx, sess)
 				}
 			}
-			waitDur := 250 * time.Millisecond
+			waitDur := 120 * time.Millisecond
 			if rem := time.Until(recheckDeadline); rem <= 0 {
 				return "", "", recheckTimeoutErr()
 			} else if rem < waitDur {
@@ -4106,7 +4279,7 @@ func (m *codexAutomationManager) driveMFARotation(
 					select {
 					case <-ctx.Done():
 						return "", "", ctx.Err()
-					case <-time.After(600 * time.Millisecond):
+					case <-time.After(200 * time.Millisecond):
 					}
 				}
 				// Force document teardown via about:blank + stale-window marker so neither same-document
@@ -4132,7 +4305,7 @@ func (m *codexAutomationManager) driveMFARotation(
 					select {
 					case <-ctx.Done():
 						return "", "", ctx.Err()
-					case <-time.After(150 * time.Millisecond):
+					case <-time.After(60 * time.Millisecond):
 					}
 				}
 				if !blankReached {
@@ -4153,7 +4326,7 @@ func (m *codexAutomationManager) driveMFARotation(
 					}
 					return "", "", fmt.Errorf("无法复查安全设置以确认新 2FA 生效: %w", navErr)
 				}
-				waitDur := 400 * time.Millisecond
+				waitDur := 150 * time.Millisecond
 				if rem := time.Until(recheckDeadline); rem <= 0 {
 					return "", "", recheckTimeoutErr()
 				} else if rem < waitDur {
@@ -4178,7 +4351,7 @@ func (m *codexAutomationManager) driveMFARotation(
 				return "", "", fmt.Errorf("同步登录 ChatGPT 失败: %w", err)
 			}
 			job.setAccountState(idx, "running", "登录完成，进入安全设置换绑 2FA", "", "running", "")
-			job.addLog(acc.Email, "ChatGPT 登录已完成，正在进入安全设置（#settings/Security）")
+			job.addLog(acc.Email, "ChatGPT 登录已完成，正在直达安全设置（/settings/security）")
 			if err := sess.Navigate(ctx, ep.ChatGPTSecurityURL); err != nil {
 				return "", "", fmt.Errorf("登录后打开安全设置失败: %w", err)
 			}
@@ -4191,14 +4364,14 @@ func (m *codexAutomationManager) driveMFARotation(
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(400 * time.Millisecond):
+			case <-time.After(180 * time.Millisecond):
 				continue
 			}
 		}
 
 		// Step 0: Immediately dismiss any new-account onboarding / welcome / promo / cookie popups on entry,
-		// then directly enter Settings -> Security (via bottom-left profile avatar if #settings/Security did not auto-open).
-		if st.IsSecuritySubView && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 800*time.Millisecond) {
+		// then directly enter Settings -> Security (via bottom-left profile avatar if /settings/security did not auto-open).
+		if st.IsSecuritySubView && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 600*time.Millisecond) {
 			lastSecurityTabClickAt = time.Now()
 			job.addLog(acc.Email, "检测到进入安全子页面（如活动会话），正在返回「账户安全与登录」主页")
 			clickedBack, _ := cdpClickMenuOrTab(ctx, sess, []string{"返回", "back", "账户安全与登录", "账号安全与登录", "安全与登录", "security & login", "security"})
@@ -4208,12 +4381,12 @@ func (m *codexAutomationManager) driveMFARotation(
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(350 * time.Millisecond):
+			case <-time.After(180 * time.Millisecond):
 				continue
 			}
 		}
 		if !st.IsSecurityPage && !st.HasDisableButton && !st.HasEnableButton && !st.HasCodeInput && !st.HasEnrollModal && !disableClicked && enableAttempts == 0 {
-			if popupDismissCount < 16 && (lastPopupDismissAt.IsZero() || time.Since(lastPopupDismissAt) > 200*time.Millisecond) {
+			if popupDismissCount < 16 && (lastPopupDismissAt.IsZero() || time.Since(lastPopupDismissAt) > 150*time.Millisecond) {
 				if dismissedLabel, dErr := cdpDismissChatGPTPopups(ctx, sess); dErr == nil && dismissedLabel != "" {
 					popupDismissCount++
 					lastPopupDismissAt = time.Now()
@@ -4221,76 +4394,121 @@ func (m *codexAutomationManager) driveMFARotation(
 					select {
 					case <-ctx.Done():
 						return "", "", ctx.Err()
-					case <-time.After(180 * time.Millisecond):
+					case <-time.After(100 * time.Millisecond):
 						continue
 					}
 				}
 			}
-			if st.HasSecurityTab && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 800*time.Millisecond) {
+			if st.HasSecurityTab && (lastSecurityTabClickAt.IsZero() || time.Since(lastSecurityTabClickAt) > 600*time.Millisecond) {
 				lastSecurityTabClickAt = time.Now()
 				job.addLog(acc.Email, "正在切换到「安全与登录」设置页")
 				_, _ = cdpClickMenuOrTab(ctx, sess, []string{"账号安全与登录", "账户安全与登录", "安全与登录", "security & login", "security", "安全设置", "安全"})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(250 * time.Millisecond):
+				case <-time.After(120 * time.Millisecond):
 					continue
 				}
 			}
-			if st.HasSettingsMenuItem && (lastSettingsMenuClickAt.IsZero() || time.Since(lastSettingsMenuClickAt) > 800*time.Millisecond) {
+			if st.HasSettingsMenuItem && (lastSettingsMenuClickAt.IsZero() || time.Since(lastSettingsMenuClickAt) > 600*time.Millisecond) {
 				lastSettingsMenuClickAt = time.Now()
 				job.addLog(acc.Email, "正在点击「设置」")
 				_, _ = cdpClickMenuOrTab(ctx, sess, []string{"设置", "settings"})
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(250 * time.Millisecond):
+				case <-time.After(120 * time.Millisecond):
 					continue
 				}
 			}
-			if st.HasProfileButton && time.Since(loopStartedAt) >= 250*time.Millisecond && (lastProfileClickAt.IsZero() || time.Since(lastProfileClickAt) > 1000*time.Millisecond) {
+			if st.HasProfileButton && time.Since(loopStartedAt) >= 150*time.Millisecond && (lastProfileClickAt.IsZero() || time.Since(lastProfileClickAt) > 800*time.Millisecond) {
 				lastProfileClickAt = time.Now()
 				job.addLog(acc.Email, "正在点击左下角账号头像进入「设置」")
 				_, _ = cdpClickSidebarProfileButton(ctx, sess)
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(250 * time.Millisecond):
+				case <-time.After(120 * time.Millisecond):
 					continue
 				}
 			}
-			// Only fall back to #settings/Security hash retry when neither Settings nor sidebar profile button is mounted yet.
-			if !st.HasProfileButton && !st.HasSecurityTab && !st.HasSettingsMenuItem && hashRetryCount < 2 && time.Since(loopStartedAt) > 1200*time.Millisecond && (lastHashRetryAt.IsZero() || time.Since(lastHashRetryAt) > 1500*time.Millisecond) {
+			// Only fall back to navigating to ChatGPTSecurityURL when neither Settings nor sidebar profile button is mounted yet.
+			if !st.HasProfileButton && !st.HasSecurityTab && !st.HasSettingsMenuItem && hashRetryCount < 2 && time.Since(loopStartedAt) > 1000*time.Millisecond && (lastHashRetryAt.IsZero() || time.Since(lastHashRetryAt) > 1200*time.Millisecond) {
 				hashRetryCount++
 				lastHashRetryAt = time.Now()
-				job.addLog(acc.Email, "正在重新定位到安全设置页（#settings/Security）")
-				_ = sess.EvalJSON(ctx, `(() => { if (location.hash !== '#settings/Security') { location.hash = '#settings/Security'; } return true; })()`, nil)
+				job.addLog(acc.Email, "正在重新定位到安全设置页（/settings/security）")
+				if !matchesSecurityEndpoint(st.URL, ep.ChatGPTSecurityURL) {
+					_ = sess.Navigate(ctx, ep.ChatGPTSecurityURL)
+				} else {
+					_ = sess.EvalJSON(ctx, `(() => { if (location.hash !== '#settings/Security') { location.hash = '#settings/Security'; } return true; })()`, nil)
+				}
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(350 * time.Millisecond):
+				case <-time.After(220 * time.Millisecond):
 					continue
 				}
 			}
 		}
 
-		// Step A: If old MFA is enabled, toggle Authenticator app switch OFF (or click Disable/Remove) on the same page.
-		if st.HasDisableButton && !disableClicked && !st.HasConfirmDisable && newSecret == "" && !newCodeSubmitted {
-			disableClicked = true
-			armWindowPreserve()
-			job.setAccountState(idx, "running", "关闭旧的 Authenticator app 开关", "", "running", "")
-			if st.HasMFASwitch && st.MFASwitchOn {
-				job.addLog(acc.Email, "检测到 Authenticator app 已开启，正在关闭开关以移除旧验证器")
-				_, _ = cdpToggleMFASwitch(ctx, sess, true)
-			} else {
-				job.addLog(acc.Email, "检测到已开启 2FA，正在当前安全页直接删除旧验证器（不退出页面）")
-				_, _ = cdpClickMFAActionButton(ctx, sess, false)
+		// Step 0.5: On ChatGPT's /settings/security page, top cards like "安全建议" (Security recommendations)
+		// often push "多因素身份验证 (MFA)" / "身份验证器应用" below the initial viewport.
+		// Automatically scroll down to reveal and center the MFA toggle BEFORE attempting to click it.
+		if st.IsSecurityPage && !st.HasEnrollModal && !st.HasConfirmDisable && !st.HasCodeInput && newSecret == "" && !newCodeSubmitted {
+			needScrollReveal := !st.HasMFASwitch && !st.HasDisableButton && !st.HasEnableButton
+			needScrollIntoView := (st.HasMFASwitch || st.HasDisableButton || st.HasEnableButton) && !st.MFASwitchInView
+			if (needScrollReveal || needScrollIntoView) && mfaScrollAttempts < 10 && (lastMFAScrollAt.IsZero() || time.Since(lastMFAScrollAt) >= 220*time.Millisecond) {
+				mfaScrollAttempts++
+				lastMFAScrollAt = time.Now()
+				scrollRes, scrollErr := cdpScrollSecurityPageToMFA(ctx, sess)
+				if scrollErr == nil && scrollRes != "" && scrollRes != "at_bottom" {
+					if mfaScrollAttempts == 1 {
+						if st.HasSecurityRecs {
+							job.addLog(acc.Email, "检测到安全页上方存在「安全建议」卡片遮挡首屏，已自动向下滚动定位到「多因素身份验证 (MFA)」区域")
+						} else {
+							job.addLog(acc.Email, "正在自动向下滚动安全设置页，定位「多因素身份验证 (MFA)」开关区域")
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return "", "", ctx.Err()
+					case <-time.After(100 * time.Millisecond):
+						continue
+					}
+				}
 			}
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(350 * time.Millisecond):
-				continue
+		}
+
+		// Step A: If old MFA is enabled, toggle Authenticator app switch OFF (or click Disable/Remove) on the same page.
+		// Require the switch to be accurately in viewport (or scroll attempts exhausted) before clicking,
+		// and retry up to 3 times (every 1.5s) in case hydration drops the first click.
+		if st.HasDisableButton && !oldDisabledConfirmed && !st.HasConfirmDisable && !st.HasCodeInput && !st.HasEnrollModal &&
+			newSecret == "" && !newCodeSubmitted &&
+			(!st.HasMFASwitch || st.MFASwitchInView || mfaScrollAttempts >= 2) &&
+			disableAttempts < 3 && (disableAttempts == 0 || time.Since(lastDisableAttemptAt) >= 1500*time.Millisecond) {
+			var toggled bool
+			if st.HasMFASwitch && st.MFASwitchOn {
+				toggled, _ = cdpToggleMFASwitch(ctx, sess, true)
+			} else {
+				toggled, _ = cdpClickMFAActionButton(ctx, sess, false)
+			}
+			if toggled {
+				disableClicked = true
+				disableAttempts++
+				lastDisableAttemptAt = time.Now()
+				armWindowPreserve()
+				job.setAccountState(idx, "running", "关闭旧的 Authenticator app 开关", "", "running", "")
+				if st.HasMFASwitch && st.MFASwitchOn {
+					job.addLog(acc.Email, fmt.Sprintf("检测到 Authenticator app 已开启，正在关闭开关以移除旧验证器（第 %d 次）", disableAttempts))
+				} else {
+					job.addLog(acc.Email, fmt.Sprintf("检测到已开启 2FA，正在当前安全页直接删除旧验证器（第 %d 次）", disableAttempts))
+				}
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(150 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
@@ -4315,7 +4533,7 @@ func (m *codexAutomationManager) driveMFARotation(
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(400 * time.Millisecond):
+				case <-time.After(150 * time.Millisecond):
 					continue
 				}
 			}
@@ -4324,24 +4542,31 @@ func (m *codexAutomationManager) driveMFARotation(
 		// Step B: Immediately turn Authenticator app switch back ON (or click Enable/Add) on the SAME page without leaving.
 		// Retry up to 3 times (every 1.5s) if the enrollment modal did not open after the first toggle.
 		if st.HasEnableButton && newSecret == "" && !st.HasConfirmDisable && !st.HasEnrollModal && !st.HasCodeInput &&
+			(!st.HasMFASwitch || st.MFASwitchInView || mfaScrollAttempts >= 2) &&
 			enableAttempts < 3 && (enableAttempts == 0 || time.Since(lastEnableAttemptAt) >= 1500*time.Millisecond) {
-			enableAttempts++
-			lastEnableAttemptAt = time.Now()
-			oldDisabledConfirmed = true
-			armWindowPreserve()
-			job.setAccountState(idx, "running", "立即重新开启新 2FA", "", "running", "")
+			var toggled bool
 			if st.HasMFASwitch && !st.MFASwitchOn {
-				job.addLog(acc.Email, fmt.Sprintf("旧验证器已移除，正在当前页立即重新打开 Authenticator app 开关（第 %d 次）", enableAttempts))
-				_, _ = cdpToggleMFASwitch(ctx, sess, false)
+				toggled, _ = cdpToggleMFASwitch(ctx, sess, false)
 			} else {
-				job.addLog(acc.Email, fmt.Sprintf("旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器（第 %d 次）", enableAttempts))
-				_, _ = cdpClickMFAActionButton(ctx, sess, true)
+				toggled, _ = cdpClickMFAActionButton(ctx, sess, true)
 			}
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(400 * time.Millisecond):
-				continue
+			if toggled {
+				enableAttempts++
+				lastEnableAttemptAt = time.Now()
+				oldDisabledConfirmed = true
+				armWindowPreserve()
+				job.setAccountState(idx, "running", "立即重新开启新 2FA", "", "running", "")
+				if st.HasMFASwitch && !st.MFASwitchOn {
+					job.addLog(acc.Email, fmt.Sprintf("旧验证器已移除，正在当前页立即重新打开 Authenticator app 开关（第 %d 次）", enableAttempts))
+				} else {
+					job.addLog(acc.Email, fmt.Sprintf("旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器（第 %d 次）", enableAttempts))
+				}
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(150 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
@@ -4354,7 +4579,7 @@ func (m *codexAutomationManager) driveMFARotation(
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(120 * time.Millisecond):
 				continue
 			}
 		}
@@ -4369,7 +4594,7 @@ func (m *codexAutomationManager) driveMFARotation(
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(120 * time.Millisecond):
 				continue
 			}
 		}
@@ -4383,7 +4608,7 @@ func (m *codexAutomationManager) driveMFARotation(
 			select {
 			case <-ctx.Done():
 				return "", "", ctx.Err()
-			case <-time.After(300 * time.Millisecond):
+			case <-time.After(120 * time.Millisecond):
 				continue
 			}
 		}
@@ -4403,7 +4628,7 @@ func (m *codexAutomationManager) driveMFARotation(
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(400 * time.Millisecond):
+				case <-time.After(180 * time.Millisecond):
 					continue
 				}
 			}
@@ -4412,7 +4637,7 @@ func (m *codexAutomationManager) driveMFARotation(
 		select {
 		case <-ctx.Done():
 			return "", "", ctx.Err()
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(90 * time.Millisecond):
 		}
 	}
 }

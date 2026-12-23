@@ -1650,3 +1650,275 @@ func TestCDPSessionPreserveWindowOnClose(t *testing.T) {
 		t.Fatalf("expected headless profile dir removed on Close(), err=%v", err)
 	}
 }
+
+func TestCodexRotate2FASecurityRecommendationsScrollBelowFold(t *testing.T) {
+	if _, err := findChromiumBrowser(); err != nil {
+		t.Skipf("no browser binary installed for CDP E2E test: %v", err)
+	}
+
+	const (
+		expectedEmail    = "sec-recs-scroll@example.invalid"
+		expectedPassword = "Scroll#Pass2026"
+		oldSecret        = "JBSWY3DPEHPK3PXP"
+		newSecret        = "MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U"
+	)
+
+	var (
+		mu                   sync.Mutex
+		mfaEnabled           = true
+		activeSecret         = oldSecret
+		scrolledBeforeToggle = false
+		smsToggled           = false
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mock/chatgpt/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.Redirect(w, r, "/mock/chatgpt/app", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body><h1>登录或注册</h1><form method="POST"><input name="email" type="email"><input name="password" type="password"><button type="submit">继续</button></form></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/app", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body><div data-sakura-chatgpt-ready="1">ChatGPT Ready</div></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/api/event", func(w http.ResponseWriter, r *http.Request) {
+		ev := r.URL.Query().Get("name")
+		mu.Lock()
+		switch ev {
+		case "scrolled_before_toggle":
+			scrolledBeforeToggle = true
+		case "sms_toggled":
+			smsToggled = true
+		}
+		mu.Unlock()
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/mock/chatgpt/api/disable", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		mfaEnabled = false
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/mock/chatgpt/api/verify", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !totp.Validate(strings.TrimSpace(body.Code), newSecret) {
+			http.Error(w, "验证码无效", 400)
+			return
+		}
+		mu.Lock()
+		mfaEnabled = true
+		activeSecret = newSecret
+		mu.Unlock()
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/settings/security", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		en := mfaEnabled
+		mu.Unlock()
+		checked := "false"
+		if en {
+			checked = "true"
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// Simulates the real ChatGPT /settings/security layout where "安全建议" + "登录方式" push
+		// "多因素身份验证 (MFA)" below the initial fold inside a scrollable <main> container,
+		// AND the MFA section only mounts once the right pane scrolls down past 300px.
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><style>
+			html, body { margin:0; padding:0; height:100%%; overflow:hidden; font-family:sans-serif; }
+			.layout { display:flex; height:100vh; }
+			aside { width:240px; height:100vh; overflow-y:auto; border-right:1px solid #eee; padding:16px; box-sizing:border-box; }
+			main { flex:1; height:100vh; overflow-y:auto; padding:24px 48px; box-sizing:border-box; }
+			.recs-card { border:1px solid #e5e7eb; border-radius:16px; padding:16px; min-height:460px; margin:16px 0 32px; }
+			.login-methods { min-height:620px; margin-bottom:40px; }
+			.mfa-section { padding:24px 0 120px; }
+			.mfa-row { display:flex; align-items:center; justify-content:space-between; padding:16px 0; border-bottom:1px solid #eee; }
+			.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0px,0px,0px,0px); white-space:nowrap; border:0; }
+			.modal { position:fixed; left:50%%; top:50%%; transform:translate(-50%%,-50%%); background:#fff; border:1px solid #ccc; padding:20px; z-index:99; display:none; }
+		</style></head><body>
+			<div class="layout">
+				<aside>
+					<div style="height:1400px">
+						<a href="/settings/security">账户安全与登录</a>
+						<div>账户</div>
+						<div>家长控制</div>
+					</div>
+				</aside>
+				<main id="security-scroll">
+					<h1>账户安全与登录</h1>
+					<p>管理你的登录方式及可访问你账户的应用</p>
+					<section class="recs-card">
+						<h2>安全建议</h2>
+						<button type="button" onclick="alert('wrong rec 1')">添加通行密钥 更快捷、更安全地登录。</button>
+						<button type="button" onclick="alert('wrong rec 2')">启用短信验证作为备用方式 无需使用身份验证器应用，也能获取登录验证码。</button>
+						<button type="button" onclick="alert('wrong rec 3')">查看当前登录的设备 在所有你不熟悉的设备上退出登录。</button>
+					</section>
+					<section class="login-methods">
+						<h2>登录方式</h2>
+						<div>通行密钥和安全密钥 <button type="button">添加</button></div>
+						<div>密码 <button type="button">更改</button></div>
+						<div>账户 PIN 码</div>
+					</section>
+					<section id="mfa-host" class="mfa-section"></section>
+				</main>
+			</div>
+
+			<div id="remove-modal" role="dialog" class="modal">
+				<h3>要移除身份验证方式吗?</h3>
+				<p>你将无法再使用此方式登录账户</p>
+				<button type="button" onclick="hide('remove-modal')">取消</button>
+				<button type="button" onclick="confirmRemove()">移除</button>
+			</div>
+			<div id="step1-modal" role="dialog" class="modal">
+				<h3>设置身份验证器应用</h3>
+				<div>Apple 密码</div><div>Google 身份验证器</div><div>Microsoft Authenticator</div>
+				<button type="button" onclick="goStep2()">继续</button>
+			</div>
+			<div id="step2-modal" role="dialog" class="modal">
+				<h3>将账户添加到应用中</h3>
+				<div role="tablist">
+					<button id="tab-key" role="tab" aria-selected="false" onclick="showKey()">密钥</button>
+					<button id="tab-qr" role="tab" aria-selected="true">二维码</button>
+				</div>
+				<div id="qr-pane">[QR]</div>
+				<div id="key-pane" style="display:none"><div>%s<br>%s</div><button type="button">复制</button></div>
+				<button type="button" onclick="goStep4()">继续</button>
+			</div>
+			<div id="step4-modal" role="dialog" class="modal">
+				<h3>输入验证码</h3>
+				<input id="otp-input" type="text" placeholder="000000">
+				<div id="otp-err" role="alert" style="display:none"></div>
+				<button type="button" onclick="submitCode()">继续</button>
+			</div>
+
+			<script>
+				const initialChecked = %q;
+				let mfaMounted = false;
+				const mainPane = document.getElementById('security-scroll');
+				const show = id => { document.getElementById(id).style.display = 'block'; };
+				const hide = id => { document.getElementById(id).style.display = 'none'; };
+
+				function mountMFA() {
+					if (mfaMounted) return;
+					mfaMounted = true;
+					document.getElementById('mfa-host').innerHTML =
+						'<h2>多因素身份验证 (MFA)</h2>' +
+						'<div>添加其他验证方式，以防账号被锁定</div>' +
+						'<div class="mfa-row">' +
+						'  <div><div>身份验证器应用</div><div>使用身份验证器应用生成的一次性验证码</div></div>' +
+						'  <div><span><button id="auth-switch" type="button" role="switch" aria-checked="' + initialChecked + '" onclick="onAuthToggle()">切换</button><input class="sr-only" type="checkbox" aria-hidden="true"></span></div>' +
+						'</div>' +
+						'<div class="mfa-row">' +
+						'  <div><div>短信</div><div>根据你的国家/地区代码，通过短信或 WhatsApp 获取 6 位验证码</div></div>' +
+						'  <div><button id="sms-switch" type="button" role="switch" aria-checked="false" onclick="onSMSToggle()">切换</button></div>' +
+						'</div>';
+				}
+				mainPane.addEventListener('scroll', () => {
+					if (mainPane.scrollTop >= 300) mountMFA();
+				});
+				function onAuthToggle() {
+					const sw = document.getElementById('auth-switch');
+					const r = sw.getBoundingClientRect();
+					if (r.top >= 0 && r.bottom <= window.innerHeight && mainPane.scrollTop >= 300) {
+						fetch('/mock/chatgpt/api/event?name=scrolled_before_toggle');
+					} else {
+						return;
+					}
+					if (sw.getAttribute('aria-checked') === 'true') show('remove-modal');
+					else show('step1-modal');
+				}
+				function onSMSToggle() { fetch('/mock/chatgpt/api/event?name=sms_toggled'); }
+				async function confirmRemove() {
+					await fetch('/mock/chatgpt/api/disable', { method: 'POST' });
+					hide('remove-modal');
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'false');
+				}
+				function goStep2() { hide('step1-modal'); show('step2-modal'); }
+				function showKey() {
+					document.getElementById('tab-key').setAttribute('aria-selected', 'true');
+					document.getElementById('tab-qr').setAttribute('aria-selected', 'false');
+					hide('qr-pane'); show('key-pane');
+				}
+				function goStep4() { hide('step2-modal'); show('step4-modal'); }
+				async function submitCode() {
+					const code = document.getElementById('otp-input').value;
+					const resp = await fetch('/mock/chatgpt/api/verify', {
+						method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code })
+					});
+					if (!resp.ok) {
+						const err = document.getElementById('otp-err');
+						err.textContent = '验证码无效';
+						err.style.display = 'block';
+						return;
+					}
+					hide('step4-modal');
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'true');
+				}
+			</script>
+		</body></html>`, newSecret[:20], newSecret[20:], checked)
+	})
+
+	mockSrv := httptest.NewServer(mux)
+	defer mockSrv.Close()
+
+	srv := NewServer(nil, mockSrv.Client())
+	srv.codexJobs.setEndpoints(codexAutomationEndpoints{
+		AuthorizeURL:       mockSrv.URL + "/oauth/authorize",
+		TokenURL:           mockSrv.URL + "/oauth/token",
+		ChatGPTLoginURL:    mockSrv.URL + "/mock/chatgpt/login",
+		ChatGPTSecurityURL: mockSrv.URL + "/settings/security",
+		CallbackPort:       0,
+	})
+
+	job, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:           codexModeRotate2FA,
+		Headless:       true,
+		TimeoutSeconds: 45,
+	}, []GPTAccountInput{{
+		Email:      expectedEmail,
+		Password:   expectedPassword,
+		TOTPSecret: oldSecret,
+	}})
+	if err != nil {
+		t.Fatalf("startJob failed: %v", err)
+	}
+	snap := waitForTestCodexJob(t, job, 35*time.Second)
+	if snap.Status != "completed" || len(snap.Results) != 1 {
+		t.Fatalf("security recommendations scroll 2FA flow failed: status=%s results=%+v logs=%+v", snap.Status, snap.Results, snap.Logs)
+	}
+	if snap.Results[0].NewTOTPSecret != newSecret {
+		t.Fatalf("expected new_totp_secret=%q, got %q", newSecret, snap.Results[0].NewTOTPSecret)
+	}
+	if code, err := totp.GenerateCode(snap.Results[0].NewTOTPSecret, time.Now()); err != nil || len(code) != 6 || !totp.Validate(code, newSecret) {
+		t.Fatalf("returned 2FA secret failed live TOTP validation: code=%q err=%v", code, err)
+	}
+	hasRecheckLog := false
+	for _, entry := range snap.Logs {
+		if strings.Contains(entry.Message, "独立复查通过") {
+			hasRecheckLog = true
+			break
+		}
+	}
+	if !hasRecheckLog {
+		t.Fatalf("expected independent final recheck confirmation log, got logs=%+v", snap.Logs)
+	}
+	mu.Lock()
+	gotScrolled, gotSMS, gotActive := scrolledBeforeToggle, smsToggled, activeSecret
+	mu.Unlock()
+	if !gotScrolled {
+		t.Fatal("expected automation to scroll the security pane so MFA switch is in viewport before toggling")
+	}
+	if gotSMS {
+		t.Fatal("automation must never click the SMS switch")
+	}
+	if gotActive != newSecret {
+		t.Fatalf("expected active secret=%q, got %q", newSecret, gotActive)
+	}
+}
