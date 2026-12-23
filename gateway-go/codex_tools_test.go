@@ -1920,3 +1920,202 @@ func TestCodexRotate2FASecurityRecommendationsScrollBelowFold(t *testing.T) {
 		t.Fatalf("expected active secret=%q, got %q", newSecret, gotActive)
 	}
 }
+
+func TestCodexLoginEmailVerificationWithMFAQueryParamSwitchesToPassword(t *testing.T) {
+	if _, err := findChromiumBrowser(); err != nil {
+		t.Skipf("no browser binary installed for CDP E2E test: %v", err)
+	}
+
+	const (
+		expectedEmail    = "mate-piazzas-3u@example.invalid"
+		expectedPassword = "Password#Switch2026"
+		oldSecret        = "JBSWY3DPEHPK3PXP"
+		newSecret        = "NBSWY3DPEHPK3PXQ55667744AABBCCDD"
+	)
+
+	var (
+		mu                  sync.Mutex
+		emailCodePosts      = 0
+		passwordPosts       = 0
+		mfaPosts            = 0
+		mfaEnabled          = true
+		activeSecret        = oldSecret
+	)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mock/chatgpt/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			// Exact screenshot scenario: query string auth_page accidentally contains "mfa"!
+			http.Redirect(w, r, "/email-verification?auth_page=dsjeoBKd8aNyhqDJefbj_cR6rHN0mfaS", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body><h1>登录或注册</h1><form method="POST"><input name="email" type="email"><button type="submit">继续</button></form></body></html>`)
+	})
+	mux.HandleFunc("/email-verification", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			emailCodePosts++
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprint(w, `<!doctype html><html><body><h1>检查你的收件箱</h1><div role="alert">代码不正确</div></body></html>`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// Delayed mounting of "使用密码继续" button (250ms) to verify automation waits and switches instead of typing TOTP!
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><body>
+			<h1>检查你的收件箱</h1>
+			<p>输入我们刚刚向 %s 发送的验证码</p>
+			<form method="POST">
+				<input name="code" autocomplete="one-time-code" inputmode="numeric" aria-label="验证码" />
+				<button type="submit">继续</button>
+			</form>
+			<button type="button">不登录，继续使用</button>
+			<button type="button">重新发送电子邮件</button>
+			<div id="switch-host"></div>
+			<script>
+				setTimeout(() => {
+					document.getElementById('switch-host').innerHTML = '<button type="button" onclick="window.location=\'/mock/chatgpt/password\'">使用密码继续</button>';
+				}, 250);
+			</script>
+		</body></html>`, expectedEmail)
+	})
+	mux.HandleFunc("/mock/chatgpt/password", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			passwordPosts++
+			mu.Unlock()
+			http.Redirect(w, r, "/mock/chatgpt/mfa", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body><h1>输入你的密码</h1><form method="POST"><input name="password" type="password"><button type="submit">继续</button></form></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/mfa", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			if !totp.Validate(strings.TrimSpace(r.FormValue("code")), oldSecret) {
+				http.Error(w, "bad totp", 400)
+				return
+			}
+			mu.Lock()
+			mfaPosts++
+			mu.Unlock()
+			http.Redirect(w, r, "/mock/chatgpt/app", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body><h1>两步验证</h1><p>输入身份验证器应用中的验证码</p><form method="POST"><input name="code" autocomplete="one-time-code"><button type="submit">继续</button></form></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/app", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, `<!doctype html><html><body><div data-sakura-chatgpt-ready="1">ChatGPT Ready</div></body></html>`)
+	})
+	mux.HandleFunc("/mock/chatgpt/api/disable", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		mfaEnabled = false
+		mu.Unlock()
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/mock/chatgpt/api/verify", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Code string `json:"code"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if !totp.Validate(strings.TrimSpace(body.Code), newSecret) {
+			http.Error(w, "验证码无效", 400)
+			return
+		}
+		mu.Lock()
+		mfaEnabled = true
+		activeSecret = newSecret
+		mu.Unlock()
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/settings/security", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		en := mfaEnabled
+		mu.Unlock()
+		checked := "false"
+		if en {
+			checked = "true"
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><body>
+			<div data-testid="settings-security-panel">
+				<h2>多因素身份验证 (MFA)</h2>
+				<div class="mfa-row">
+					<span id="auth-lbl">身份验证器应用</span>
+					<button id="auth-switch" role="switch" aria-labelledby="auth-lbl" aria-checked="%s" onclick="onToggle()">切换</button>
+				</div>
+			</div>
+			<div id="remove-modal" role="dialog" style="display:none">
+				<h3>要移除身份验证方式吗?</h3>
+				<button type="button" onclick="confirmRemove()">移除</button>
+			</div>
+			<div id="step2-modal" role="dialog" style="display:none">
+				<h3>将账户添加到应用中</h3>
+				<div>%s</div>
+				<input id="otp-input" type="text" placeholder="000000">
+				<button type="button" onclick="submitCode()">继续</button>
+			</div>
+			<script>
+				const show = id => { document.getElementById(id).style.display = 'block'; };
+				const hide = id => { document.getElementById(id).style.display = 'none'; };
+				function onToggle() {
+					const sw = document.getElementById('auth-switch');
+					if (sw.getAttribute('aria-checked') === 'true') show('remove-modal');
+					else show('step2-modal');
+				}
+				async function confirmRemove() {
+					await fetch('/mock/chatgpt/api/disable', { method: 'POST' });
+					hide('remove-modal');
+					document.getElementById('auth-switch').setAttribute('aria-checked', 'false');
+				}
+				async function submitCode() {
+					const code = document.getElementById('otp-input').value;
+					const resp = await fetch('/mock/chatgpt/api/verify', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ code }) });
+					if (resp.ok) { hide('step2-modal'); document.getElementById('auth-switch').setAttribute('aria-checked', 'true'); }
+				}
+			</script>
+		</body></html>`, checked, newSecret)
+	})
+
+	mockSrv := httptest.NewServer(mux)
+	defer mockSrv.Close()
+
+	srv := NewServer(nil, mockSrv.Client())
+	srv.codexJobs.setEndpoints(codexAutomationEndpoints{
+		AuthorizeURL:       mockSrv.URL + "/oauth/authorize",
+		TokenURL:           mockSrv.URL + "/oauth/token",
+		ChatGPTLoginURL:    mockSrv.URL + "/mock/chatgpt/login",
+		ChatGPTSecurityURL: mockSrv.URL + "/settings/security",
+		CallbackPort:       0,
+	})
+
+	job, err := srv.codexJobs.startJob(srv, 1, codexJobRequest{
+		Mode:           codexModeRotate2FA,
+		Headless:       true,
+		TimeoutSeconds: 45,
+	}, []GPTAccountInput{{
+		Email:      expectedEmail,
+		Password:   expectedPassword,
+		TOTPSecret: oldSecret,
+	}})
+	if err != nil {
+		t.Fatalf("startJob failed: %v", err)
+	}
+	snap := waitForTestCodexJob(t, job, 35*time.Second)
+	if snap.Status != "completed" || len(snap.Results) != 1 || snap.Results[0].NewTOTPSecret != newSecret {
+		t.Fatalf("email-verification switch-to-password flow failed: status=%s results=%+v logs=%+v", snap.Status, snap.Results, snap.Logs)
+	}
+	mu.Lock()
+	gotEmailPosts, gotPassPosts, gotMFAPosts, gotActive := emailCodePosts, passwordPosts, mfaPosts, activeSecret
+	mu.Unlock()
+	if gotEmailPosts != 0 {
+		t.Fatalf("must NEVER submit TOTP into /email-verification?auth_page=...mfa..., got emailCodePosts=%d", gotEmailPosts)
+	}
+	if gotPassPosts != 1 || gotMFAPosts != 1 || gotActive != newSecret {
+		t.Fatalf("expected passwordPosts=1 mfaPosts=1 active=%q, got pass=%d mfa=%d active=%q", newSecret, gotPassPosts, gotMFAPosts, gotActive)
+	}
+}

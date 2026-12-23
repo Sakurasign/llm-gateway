@@ -1451,6 +1451,7 @@ const jsInspectAuthPage = `(() => {
   const lower = bodyText.toLowerCase();
   const url = String(window.location.href || '');
   const lowerUrl = url.toLowerCase();
+  const lowerPath = String(window.location.pathname || '').toLowerCase();
   const title = String(document.title || '');
   const lowerTitle = title.toLowerCase();
 
@@ -1471,26 +1472,23 @@ const jsInspectAuthPage = `(() => {
 
   const hasPhone = Boolean(phoneEl) && !emailEl && !passwordEl;
 
-  const isTotp = Boolean(codeEl) && (
-    lowerUrl.includes('mfa') ||
-    lowerUrl.includes('totp') ||
-    lowerUrl.includes('two-factor') ||
-    (lowerUrl.includes('challenge') && !lowerUrl.includes('email') && !lowerUrl.includes('phone') && !lowerUrl.includes('sms')) ||
-    lower.includes('authenticator') ||
-    lower.includes('two-factor') ||
-    lower.includes('2fa') ||
-    bodyText.includes('身份验证器') ||
-    bodyText.includes('身份验证应用') ||
-    bodyText.includes('验证器应用') ||
-    bodyText.includes('验证应用') ||
-    bodyText.includes('多因素') ||
-    bodyText.includes('双重验证') ||
-    bodyText.includes('两步验证')
+  // Match route keywords against pathname ONLY (never raw query string, whose random auth_page
+  // tokens can accidentally contain "mfa", "sms", etc.) and prioritize explicit email-verification.
+  const isEmailCode = Boolean(codeEl) && (
+    lowerPath.includes('email-verification') ||
+    lowerPath.includes('email_verification') ||
+    lower.includes('check your inbox') ||
+    lower.includes('resend email') ||
+    bodyText.includes('检查你的收件箱') ||
+    bodyText.includes('收件箱') ||
+    bodyText.includes('重新发送电子邮件') ||
+    bodyText.includes('发送的验证码') ||
+    bodyText.includes('邮箱验证码')
   );
 
-  const isSmsCode = Boolean(codeEl) && !isTotp && (
-    lowerUrl.includes('phone') ||
-    lowerUrl.includes('sms') ||
+  const isSmsCode = Boolean(codeEl) && !isEmailCode && (
+    lowerPath.includes('phone') ||
+    lowerPath.includes('sms') ||
     lower.includes('text message') ||
     lower.includes('via sms') ||
     lower.includes('sent a code to +') ||
@@ -1503,15 +1501,21 @@ const jsInspectAuthPage = `(() => {
     bodyText.includes('发送到 +')
   );
 
-  const isEmailCode = Boolean(codeEl) && !isTotp && !isSmsCode && (
-    lowerUrl.includes('email-verification') ||
-    lower.includes('check your inbox') ||
-    lower.includes('sent a code') ||
-    lower.includes('resend email') ||
-    bodyText.includes('收件箱') ||
-    bodyText.includes('重新发送电子邮件') ||
-    bodyText.includes('发送的验证码') ||
-    bodyText.includes('邮箱验证码')
+  const isTotp = Boolean(codeEl) && !isEmailCode && !isSmsCode && (
+    lowerPath.includes('mfa') ||
+    lowerPath.includes('totp') ||
+    lowerPath.includes('two-factor') ||
+    (lowerPath.includes('challenge') && !lowerPath.includes('email') && !lowerPath.includes('phone') && !lowerPath.includes('sms')) ||
+    lower.includes('authenticator') ||
+    lower.includes('two-factor') ||
+    lower.includes('2fa') ||
+    bodyText.includes('身份验证器') ||
+    bodyText.includes('身份验证应用') ||
+    bodyText.includes('验证器应用') ||
+    bodyText.includes('验证应用') ||
+    bodyText.includes('多因素') ||
+    bodyText.includes('双重验证') ||
+    bodyText.includes('两步验证')
   );
 
   const buttons = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"]')).filter(isVisible);
@@ -1677,9 +1681,9 @@ func cdpClickButton(ctx context.Context, sess *cdpSession, textMatches []string,
 	cssJSON, _ := json.Marshal(cssSelectors)
 	js := fmt.Sprintf(`(() => {
 		const isVisible = el => {
-			if (!el || el.disabled) return false;
+			if (!el || el.disabled || String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
 			const st = window.getComputedStyle(el);
-			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || parseFloat(st.opacity || '1') < 0.25) return false;
 			const r = el.getBoundingClientRect();
 			return r.width > 0 && r.height > 0;
 		};
@@ -1966,7 +1970,9 @@ func (m *codexAutomationManager) driveLoginLoop(
 	passwordSubmitted := false
 	passwordSubmitAttempts := 0
 	var lastPasswordSubmitAt time.Time
-	switchPasswordClicked := false
+	switchPasswordAttempts := 0
+	var lastSwitchPasswordAt time.Time
+	var emailCodeFirstSeenAt time.Time
 	switchCodeClicked := false
 	totpAttempts := 0
 	var lastTOTPSubmitAt time.Time
@@ -2349,7 +2355,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
-				case <-time.After(180 * time.Millisecond):
+				case <-time.After(320 * time.Millisecond):
 					continue
 				}
 			}
@@ -2365,7 +2371,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(350 * time.Millisecond):
 				continue
 			}
 		}
@@ -2394,24 +2400,50 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(180 * time.Millisecond):
+			case <-time.After(320 * time.Millisecond):
 				continue
 			}
 		}
 
-		if !st.HasPassword && !st.IsTOTP && st.HasSwitchToPassword && !passwordSubmitted && !switchPasswordClicked && acc.Password != "" {
-			switchPasswordClicked = true
-			job.addLog(acc.Email, "检测到验证码登录页，自动点击「使用密码继续」切换为密码登录")
-			_, _ = cdpClickButton(ctx, sess, []string{"continue with password", "log in with password", "sign in with password", "use password", "使用密码继续", "使用密码登录", "用密码继续", "用密码登录", "密码登录", "改用密码"}, nil)
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(250 * time.Millisecond):
-				continue
+		// When OpenAI lands on the email-verification code screen ("检查你的收件箱") and offers
+		// "使用密码继续" while we have the account password, ALWAYS switch to password login first
+		// (and never type a 2FA code into an email-verification field).
+		if !st.HasPassword && !st.IsTOTP && st.HasSwitchToPassword && acc.Password != "" &&
+			switchPasswordAttempts < 3 && (switchPasswordAttempts == 0 || time.Since(lastSwitchPasswordAt) >= 1500*time.Millisecond) {
+			clicked, _ := cdpClickButton(ctx, sess, []string{"使用密码继续", "使用密码登录", "用密码继续", "用密码登录", "密码登录", "改用密码", "continue with password", "log in with password", "sign in with password", "use password"}, nil)
+			if clicked {
+				switchPasswordAttempts++
+				lastSwitchPasswordAt = time.Now()
+				passwordSubmitted = false
+				passwordSubmitAttempts = 0
+				emailCodeFirstSeenAt = time.Time{}
+				job.setAccountState(idx, "running", "切换为密码登录", "", "running", "")
+				job.addLog(acc.Email, fmt.Sprintf("检测到邮箱验证码登录页，已自动点击「使用密码继续」切换密码登录（第 %d 次）", switchPasswordAttempts))
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(450 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
 		if st.HasCode {
+			// If we just landed on an email-verification page and have a password, wait briefly (up to 1s)
+			// for the bottom "使用密码继续" button to finish rendering before falling back to email code input.
+			if st.IsEmailCode && acc.Password != "" && !st.HasSwitchToPassword && switchPasswordAttempts == 0 {
+				if emailCodeFirstSeenAt.IsZero() {
+					emailCodeFirstSeenAt = time.Now()
+				}
+				if time.Since(emailCodeFirstSeenAt) < 1*time.Second {
+					select {
+					case <-ctx.Done():
+						return "", ctx.Err()
+					case <-time.After(220 * time.Millisecond):
+						continue
+					}
+				}
+			}
 			isSMSStage := (st.IsSMSCode || (smsPhoneSubmitted && activeSMSOrder != nil && !st.IsTOTP && !st.IsEmailCode))
 			if isSMSStage && activeSMSOrder != nil && smsAutoReady && !smsCodeSubmitted {
 				if !codePrompted {
@@ -2550,7 +2582,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 					select {
 					case <-ctx.Done():
 						return "", ctx.Err()
-					case <-time.After(180 * time.Millisecond):
+					case <-time.After(320 * time.Millisecond):
 						continue
 					}
 				}
@@ -2640,7 +2672,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(300 * time.Millisecond):
 				continue
 			}
 		}
@@ -2650,7 +2682,7 @@ func (m *codexAutomationManager) driveLoginLoop(
 		case <-ctx.Done():
 			job.setAwaitingInput(false)
 			return "", ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(180 * time.Millisecond):
 		}
 	}
 }
@@ -3377,9 +3409,9 @@ func cdpClickDialogButton(ctx context.Context, sess *cdpSession, textMatches []s
 	cssJSON, _ := json.Marshal(cssSelectors)
 	js := fmt.Sprintf(`(() => {
 		const isVisible = el => {
-			if (!el || el.disabled) return false;
+			if (!el || el.disabled || String(el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
 			const st = window.getComputedStyle(el);
-			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+			if (!st || st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none' || parseFloat(st.opacity || '1') < 0.25) return false;
 			const r = el.getBoundingClientRect();
 			return r.width > 0 && r.height > 0;
 		};
@@ -3393,7 +3425,7 @@ func cdpClickDialogButton(ctx context.Context, sess *cdpSession, textMatches []s
 				break;
 			}
 		}
-		if (!root) return false;
+		if (!root) return { hasDialog: false, clicked: false };
 		const texts = %s.map(s => s.toLowerCase());
 		const selectors = %s;
 		const candidates = Array.from(root.querySelectorAll('button, input[type="submit"], [role="button"], [role="tab"], a')).filter(isVisible);
@@ -3419,16 +3451,24 @@ func cdpClickDialogButton(ctx context.Context, sess *cdpSession, textMatches []s
 				if (chosen) break;
 			}
 		}
-		if (!chosen) return false;
-		chosen.scrollIntoView({ block: 'center', inline: 'center' });
+		if (!chosen) return { hasDialog: true, clicked: false };
+		chosen.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
 		if (typeof chosen.focus === 'function') chosen.focus();
 		chosen.click();
-		return true;
+		return { hasDialog: true, clicked: true };
 	})()`, string(textsJSON), string(cssJSON))
-	var clicked bool
-	err := sess.EvalJSON(ctx, js, &clicked)
-	if err == nil && clicked {
+	var res struct {
+		HasDialog bool `json:"hasDialog"`
+		Clicked   bool `json:"clicked"`
+	}
+	err := sess.EvalJSON(ctx, js, &res)
+	if err == nil && res.Clicked {
 		return true, nil
+	}
+	// If a dialog is already mounted on screen but the target button is not ready yet,
+	// wait for the button instead of clicking unrelated elements outside the dialog.
+	if err == nil && res.HasDialog {
+		return false, nil
 	}
 	return cdpClickButton(ctx, sess, textMatches, cssSelectors)
 }
@@ -4386,7 +4426,7 @@ func (m *codexAutomationManager) driveMFARotation(
 		if st.IsSecurityPage && !st.HasEnrollModal && !st.HasConfirmDisable && !st.HasCodeInput && newSecret == "" && !newCodeSubmitted {
 			needScrollReveal := !st.HasMFASwitch && !st.HasDisableButton && !st.HasEnableButton
 			needScrollIntoView := (st.HasMFASwitch || st.HasDisableButton || st.HasEnableButton) && !st.MFASwitchInView
-			if (needScrollReveal || needScrollIntoView) && mfaScrollAttempts < 10 && (lastMFAScrollAt.IsZero() || time.Since(lastMFAScrollAt) >= 220*time.Millisecond) {
+			if (needScrollReveal || needScrollIntoView) && mfaScrollAttempts < 10 && (lastMFAScrollAt.IsZero() || time.Since(lastMFAScrollAt) >= 450*time.Millisecond) {
 				mfaScrollAttempts++
 				lastMFAScrollAt = time.Now()
 				scrollRes, scrollErr := cdpScrollSecurityPageToMFA(ctx, sess)
@@ -4401,7 +4441,7 @@ func (m *codexAutomationManager) driveMFARotation(
 					select {
 					case <-ctx.Done():
 						return "", "", ctx.Err()
-					case <-time.After(100 * time.Millisecond):
+					case <-time.After(280 * time.Millisecond):
 						continue
 					}
 				}
@@ -4409,12 +4449,11 @@ func (m *codexAutomationManager) driveMFARotation(
 		}
 
 		// Step A: If old MFA is enabled, toggle Authenticator app switch OFF (or click Disable/Remove) on the same page.
-		// Require the switch to be accurately in viewport (or scroll attempts exhausted) before clicking,
-		// and retry up to 3 times (every 1.5s) in case hydration drops the first click.
+		// Wait until the switch is accurately in viewport and interactive before clicking; never spam clicks.
 		if st.HasDisableButton && !oldDisabledConfirmed && !st.HasConfirmDisable && !st.HasCodeInput && !st.HasEnrollModal &&
 			newSecret == "" && !newCodeSubmitted &&
 			(!st.HasMFASwitch || st.MFASwitchInView || mfaScrollAttempts >= 2) &&
-			disableAttempts < 3 && (disableAttempts == 0 || time.Since(lastDisableAttemptAt) >= 1500*time.Millisecond) {
+			disableAttempts < 3 && (disableAttempts == 0 || time.Since(lastDisableAttemptAt) >= 2000*time.Millisecond) {
 			var toggled bool
 			if st.HasMFASwitch && st.MFASwitchOn {
 				toggled, _ = cdpToggleMFASwitch(ctx, sess, true)
@@ -4435,7 +4474,7 @@ func (m *codexAutomationManager) driveMFARotation(
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(150 * time.Millisecond):
+				case <-time.After(400 * time.Millisecond):
 					continue
 				}
 			}
@@ -4448,31 +4487,34 @@ func (m *codexAutomationManager) driveMFARotation(
 				if err != nil {
 					return "", "", fmt.Errorf("生成旧 2FA 验证码失败: %w", err)
 				}
-				oldDisableCodeSent = true
-				_, _ = cdpFillMFACodeInput(ctx, sess, code)
-				job.addLog(acc.Email, "已填写新时间窗的旧 2FA 验证码以确认移除")
+				ok, _ := cdpFillMFACodeInput(ctx, sess, code)
+				if ok {
+					oldDisableCodeSent = true
+					job.addLog(acc.Email, "已填写新时间窗的旧 2FA 验证码以确认移除")
+				}
 			}
-			if st.HasConfirmDisable && confirmDisableAttempts < 3 && (confirmDisableAttempts == 0 || time.Since(lastConfirmDisableAt) >= 1200*time.Millisecond) {
-				disableClicked = true
-				armWindowPreserve()
-				confirmDisableAttempts++
-				lastConfirmDisableAt = time.Now()
-				job.addLog(acc.Email, fmt.Sprintf("检测到移除身份验证方式确认弹窗，正在点击「移除」（第 %d 次）", confirmDisableAttempts))
-				_, _ = cdpClickDialogButton(ctx, sess, []string{"confirm delete", "yes, delete", "yes, remove", "confirm disable", "yes, turn off", "remove authenticator", "确认移除", "确认删除", "确认关闭", "确认停用", "移除", "删除", "remove", "delete", "confirm", "确认"}, []string{`[data-testid="mfa-confirm-disable"]`, `button[type="submit"]`})
-				select {
-				case <-ctx.Done():
-					return "", "", ctx.Err()
-				case <-time.After(150 * time.Millisecond):
-					continue
+			if st.HasConfirmDisable && confirmDisableAttempts < 3 && (confirmDisableAttempts == 0 || time.Since(lastConfirmDisableAt) >= 1800*time.Millisecond) {
+				clicked, _ := cdpClickDialogButton(ctx, sess, []string{"confirm delete", "yes, delete", "yes, remove", "confirm disable", "yes, turn off", "remove authenticator", "确认移除", "确认删除", "确认关闭", "确认停用", "移除", "删除", "remove", "delete", "confirm", "确认"}, []string{`[data-testid="mfa-confirm-disable"]`, `button[type="submit"]`})
+				if clicked {
+					disableClicked = true
+					armWindowPreserve()
+					confirmDisableAttempts++
+					lastConfirmDisableAt = time.Now()
+					job.addLog(acc.Email, fmt.Sprintf("检测到移除身份验证方式确认弹窗，已点击「移除」（第 %d 次）", confirmDisableAttempts))
+					select {
+					case <-ctx.Done():
+						return "", "", ctx.Err()
+					case <-time.After(420 * time.Millisecond):
+						continue
+					}
 				}
 			}
 		}
 
-		// Step B: Immediately turn Authenticator app switch back ON (or click Enable/Add) on the SAME page without leaving.
-		// Retry up to 3 times (every 1.5s) if the enrollment modal did not open after the first toggle.
+		// Step B: Turn Authenticator app switch back ON (or click Enable/Add) on the SAME page once ready.
 		if st.HasEnableButton && newSecret == "" && !st.HasConfirmDisable && !st.HasEnrollModal && !st.HasCodeInput &&
 			(!st.HasMFASwitch || st.MFASwitchInView || mfaScrollAttempts >= 2) &&
-			enableAttempts < 3 && (enableAttempts == 0 || time.Since(lastEnableAttemptAt) >= 1500*time.Millisecond) {
+			enableAttempts < 3 && (enableAttempts == 0 || time.Since(lastEnableAttemptAt) >= 2000*time.Millisecond) {
 			var toggled bool
 			if st.HasMFASwitch && !st.MFASwitchOn {
 				toggled, _ = cdpToggleMFASwitch(ctx, sess, false)
@@ -4486,59 +4528,65 @@ func (m *codexAutomationManager) driveMFARotation(
 				armWindowPreserve()
 				job.setAccountState(idx, "running", "立即重新开启新 2FA", "", "running", "")
 				if st.HasMFASwitch && !st.MFASwitchOn {
-					job.addLog(acc.Email, fmt.Sprintf("旧验证器已移除，正在当前页立即重新打开 Authenticator app 开关（第 %d 次）", enableAttempts))
+					job.addLog(acc.Email, fmt.Sprintf("旧验证器已移除，正在当前页重新打开 Authenticator app 开关（第 %d 次）", enableAttempts))
 				} else {
-					job.addLog(acc.Email, fmt.Sprintf("旧 2FA 已删除，正在当前页立即重新添加新 2FA 验证器（第 %d 次）", enableAttempts))
+					job.addLog(acc.Email, fmt.Sprintf("旧 2FA 已删除，正在当前页重新添加新 2FA 验证器（第 %d 次）", enableAttempts))
 				}
 				select {
 				case <-ctx.Done():
 					return "", "", ctx.Err()
-				case <-time.After(150 * time.Millisecond):
+				case <-time.After(420 * time.Millisecond):
 					continue
 				}
 			}
 		}
 
-		// Step C1 (图一「设置身份验证器应用」): Click "继续" on the intro dialog listing Apple/Google/Microsoft apps.
+		// Step C1 (图一「设置身份验证器应用」): Click "继续" once the intro dialog button is mounted and clickable.
 		if st.HasEnrollIntroBtn && !enrollIntroClicked && newSecret == "" {
-			enrollIntroClicked = true
-			job.setAccountState(idx, "running", "点击「继续」进入添加账户页", "", "running", "")
-			job.addLog(acc.Email, "检测到「设置身份验证器应用」引导弹窗，正在点击「继续」")
-			_, _ = cdpClickDialogButton(ctx, sess, []string{"继续", "continue", "next", "下一步"}, []string{`button[type="submit"]`})
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(120 * time.Millisecond):
-				continue
+			clicked, _ := cdpClickDialogButton(ctx, sess, []string{"继续", "continue", "next", "下一步"}, []string{`button[type="submit"]`})
+			if clicked {
+				enrollIntroClicked = true
+				job.setAccountState(idx, "running", "点击「继续」进入添加账户页", "", "running", "")
+				job.addLog(acc.Email, "检测到「设置身份验证器应用」引导弹窗，已点击「继续」")
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(350 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
-		// Step C2 (图二「将账户添加到应用中」): Switch from QR code tab to "密钥" / manual setup key tab.
-		if st.HasRevealSecretBtn && newSecret == "" && revealAttempts < 3 && (revealAttempts == 0 || time.Since(lastRevealAttemptAt) >= 1200*time.Millisecond) {
-			revealAttempts++
-			lastRevealAttemptAt = time.Now()
-			job.setAccountState(idx, "running", "切换到「密钥」读取新 2FA Seed", "", "running", "")
-			job.addLog(acc.Email, fmt.Sprintf("正在点击「密钥」切换获取新 2FA 密钥（第 %d 次）", revealAttempts))
-			_, _ = cdpClickDialogButton(ctx, sess, []string{"密钥", "key", "setup key", "trouble scanning", "can't scan", "enter code manually", "enter key manually", "enter setup key", "use setup key", "show key", "无法扫描", "无法扫码", "手动输入", "手动设置", "改用密钥", "获取密钥", "显示密钥", "查看密钥", "使用密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(120 * time.Millisecond):
-				continue
+		// Step C2 (图二「将账户添加到应用中」): Switch from QR code tab to "密钥" / manual setup key tab once ready.
+		if st.HasRevealSecretBtn && newSecret == "" && revealAttempts < 3 && (revealAttempts == 0 || time.Since(lastRevealAttemptAt) >= 1600*time.Millisecond) {
+			clicked, _ := cdpClickDialogButton(ctx, sess, []string{"密钥", "key", "setup key", "trouble scanning", "can't scan", "enter code manually", "enter key manually", "enter setup key", "use setup key", "show key", "无法扫描", "无法扫码", "手动输入", "手动设置", "改用密钥", "获取密钥", "显示密钥", "查看密钥", "使用密钥"}, []string{`[data-testid="mfa-reveal-secret"]`})
+			if clicked {
+				revealAttempts++
+				lastRevealAttemptAt = time.Now()
+				job.setAccountState(idx, "running", "切换到「密钥」读取新 2FA Seed", "", "running", "")
+				job.addLog(acc.Email, fmt.Sprintf("已点击「密钥」切换获取新 2FA 密钥（第 %d 次）", revealAttempts))
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(350 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
 		// Step C3 (图三拿到新密钥后点「继续」): Advance from setup key display screen to the 6-digit code input screen.
 		if newSecret != "" && st.HasEnrollNextBtn && !st.HasCodeInput && !enrollNextClicked {
-			enrollNextClicked = true
-			job.setAccountState(idx, "running", "已静默提取密钥，点击「继续」填写验证码", "", "running", "")
-			job.addLog(acc.Email, "已提取新 2FA 密钥，正在点击「继续」进入 6 位验证码回填页")
-			_, _ = cdpClickDialogButton(ctx, sess, []string{"继续", "continue", "next", "下一步"}, []string{`button[type="submit"]`})
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(120 * time.Millisecond):
-				continue
+			clicked, _ := cdpClickDialogButton(ctx, sess, []string{"继续", "continue", "next", "下一步"}, []string{`button[type="submit"]`})
+			if clicked {
+				enrollNextClicked = true
+				job.setAccountState(idx, "running", "已静默提取密钥，点击「继续」填写验证码", "", "running", "")
+				job.addLog(acc.Email, "已提取新 2FA 密钥，已点击「继续」进入 6 位验证码回填页")
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(350 * time.Millisecond):
+					continue
+				}
 			}
 		}
 
@@ -4551,14 +4599,16 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 			ok, err := cdpFillMFACodeInput(ctx, sess, code)
 			if err == nil && ok {
-				newCodeSubmitted = true
-				job.addLog(acc.Email, "已后台静默生成新 6 位 2FA 验证码并回填点击「继续」提交")
-				_, _ = cdpClickDialogButton(ctx, sess, []string{"继续", "verify", "continue", "enable", "confirm", "submit", "验证", "确认", "绑定"}, []string{`button[type="submit"]`})
-				select {
-				case <-ctx.Done():
-					return "", "", ctx.Err()
-				case <-time.After(180 * time.Millisecond):
-					continue
+				clicked, _ := cdpClickDialogButton(ctx, sess, []string{"继续", "verify", "continue", "enable", "confirm", "submit", "验证", "确认", "绑定"}, []string{`button[type="submit"]`})
+				if clicked {
+					newCodeSubmitted = true
+					job.addLog(acc.Email, "已后台静默生成新 6 位 2FA 验证码并回填点击「继续」提交")
+					select {
+					case <-ctx.Done():
+						return "", "", ctx.Err()
+					case <-time.After(420 * time.Millisecond):
+						continue
+					}
 				}
 			}
 		}
@@ -4566,7 +4616,7 @@ func (m *codexAutomationManager) driveMFARotation(
 		select {
 		case <-ctx.Done():
 			return "", "", ctx.Err()
-		case <-time.After(90 * time.Millisecond):
+		case <-time.After(220 * time.Millisecond):
 		}
 	}
 }
