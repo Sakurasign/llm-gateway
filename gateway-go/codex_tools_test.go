@@ -1669,6 +1669,7 @@ func TestCodexRotate2FASecurityRecommendationsScrollBelowFold(t *testing.T) {
 		activeSecret         = oldSecret
 		scrolledBeforeToggle = false
 		smsToggled           = false
+		securityPageLoads    = 0
 	)
 
 	mux := http.NewServeMux()
@@ -1721,6 +1722,7 @@ func TestCodexRotate2FASecurityRecommendationsScrollBelowFold(t *testing.T) {
 	})
 	mux.HandleFunc("/settings/security", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
+		securityPageLoads++
 		en := mfaEnabled
 		mu.Unlock()
 		checked := "false"
@@ -1910,13 +1912,16 @@ func TestCodexRotate2FASecurityRecommendationsScrollBelowFold(t *testing.T) {
 		t.Fatalf("expected independent final recheck confirmation log, got logs=%+v", snap.Logs)
 	}
 	mu.Lock()
-	gotScrolled, gotSMS, gotActive := scrolledBeforeToggle, smsToggled, activeSecret
+	gotScrolled, gotSMS, gotActive, gotLoads := scrolledBeforeToggle, smsToggled, activeSecret, securityPageLoads
 	mu.Unlock()
 	if !gotScrolled {
 		t.Fatal("expected automation to scroll the security pane so MFA switch is in viewport before toggling")
 	}
 	if gotSMS {
 		t.Fatal("automation must never click the SMS switch")
+	}
+	if gotLoads != 1 {
+		t.Fatalf("expected /settings/security to stay on the live page without reload/about:blank (loads=1), got loads=%d", gotLoads)
 	}
 	if gotActive != newSecret {
 		t.Fatalf("expected active secret=%q, got %q", newSecret, gotActive)

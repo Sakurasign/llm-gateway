@@ -4009,7 +4009,6 @@ func (m *codexAutomationManager) driveMFARotation(
 	oldDisableCodeSent := false
 	capturedRecovery := ""
 	verifyingFinalState := false
-	recheckNonce := ""
 	var recheckDeadline time.Time
 	loopStartedAt := time.Now()
 	lastPopupDismissAt := time.Time{}
@@ -4037,19 +4036,19 @@ func (m *codexAutomationManager) driveMFARotation(
 		}
 	}
 	// Always keep visible (non-headless) 2FA windows open by default so the user can inspect
-	// the refreshed Security page and close the window manually.
+	// the live Security page without ever risking losing the authenticated session.
 	armWindowPreserve()
 	defer func() {
 		if retErr == nil {
 			if sess != nil && sess.PreservesWindow() {
-				job.addLog(acc.Email, "【2FA 换绑复查已通过】已刷新安全页确认「身份验证器应用」处于开启状态且新密钥生码校验通过；浏览器窗口已默认保留，确认无误后请手动关闭")
+				job.addLog(acc.Email, "【2FA 换绑原地复查已通过】已在当前安全页确认「身份验证器应用」开关为开启状态且新密钥实时生码校验通过；浏览器窗口已默认保留，确认无误后请手动关闭")
 			}
 			return
 		}
 		if sess != nil && sess.PreservesWindow() {
-			msg := "【防锁号保护已触发】旧 2FA 可能已移除且新 2FA 尚未确认生效，已为您保留当前已登录浏览器窗口（未关闭），请直接在该窗口中手动完成新 2FA 绑定"
+			msg := "【防锁号保护已触发】旧 2FA 可能已移除且新 2FA 尚未确认生效，已为您原样保留当前已登录浏览器窗口（未关闭、未登出），请直接在该窗口中手动完成新 2FA 绑定"
 			job.addLog(acc.Email, msg)
-			retErr = fmt.Errorf("%w（已保留已登录浏览器窗口，请在窗口中直接补绑新 2FA）", retErr)
+			retErr = fmt.Errorf("%w（已原样保留已登录浏览器窗口，请在窗口中直接补绑新 2FA）", retErr)
 		}
 	}()
 
@@ -4159,56 +4158,73 @@ func (m *codexAutomationManager) driveMFARotation(
 			oldDisabledConfirmed = true
 		}
 
-		// If we are in post-submission final security verification, require a genuinely NEW loaded document
-		// at ChatGPTSecurityURL with explicit Security/MFA context (old document marker gone, not stuck on
-		// about:blank / 204 No Content, and never matching unrelated settings Disable buttons) (P0-01/P0-02).
+		// Helper: verify the MFA ON state in-place (with a second settled read after 600ms) and
+		// cryptographically validate newSecret before ever declaring success.
+		verifyInPlaceAndFinish := func() (string, string, bool, error) {
+			_, _ = cdpScrollSecurityPageToMFA(ctx, sess)
+			select {
+			case <-ctx.Done():
+				return "", "", false, ctx.Err()
+			case <-time.After(600 * time.Millisecond):
+			}
+			var confirmSt mfaPageState
+			confirmCtx, confirmCancel := context.WithTimeout(ctx, 5*time.Second)
+			confirmErr := sess.EvalJSON(confirmCtx, jsInspectMFAPage, &confirmSt)
+			confirmCancel()
+			if confirmErr != nil {
+				return "", "", false, nil
+			}
+			if confirmSt.ErrorText != "" {
+				return "", "", false, fmt.Errorf("原地复查安全设置时页面出现错误：%s", sanitizeUpstreamMessage(confirmSt.ErrorText, acc.Password, oldSecret, newSecret))
+			}
+			if confirmSt.IsSecurityPage && confirmSt.HasEnableButton && !confirmSt.HasDisableButton {
+				if oldDisabledConfirmed {
+					return "", "", false, errors.New("旧 2FA 已关闭，但当前安全页显示新 2FA 仍未开启（已保留当前已登录窗口，请直接手动补绑）")
+				}
+				return "", "", false, errors.New("当前安全页显示新 2FA 未开启，未报告成功")
+			}
+			confirmedOn := confirmSt.IsSecurityPage && confirmSt.HasDisableButton && !confirmSt.HasEnableButton &&
+				!confirmSt.HasCodeInput && !confirmSt.HasEnrollModal &&
+				(!confirmSt.HasMFASwitch || confirmSt.MFASwitchOn)
+			if !confirmedOn {
+				return "", "", false, nil
+			}
+			normSecret, normErr := NormalizeTOTPSecret(newSecret)
+			if normErr != nil || normSecret == "" || !base32TokenRE.MatchString(normSecret) {
+				return "", "", false, errors.New("新 2FA 密钥格式校验未通过，未报告成功，请在保留的浏览器窗口中核查")
+			}
+			if oldSecret != "" && normSecret == oldSecret {
+				return "", "", false, errors.New("提取到的新 2FA 密钥与旧密钥相同，未报告成功，请在保留的浏览器窗口中核查")
+			}
+			liveCode, codeErr := totp.GenerateCode(normSecret, time.Now())
+			if codeErr != nil || len(liveCode) != 6 || !totp.Validate(liveCode, normSecret) {
+				return "", "", false, errors.New("新 2FA 密钥实时生成 6 位动态验证码自检失败，未报告成功，请在保留的浏览器窗口中核查")
+			}
+			job.addLog(acc.Email, "独立复查通过：已在当前安全页（未离页/未销毁会话）两次确认「身份验证器应用」开关保持开启，且后端返回的 2FA 密钥通过实时 6 位 TOTP 校验")
+			return normSecret, capturedRecovery, true, nil
+		}
+
+		// If we had to navigate back to Security settings from a separate completion page (non-SPA legacy flow),
+		// verify MFA is enabled once back on the Security page — without ever visiting about:blank.
 		if verifyingFinalState {
 			if time.Now().After(recheckDeadline) {
 				return "", "", recheckTimeoutErr()
 			}
-			freshDoc := st.StaleMarker == "" && st.URL != "" && st.URL != "about:blank" &&
+			onSecurityDoc := st.URL != "" && st.URL != "about:blank" &&
 				isTrustedAutomationURL(st.URL, ep) && matchesSecurityEndpoint(st.URL, ep.ChatGPTSecurityURL) &&
 				st.ReadyState == "complete"
-			if freshDoc {
+			if onSecurityDoc {
 				mfaConfirmedOn := st.IsSecurityPage && st.HasDisableButton && !st.HasEnableButton &&
 					!st.HasCodeInput && !st.HasEnrollModal && st.ErrorText == "" &&
 					(!st.HasMFASwitch || st.MFASwitchOn)
 				if mfaConfirmedOn {
-					// Scroll the freshly reloaded Security page straight to the ON MFA switch so both
-					// automated second-pass confirmation and the user's own eyes see it clearly.
-					_, _ = cdpScrollSecurityPageToMFA(ctx, sess)
-					select {
-					case <-ctx.Done():
-						return "", "", ctx.Err()
-					case <-time.After(120 * time.Millisecond):
+					sec, rec, ok, vErr := verifyInPlaceAndFinish()
+					if vErr != nil {
+						return "", "", vErr
 					}
-					var confirmSt mfaPageState
-					confirmCtx, confirmCancel := context.WithDeadline(ctx, recheckDeadline)
-					confirmErr := sess.EvalJSON(confirmCtx, jsInspectMFAPage, &confirmSt)
-					confirmCancel()
-					if confirmErr != nil {
-						continue
+					if ok {
+						return sec, rec, nil
 					}
-					if confirmSt.ErrorText != "" {
-						return "", "", fmt.Errorf("复查安全设置时页面出现错误：%s", sanitizeUpstreamMessage(confirmSt.ErrorText, acc.Password, oldSecret, newSecret))
-					}
-					if !(confirmSt.IsSecurityPage && confirmSt.HasDisableButton && !confirmSt.HasEnableButton && (!confirmSt.HasMFASwitch || confirmSt.MFASwitchOn)) {
-						continue
-					}
-					// Final cryptographic self-check on the returned 2FA secret before declaring success.
-					normSecret, normErr := NormalizeTOTPSecret(newSecret)
-					if normErr != nil || normSecret == "" || !base32TokenRE.MatchString(normSecret) {
-						return "", "", errors.New("新 2FA 密钥格式校验未通过，未报告成功，请在保留的浏览器窗口中核查")
-					}
-					if oldSecret != "" && normSecret == oldSecret {
-						return "", "", errors.New("提取到的新 2FA 密钥与旧密钥相同，未报告成功，请在保留的浏览器窗口中核查")
-					}
-					liveCode, codeErr := totp.GenerateCode(normSecret, time.Now())
-					if codeErr != nil || len(liveCode) != 6 || !totp.Validate(liveCode, normSecret) {
-						return "", "", errors.New("新 2FA 密钥实时生成 6 位动态验证码自检失败，未报告成功，请在保留的浏览器窗口中核查")
-					}
-					job.addLog(acc.Email, "独立复查通过：已全新加载安全页确认「身份验证器应用」开关为开启状态，且后端返回的 2FA 密钥通过实时 6 位 TOTP 校验")
-					return normSecret, capturedRecovery, nil
 				}
 				if st.IsSecurityPage && st.HasEnableButton && !st.HasDisableButton {
 					if oldDisabledConfirmed {
@@ -4222,9 +4238,7 @@ func (m *codexAutomationManager) driveMFARotation(
 					_, _ = cdpScrollSecurityPageToMFA(ctx, sess)
 				}
 			}
-			// If ChatGPT reloaded onto the main workspace or another Settings tab during final recheck,
-			// immediately dismiss popups and click Avatar -> Settings -> Security so the fresh Security page loads.
-			if st.StaleMarker == "" && st.URL != "" && st.URL != "about:blank" && isTrustedAutomationURL(st.URL, ep) && st.ReadyState == "complete" && !st.IsSecurityPage {
+			if st.URL != "" && st.URL != "about:blank" && isTrustedAutomationURL(st.URL, ep) && st.ReadyState == "complete" && !st.IsSecurityPage {
 				if popupDismissCount < 16 && (lastPopupDismissAt.IsZero() || time.Since(lastPopupDismissAt) > 150*time.Millisecond) {
 					if dismissedLabel, dErr := cdpDismissChatGPTPopups(ctx, sess); dErr == nil && dismissedLabel != "" {
 						popupDismissCount++
@@ -4266,57 +4280,40 @@ func (m *codexAutomationManager) driveMFARotation(
 			}
 		}
 
-		// Completion verification after submitting new TOTP (P0-02):
-		// NEVER trust the submit response DOM alone (even if a disable/done button is rendered).
-		// Always navigate fresh to the Security settings page and independently confirm MFA is enabled.
+		// Completion verification after submitting new TOTP:
+		// NEVER jump to about:blank or destroy/reload the live authenticated Security page (which risks
+		// triggering re-authentication on disposable-email accounts). Verify in-place on the live page
+		// after the modal closes and the MFA switch flips back to ON, with a 600ms settled second read.
 		if newCodeSubmitted && st.ErrorText == "" && !st.HasCodeInput && !st.HasEnrollModal {
 			if st.RecoveryCode != "" && capturedRecovery == "" {
 				capturedRecovery = st.RecoveryCode
 			}
-			if capturedRecovery != "" || (st.HasDisableButton && !st.HasEnableButton) || (st.HasDoneButton && !st.HasEnableButton) {
-				if st.HasDoneButton {
-					_, _ = cdpClickDialogButton(ctx, sess, []string{"done", "finish", "i have saved", "完成", "已保存"}, []string{`[data-testid="mfa-done-button"]`})
-					select {
-					case <-ctx.Done():
-						return "", "", ctx.Err()
-					case <-time.After(200 * time.Millisecond):
-					}
+			if st.HasDoneButton {
+				_, _ = cdpClickDialogButton(ctx, sess, []string{"done", "finish", "i have saved", "完成", "已保存"}, []string{`[data-testid="mfa-done-button"]`})
+				select {
+				case <-ctx.Done():
+					return "", "", ctx.Err()
+				case <-time.After(200 * time.Millisecond):
 				}
-				// Force document teardown via about:blank + stale-window marker so neither same-document
-				// navigation nor HTTP 204 No Content can ever reuse the stale DOM as proof of MFA enrollment (P0-02).
-				recheckNonce, _ = randomHex(8)
-				if recheckNonce == "" {
-					recheckNonce = "stale"
+				continue
+			}
+			if st.IsSecurityPage && st.HasDisableButton && !st.HasEnableButton && (!st.HasMFASwitch || st.MFASwitchOn) {
+				job.setAccountState(idx, "running", "原地双重复查新 2FA 开启状态与密钥校验", "", "running", "")
+				sec, rec, ok, vErr := verifyInPlaceAndFinish()
+				if vErr != nil {
+					return "", "", vErr
 				}
-				if err := sess.EvalJSON(ctx, fmt.Sprintf(`window.__sakura_recheck_stale = %q`, recheckNonce), nil); err != nil {
-					return "", "", fmt.Errorf("无法写入旧文档复查标记以确认新 2FA 状态: %w", err)
+				if ok {
+					return sec, rec, nil
 				}
-				if err := sess.Navigate(ctx, "about:blank"); err != nil {
-					return "", "", fmt.Errorf("无法重置页面以独立复查新 2FA 状态: %w", err)
-				}
-				blankReached := false
-				blankDeadline := time.Now().Add(5 * time.Second)
-				for time.Now().Before(blankDeadline) {
-					var curURL string
-					if sess.EvalJSON(ctx, `String(window.location.href || '')`, &curURL) == nil && curURL == "about:blank" {
-						blankReached = true
-						break
-					}
-					select {
-					case <-ctx.Done():
-						return "", "", ctx.Err()
-					case <-time.After(60 * time.Millisecond):
-					}
-				}
-				if !blankReached {
-					return "", "", errors.New("重置至空白页超时，无法确认旧文档已销毁以独立复查新 2FA 状态")
-				}
-				if err := sess.EvalJSON(ctx, fmt.Sprintf(`window.__sakura_recheck_stale = %q`, recheckNonce), nil); err != nil {
-					return "", "", fmt.Errorf("无法在空白页写入复查标记: %w", err)
-				}
+				continue
+			}
+			// Legacy non-SPA fallback: if submitting code navigated away from the Security page (e.g. standalone
+			// confirmation screen or main app), navigate directly back to ChatGPTSecurityURL without about:blank.
+			if !st.IsSecurityPage && (capturedRecovery != "" || !st.HasEnableButton) {
 				verifyingFinalState = true
 				recheckDeadline = time.Now().Add(20 * time.Second)
-				job.setAccountState(idx, "running", "复查新 2FA 生效状态", "", "running", "")
+				job.setAccountState(idx, "running", "返回安全页复查新 2FA 开启状态", "", "running", "")
 				navCtx, navCancel := context.WithDeadline(ctx, recheckDeadline)
 				navErr := sess.Navigate(navCtx, ep.ChatGPTSecurityURL)
 				navCancel()
@@ -4324,7 +4321,7 @@ func (m *codexAutomationManager) driveMFARotation(
 					if errors.Is(navErr, context.DeadlineExceeded) || time.Now().After(recheckDeadline) {
 						return "", "", recheckTimeoutErr()
 					}
-					return "", "", fmt.Errorf("无法复查安全设置以确认新 2FA 生效: %w", navErr)
+					return "", "", fmt.Errorf("无法返回安全设置以确认新 2FA 生效: %w", navErr)
 				}
 				waitDur := 150 * time.Millisecond
 				if rem := time.Until(recheckDeadline); rem <= 0 {
